@@ -142,8 +142,17 @@ jobs:
         run: |
           set -euo pipefail
           go tool mygo vet .
-          CGO_ENABLED=0 go test -count=1 ./internal/ui/...
-          go test -race -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/... .
+          if [[ -d internal/ui ]]; then
+            CGO_ENABLED=0 go test -count=1 ./internal/ui/...
+          fi
+          PKGS=()
+          while IFS= read -r pkg; do
+            [[ -n "$pkg" ]] && PKGS+=("$pkg")
+          done < <(go list ./... | grep -Ev '/internal/ui(/|$)')
+          echo "release: pre-release race tests of ${#PKGS[@]} non-ui packages"
+          go test -race -count=1 "${PKGS[@]}"
+          echo "release: pre-release non-race tests of ${#PKGS[@]} non-ui packages"
+          go test -count=1 "${PKGS[@]}"
 
       - name: Build macOS app & DMG
         run: go tool mygo build -platform darwin/arm64

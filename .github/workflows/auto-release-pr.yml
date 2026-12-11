@@ -1,12 +1,17 @@
 name: Auto Release on PR Merge
 
+# Triggers on `push` to `main` instead of `pull_request_target`, which GitHub
+# restricts by default on public repositories. Only runs on commits already
+# merged into `main`, resolves the associated merged PR via the GitHub API, and
+# releases only when the PR was merged into `main` by the repository owner
+# without `skip-release`/`no-release` labels.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [main]
 
 permissions:
   contents: write
+  pull-requests: read
 
 concurrency:
   group: auto-release-main
@@ -17,16 +22,127 @@ jobs:
     name: Bump Patch Version & Tag
     runs-on: ubuntu-latest
     if: >-
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.merged_by.login == github.repository_owner &&
-      !contains(github.event.pull_request.labels.*.name, 'skip-release') &&
-      !contains(github.event.pull_request.labels.*.name, 'no-release')
+      github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner &&
+      !startsWith(github.event.head_commit.message, 'chore(release):')
     outputs:
-      released: ${{ steps.bump.outputs.released }}
+      released: ${{ steps.bump.outputs.released || 'false' }}
       tag: ${{ steps.bump.outputs.tag }}
     steps:
+      - name: Resolve merged PR for pushed commit
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PUSH_SHA: ${{ github.sha }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          # 1) Primary lookup: recently updated closed PRs targeting main.
+          #    Unlike /commits/{sha}/pulls (which is eventually consistent and can
+          #    return [] for several seconds right after a PR merge), the pulls list
+          #    immediately carries the merged PR's exact merge_commit_sha.
+          CLOSED_PULLS_JSON="$(gh api "repos/${GH_REPO}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=20")"
+          PR_NUM="$(CLOSED_PULLS_JSON="$CLOSED_PULLS_JSON" PUSH_SHA="$PUSH_SHA" python3 - <<'PY'
+          import json, os
+          pulls = json.loads(os.environ["CLOSED_PULLS_JSON"])
+          push_sha = os.environ["PUSH_SHA"]
+          for p in pulls:
+              if p.get("merged_at") and p.get("merge_commit_sha") == push_sha:
+                  print(p["number"])
+                  break
+          PY
+          )"
+
+          # 2) Fallback: reverse lookup by commit SHA (handles older/reran pushes).
+          if [[ -z "$PR_NUM" ]]; then
+            COMMIT_PULLS_JSON="$(gh api "repos/${GH_REPO}/commits/${PUSH_SHA}/pulls" || echo '[]')"
+            PR_NUM="$(COMMIT_PULLS_JSON="$COMMIT_PULLS_JSON" PUSH_SHA="$PUSH_SHA" python3 - <<'PY'
+          import json, os
+          pulls = json.loads(os.environ["COMMIT_PULLS_JSON"])
+          push_sha = os.environ["PUSH_SHA"]
+          merged = [
+              p for p in pulls
+              if p.get("merged_at")
+              and (p.get("base") or {}).get("ref") == "main"
+              and p.get("merge_commit_sha") == push_sha
+          ]
+          merged.sort(key=lambda p: p["merged_at"], reverse=True)
+          print(merged[0]["number"] if merged else "")
+          PY
+          )"
+          fi
+
+          # 3) Second fallback: parse PR number hint from GitHub merge/squash commit
+          #    message and still verify merge_commit_sha & merged_by via the PR API below.
+          if [[ -z "$PR_NUM" ]]; then
+            PR_NUM="$(HEAD_COMMIT_MSG="${HEAD_COMMIT_MSG:-}" python3 - <<'PY'
+          import os, re
+          msg = os.environ.get("HEAD_COMMIT_MSG", "")
+          first = msg.splitlines()[0] if msg else ""
+          m = re.search(r"Merge pull request #([1-9][0-9]*)\b", first) or re.search(r"\(#([1-9][0-9]*)\)\s*$", first)
+          print(m.group(1) if m else "")
+          PY
+          )"
+            if [[ -n "$PR_NUM" ]]; then
+              sleep 3
+            fi
+          fi
+
+          if [[ -z "$PR_NUM" ]]; then
+            echo "Commit ${PUSH_SHA} is not a merged PR into main; skipping auto-release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PR_DETAIL="$(gh api "repos/${GH_REPO}/pulls/${PR_NUM}")"
+          PR_DETAIL="$PR_DETAIL" PUSH_SHA="$PUSH_SHA" REPO_OWNER="$REPO_OWNER" GITHUB_OUTPUT="$GITHUB_OUTPUT" python3 - <<'PY'
+          import json, os
+          pr = json.loads(os.environ["PR_DETAIL"])
+          push_sha = os.environ["PUSH_SHA"]
+          owner = os.environ["REPO_OWNER"]
+          out_path = os.environ["GITHUB_OUTPUT"]
+
+          def write_out(kv):
+              with open(out_path, "a", encoding="utf-8") as f:
+                  for k, v in kv.items():
+                      val = str(v)
+                      if "\n" in val or "\r" in val:
+                          delim = "EOF_AUTO_RELEASE_PR"
+                          f.write(f"{k}<<{delim}\n{val}\n{delim}\n")
+                      else:
+                          f.write(f"{k}={val}\n")
+
+          labels = {l.get("name", "") for l in (pr.get("labels") or [])}
+          merged_by = (pr.get("merged_by") or {}).get("login", "")
+          base_ref = (pr.get("base") or {}).get("ref", "")
+          merge_sha = pr.get("merge_commit_sha") or ""
+
+          if not pr.get("merged") or base_ref != "main":
+              print(f"PR #{pr.get('number')} is not merged into main; skipping.")
+              write_out({"should_release": "false"})
+          elif merge_sha != push_sha:
+              print(f"PR #{pr.get('number')} merge_commit_sha ({merge_sha}) != pushed SHA ({push_sha}); skipping.")
+              write_out({"should_release": "false"})
+          elif merged_by != owner:
+              print(f"PR #{pr.get('number')} was merged by {merged_by!r}, not owner {owner!r}; skipping.")
+              write_out({"should_release": "false"})
+          elif "skip-release" in labels or "no-release" in labels:
+              print(f"PR #{pr.get('number')} has skip/no-release label; skipping.")
+              write_out({"should_release": "false"})
+          else:
+              print(f"Resolved merged PR #{pr['number']} ({pr.get('title', '')}) by @{(pr.get('user') or {}).get('login', '')}")
+              write_out({
+                  "should_release": "true",
+                  "number": pr["number"],
+                  "title": pr.get("title") or "",
+                  "author": (pr.get("user") or {}).get("login") or "",
+                  "merge_sha": merge_sha,
+              })
+          PY
+
       - name: Checkout main
+        if: steps.pr.outputs.should_release == 'true'
         uses: actions/checkout@v4
         with:
           ref: main
@@ -36,11 +152,12 @@ jobs:
 
       - name: Bump patch version, update CHANGELOG, commit, and tag (or reuse this PR's tag)
         id: bump
+        if: steps.pr.outputs.should_release == 'true'
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          PR_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_TITLE: ${{ steps.pr.outputs.title }}
+          PR_AUTHOR: ${{ steps.pr.outputs.author }}
+          PR_MERGE_SHA: ${{ steps.pr.outputs.merge_sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -50,6 +167,13 @@ jobs:
           [[ "${PR_MERGE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || die "not a merge commit: $(printf '%q' "${PR_MERGE_SHA:-}")"
           git merge-base --is-ancestor "$PR_MERGE_SHA" HEAD || die "PR #${PR_NUMBER}'s merge commit $PR_MERGE_SHA is not on main"
 
+          # release_complete TAG: true when TAG's GitHub Release is published
+          # (not a draft) with SHA256SUMS.txt and every asset it lists; false
+          # only when the release is definitely missing, a draft, or lacks an
+          # asset. gh's machine output (stdout) is parsed apart from its
+          # diagnostics (stderr); any other failure (a 5xx, a permission
+          # error, output that cannot be read) stops the job rather than be
+          # taken for a missing release and republished.
           release_complete() {
             local tag="$1" view err dir rc
             err="$(mktemp)"
@@ -77,6 +201,8 @@ jobs:
               *) die "cannot read the GitHub Release of $tag" ;;
             esac
             dir="$(mktemp -d)"
+            # The checksum list is there: failing to download it is no sign
+            # of a missing asset.
             gh release download "$tag" --pattern SHA256SUMS.txt --dir "$dir" 2>"$err" >/dev/null \
               || die "cannot download SHA256SUMS.txt of $tag: $(cat "$err")"
             rc=0
@@ -105,6 +231,10 @@ jobs:
             esac
           }
 
+          # A rerun of this workflow for the same PR reuses the tag its first
+          # run made, found by the PR and merge commit recorded in the tag,
+          # never a newer tag another PR made. It publishes only a release
+          # that is not complete yet.
           OWN="$(python3 - <<'PY'
           import os, re, subprocess
           pr, merge = os.environ["PR_NUMBER"], os.environ["PR_MERGE_SHA"]
@@ -143,6 +273,7 @@ jobs:
             exit 0
           fi
 
+          # Skip if HEAD is already tagged with a release tag (avoid double release).
           EXISTING="$(git tag --points-at HEAD --list 'v*.*.*' | head -n 1 || true)"
           if [[ -n "$EXISTING" ]]; then
             echo "HEAD is already tagged with ${EXISTING}; skipping auto-release."
@@ -150,6 +281,7 @@ jobs:
             exit 0
           fi
 
+          # Compute next patch version from mygo.json, advancing past any existing vMAJ.MIN.* tag.
           NEXT="$(python3 - <<'PY'
           import json, re, subprocess
           ver = json.load(open("mygo.json"))["version"]
@@ -166,6 +298,7 @@ jobs:
           TAG="v${NEXT}"
           echo "Auto-releasing patch version ${NEXT} (${TAG}) for PR #${PR_NUMBER}"
 
+          # Update version in mygo.json and internal/buildinfo/buildinfo.go.
           python3 - "$NEXT" <<'PY'
           import json, pathlib, re, sys
           ver = sys.argv[1]
@@ -181,6 +314,7 @@ jobs:
           bi.write_text(txt)
           PY
 
+          # Prepend changelog entry with merged PR summary + commits since previous tag.
           PREV_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
           DATE="$(date -u +%Y-%m-%d)"
           python3 - "$TAG" "$DATE" "$PREV_TAG" <<'PY'
@@ -226,6 +360,7 @@ jobs:
           git config user.name "banmashushu"
           git config user.email "939588372@qq.com"
           git add -- mygo.json internal/buildinfo/buildinfo.go CHANGELOG.md
+          # The trailers let a rerun for this PR find and reuse this tag.
           TRAILERS="Auto-Release-PR: ${PR_NUMBER}
           Auto-Release-Merge: ${PR_MERGE_SHA}"
           git commit -m "chore(release): ${TAG}" -m "$TRAILERS"
@@ -244,6 +379,8 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
+      # A called workflow sees the caller's event (push on main),
+      # so the release workflow selects its tag by this input instead.
       caller: auto-release
     permissions:
       contents: write
