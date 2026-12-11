@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.6.13 (2026-12-11)
+
+### 中文
+
+- **AI 工作区定时任务与对话式创建（PR #1）**：
+  - AI 侧栏新增「定时任务」面板，支持按一次、每日、每周（本地时区）定时调度工作区任务，可独立配置后端、模型、推理强度、快速模式与执行方式（问答 / 规划 / 执行），并支持在聊天中直接描述计划生成可调整的任务草稿，确认后进入本地调度。
+  - 支持在**当前工作区**或**独立 Git Worktree** 中执行定时任务：独立工作树每次从目标仓库 `HEAD` 创建 detached worktree（兼容多根工作区选择仓库根目录），与当前未提交改动彻底隔离，任务结束后保留工作树并支持在执行历史中一键复制路径。
+  - 内置跨窗口/跨进程调度锁与中断恢复机制：项目窗口打开时自动随项目运行、关闭后暂停，重新打开时对过期任务最多补跑一次，并将被进程退出打断的历史运行自动标记为「已中断」。
+- **任务级细粒度执行权限与安全隔离**：
+  - 每个定时任务独立保存执行权限（**只读** / **需审批** / **自动执行**）并兼容旧版存储自动迁移；原生后端运行时强制校验权限边界，支持任务作用域 MCP 权限隔离与运行中审批卡交互。
+- **从 Claude Code 与 Codex 导入定时任务及历史保留策略**：
+  - 支持从 Claude Code Desktop 与 Codex（自动读取自动化 TOML 与本机只读 SQLite 历史）按来源与导入状态筛选导入定时任务及运行记录，自动去重并识别可复用的 cron / 固定时刻计划规则，分别标记任务来源与执行来源。
+  - 新增工作区级**历史保留期限**设置（默认全部保留，可选 7 / 30 / 90 / 365 天按结束时间清理索引，不删除外部原始数据与 Git worktree）。
+- **发版与 CI 流程优化**：
+  - 将 PR 自动发版工作流调整为基于 `main` 分支 `push` 触发并采用三级合并 PR 查找，同时将 Release 预检测试升级为动态发现全部非 UI 包并分别执行 `-race` 与非 `-race` 双重校验。
+
+### English
+
+- **AI Workspace Scheduled Tasks & Chat-Driven Task Creation (PR #1)**:
+  - Added a **Scheduled Tasks** manager in the AI sidebar supporting one-time, daily, and weekly (local timezone) workspace schedules with per-task backend, model, reasoning effort, fast mode, and mode (Ask / Plan / Execute) settings, plus natural-language task proposals directly in chat with editable settings before confirmation.
+  - Supports running scheduled tasks in either the **current workspace** or an **isolated Git worktree** (creating a detached worktree from the selected repository's `HEAD`, supporting multi-root repo selection, isolating uncommitted changes, and preserving the checkout path for one-click copy in run history).
+  - Includes cross-window/cross-process scheduling locks, crash-interruption recovery (marking interrupted runs on reopen), and bounded catch-up execution (at most once per missed schedule when a project reopens).
+- **Per-Task Execution Permissions & Scoped MCP Isolation**:
+  - Added explicit per-task permission levels (**Read-Only** / **Require Approval** / **Auto-Execute**) with automatic migration from legacy settings, strict runtime enforcement across backends, task-scoped MCP permission isolation, and interactive approval cards for active runs.
+- **Claude Code & Codex Schedule Import + Opt-In Run History Retention**:
+  - Supports importing scheduled tasks and run histories from Claude Code Desktop and Codex (via read-only local SQLite and automation TOML parsing) with source/status filters, deduplication, reusable cron/fixed-time schedule parsing, and separate task-origin vs. execution-origin badges.
+  - Added opt-in per-workspace **Run History Retention** (`All`, `7`, `30`, `90`, or `365` days) pruning only local history index entries while preserving external data and Git worktrees.
+- **Release & CI Pipeline Improvements**:
+  - Updated the PR auto-release workflow to trigger on `main` pushes with 3-tier merged-PR resolution, and upgraded `release.yml` pre-release verification to dynamically discover all non-UI packages for both `-race` and non-`-race` test passes.
+
 ## v0.6.12 (2026-12-10)
 
 ### 中文
