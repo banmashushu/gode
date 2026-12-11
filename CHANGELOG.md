@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.6.14 (2026-12-11)
+
+- fix(macos): open documents selected in Finder (#2 by @MingLiu0923)
+- fix(macos): handle Finder folders, minimized windows and restored carets (7640174)
+- test(dap): synchronize lifecycle checks with the actual Go build (37b5329)
+- fix(windows): recognize stale sockets and verify worktree history by identity (a706dc0)
+- fix(macos): open Finder documents in the owning workspace (0845653)
+
 ## v0.6.13 (2026-12-11)
 
 ### 中文
