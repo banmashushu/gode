@@ -4,35 +4,23 @@ package dap
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
-)
 
-// slowBuildMain returns a main package that takes the compiler a few seconds to build
-// (longer than Close's disconnect + reap timeouts), with a unique constant so the build
-// cache can never satisfy it.
-func slowBuildMain() string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := %d\n", time.Now().UnixNano())
-	for i := 0; i < 60000; i++ {
-		fmt.Fprintf(&sb, "\tx = x*31 + %d\n\tif x%%7 == %d {\n\t\tx++\n\t}\n", i, i%7)
-	}
-	sb.WriteString("\tfmt.Println(x)\n}\n")
-	return sb.String()
-}
+	"gode/internal/dap/daptest"
+)
 
 // processesMentioning lists running processes whose command line contains s.
 func processesMentioning(t *testing.T, s string) []string {
 	t.Helper()
 	out, err := exec.Command("ps", "-A", "-ww", "-o", "args=").Output()
 	if err != nil {
-		t.Skipf("ps unavailable: %v", err)
+		t.Fatalf("list build processes: %v", err)
 	}
 	var hits []string
 	for _, line := range strings.Split(string(out), "\n") {
@@ -48,26 +36,35 @@ func processesMentioning(t *testing.T, s string) []string {
 // otherwise write the gode-dlv-* binary after the session already cleaned up.
 func TestCancelDuringBuildLeavesNoOrphansOrTempFiles(t *testing.T) {
 	requireDlv(t)
+	const module = "example.com/slowbuild"
 	dir := writeModule(t, map[string]string{
-		"go.mod":  "module example.com/slowbuild\n\ngo 1.24\n",
-		"main.go": slowBuildMain(),
+		"go.mod":  "module " + module + "\n\ngo 1.24\n",
+		"main.go": "package main\nfunc main() {}\n",
 	})
 	tmp := t.TempDir()
 	t.Setenv("TMPDIR", tmp)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var once sync.Once
-	_, err := Start(ctx, dir, LaunchConfig{Mode: "debug", Program: "."}, nil, func(s Snapshot) {
-		if lastLineHasPrefix(s.Output, "Building") {
-			once.Do(cancel)
+	marker := tmp + string(filepath.Separator)
+	var client *Client
+	canceledBuild := false
+	t.Cleanup(func() {
+		if client != nil {
+			_ = client.Close()
 		}
 	})
-	if err == nil {
-		t.Fatalf("expected Start to fail after being cancelled during the build")
+	err := daptest.DuringBuild(t, dir, module, func(ctx context.Context, flags string) error {
+		var err error
+		client, err = Start(ctx, dir, LaunchConfig{Mode: "debug", Program: ".", BuildFlags: flags}, nil, nil)
+		return err
+	}, func(cancel context.CancelFunc) {
+		canceledBuild = true
+		if len(processesMentioning(t, marker)) == 0 {
+			t.Error("expected a live build process before cancellation")
+		}
+		cancel()
+	})
+	if !canceledBuild || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel during build: got %v, want context.Canceled", err)
 	}
-
-	marker := tmp + string(filepath.Separator)
 	deadline := time.Now().Add(time.Second)
 	for {
 		procs := processesMentioning(t, marker)

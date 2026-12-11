@@ -29,3 +29,5 @@ go build -o bin/gode ./cmd/gode
 # Package macOS Gode.app
 ./scripts/package-macos.sh
 ```
+
+After changing `fileAssociations` in `mygo.json`, run `python3 scripts/sync-macos-document-types.py` to refresh the macOS file and folder declarations.

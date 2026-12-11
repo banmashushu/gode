@@ -178,6 +178,7 @@ func TestFocusExistingWindowDeduplicatesAndSkipSessionPersistProtectsSnapshot(t 
 
 	winA := &mygo.Window{}
 	winB := &mygo.Window{}
+	appA.win, appB.win = winA, winB
 	registerWindowApp(winA, appA)
 	registerWindowApp(winB, appB)
 
@@ -254,5 +255,54 @@ func TestRestoredBackgroundWindowDefersGoplsUntilFocused(t *testing.T) {
 	app.onWindowFocus()
 	if !app.winFocused || app.isDeferringLSPUntilFocus() {
 		t.Fatalf("expected onWindowFocus to mark winFocused=true and deferLSPUntilFocus=false")
+	}
+}
+
+func TestInitialDocumentHonorsRestoredCaretUnlessPositionIsExplicit(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, name := range []string{"notes.txt", "other.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("line one\nline two\nline three\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := config.SaveSession(root, config.WorkspaceSession{
+		OpenFiles: []string{"notes.txt", "other.txt"}, ActiveFile: "other.txt",
+		Cursors: map[string]config.CursorPos{"notes.txt": {Line: 2, Col: 4}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := engine.New(root, "gui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	app := newAppWithOptions(eng, "MCP", config.DefaultPath(), true, false)
+	cleanupTestApp(t, app)
+	if app.activeAbs != filepath.Join(root, "other.txt") {
+		t.Fatal("fixture did not restore the previously active file")
+	}
+
+	target := filepath.Join(root, "notes.txt")
+	for _, tc := range []struct {
+		name                         string
+		line, col, wantLine, wantCol int
+	}{
+		{"Finder document", 0, 0, 2, 4},
+		{"CLI line and column", 2, 3, 1, 2},
+		{"CLI first position", 1, 1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app.openInitialFile(target, tc.line, tc.col)
+			if app.activeAbs != target {
+				t.Fatalf("opened %q, want %q", app.activeAbs, target)
+			}
+			pos := app.currentTab().editor.CursorPos()
+			if pos.Line != tc.wantLine || pos.Col != tc.wantCol {
+				t.Fatalf("caret at %+v, want (%d,%d)", pos, tc.wantLine, tc.wantCol)
+			}
+		})
 	}
 }

@@ -7,11 +7,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
+
+	"gode/internal/dap/daptest"
 )
 
 func requireDlv(t *testing.T) {
@@ -37,56 +37,45 @@ func writeModule(t *testing.T, files map[string]string) string {
 	return dir
 }
 
-func lastLineHasPrefix(lines []string, prefix string) bool {
-	return len(lines) > 0 && strings.HasPrefix(lines[len(lines)-1], prefix)
-}
-
-// TestStartReportsStartingWhileBuilding: dlv's "Building ." output arrives while the
-// program is still compiling; snapshots emitted then must say "starting", not
-// "running", and once Start returns the session must have left "starting".
+// A successful Delve build need not produce any DAP output. Observe the real
+// client while go build has reached the target compiler, before configurationDone.
 func TestStartReportsStartingWhileBuilding(t *testing.T) {
 	requireDlv(t)
+	const module = "example.com/startingstate"
 	dir := writeModule(t, map[string]string{
-		"go.mod":  "module example.com/startingstate\n\ngo 1.24\n",
-		"main.go": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hi\")\n}\n",
+		"go.mod":  "module " + module + "\n\ngo 1.24\n",
+		"main.go": "package main\n\nfunc main() {}\n",
 	})
-
-	var (
-		mu          sync.Mutex
-		buildStates []string
-		returned    atomic.Bool
-	)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	client, err := Start(ctx, dir, LaunchConfig{Mode: "debug", Program: "."}, nil, func(s Snapshot) {
-		if returned.Load() || !lastLineHasPrefix(s.Output, "Building") {
-			return
+	var adapter *connectedAdapter
+	var client *Client
+	connected := make(chan *connectedAdapter, 1)
+	// The gate always joins launch before returning, including on a failed assertion.
+	t.Cleanup(func() {
+		if adapter != nil {
+			_ = adapter.client.Close()
 		}
-		mu.Lock()
-		buildStates = append(buildStates, s.State)
-		mu.Unlock()
 	})
-	returned.Store(true)
+	err := daptest.DuringBuild(t, dir, module, func(ctx context.Context, flags string) error {
+		var err error
+		adapter, err = connectAdapter(ctx, dir, LaunchConfig{Mode: "debug", Program: ".", BuildFlags: flags}, nil)
+		if err != nil {
+			return err
+		}
+		connected <- adapter
+		client, err = adapter.launch(ctx, nil)
+		return err
+	}, func(context.CancelFunc) {
+		if st := (<-connected).client.Snapshot().State; st != "starting" {
+			t.Errorf("client while compiling = %q, want starting", st)
+		}
+	})
 	if err != nil {
-		t.Fatalf("Start failed: %v", err)
-	}
-	defer client.Close()
-
-	mu.Lock()
-	states := append([]string(nil), buildStates...)
-	mu.Unlock()
-	if len(states) == 0 {
-		t.Fatalf("expected dlv to report \"Building\" output while compiling")
-	}
-	for _, st := range states {
-		if st != "starting" {
-			t.Fatalf("snapshot emitted while building has state %q, want \"starting\" (all: %v)", st, states)
-		}
+		t.Fatalf("Start: %v", err)
 	}
 	if st := client.Snapshot().State; st == "starting" {
-		t.Fatalf("Start returned but the session still reports %q", st)
+		t.Fatalf("launch returned but the session still reports %q", st)
 	}
-	waitCtx, waitCancel := context.WithTimeout(ctx, 10*time.Second)
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer waitCancel()
 	if snap := client.WaitUntilStopped(waitCtx); snap.State != "exited" {
 		t.Fatalf("expected program to run to exit, got %q", snap.State)

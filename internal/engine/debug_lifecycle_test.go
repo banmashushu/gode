@@ -2,16 +2,15 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"gode/internal/dap"
+	"gode/internal/dap/daptest"
 )
 
 // newDebugWorkspace writes rel-path -> content files into a temp module and opens a
@@ -36,15 +35,19 @@ func newDebugWorkspace(t *testing.T, files map[string]string) (*Engine, string) 
 	return eng, root
 }
 
-// launchInBackground starts a debug session and returns a channel that receives
-// DebugLaunch's error once it returns.
-func launchInBackground(eng *Engine, cfg dap.LaunchConfig) <-chan error {
-	done := make(chan error, 1)
-	go func() {
-		_, err := eng.DebugLaunch(context.Background(), cfg)
-		done <- err
-	}()
-	return done
+// withDebugBuild keeps the real target build in flight while the test inspects or changes the engine.
+func withDebugBuild(t *testing.T, eng *Engine, root, module string, during func()) {
+	t.Helper()
+	err := daptest.DuringBuild(t, root, module, func(ctx context.Context, flags string) error {
+		_, err := eng.DebugLaunch(ctx, dap.LaunchConfig{Mode: "debug", Program: ".", BuildFlags: flags})
+		return err
+	}, func(context.CancelFunc) { during() })
+	if errors.Is(err, dap.ErrDelveNotFound) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatalf("launch Delve: %v", err)
+	}
 }
 
 // waitDebugState polls DebugState until pred holds or the timeout elapses.
@@ -63,50 +66,21 @@ func waitDebugState(t *testing.T, eng *Engine, timeout time.Duration, pred func(
 	}
 }
 
-func isBuildingOutput(snap *dap.Snapshot) bool {
-	return snap != nil && len(snap.Output) > 0 && strings.HasPrefix(snap.Output[len(snap.Output)-1], "Building")
-}
-
-// TestDebugStateStaysStartingWhileBuilding: while Delve compiles the program the
-// shared debug state must remain "starting" (so the UI keeps its cancel button and MCP
-// does not report a running debuggee), even though dlv already emits build output.
 func TestDebugStateStaysStartingWhileBuilding(t *testing.T) {
-	eng, _ := newDebugWorkspace(t, map[string]string{
-		"go.mod":  "module example.com/starting\n\ngo 1.24\n",
-		"main.go": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hi\")\n}\n",
+	const module = "example.com/starting"
+	eng, root := newDebugWorkspace(t, map[string]string{
+		"go.mod":  "module " + module + "\n\ngo 1.24\n",
+		"main.go": "package main\n\nfunc main() {}\n",
 	})
-	var (
-		mu       sync.Mutex
-		states   []string
-		returned atomic.Bool
-	)
-	eng.SetHooks(func() {
-		if returned.Load() {
-			return
+	withDebugBuild(t, eng, root, module, func() {
+		snap, err := eng.DebugState(t.Context())
+		if err != nil || snap == nil || snap.State != "starting" {
+			t.Fatalf("DebugState while compiling: %+v, %v", snap, err)
 		}
-		snap, _ := eng.DebugState(context.Background())
-		if isBuildingOutput(snap) {
-			mu.Lock()
-			states = append(states, snap.State)
-			mu.Unlock()
-		}
-	}, nil)
-	err := <-launchInBackground(eng, dap.LaunchConfig{Mode: "debug", Program: "."})
-	returned.Store(true)
-	if err != nil {
-		t.Skipf("Delve unavailable: %v", err)
-	}
-	defer func() { _, _ = eng.DebugControl(context.Background(), "stop") }()
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(states) == 0 {
-		t.Fatalf("expected DebugState to expose dlv build output while compiling")
-	}
-	for _, st := range states {
-		if st != "starting" {
-			t.Fatalf("DebugState while building = %q, want \"starting\" (all: %v)", st, states)
-		}
+	})
+	snap, err := eng.DebugState(t.Context())
+	if err != nil || snap == nil || snap.State == "starting" {
+		t.Fatalf("DebugState after launch: %+v, %v", snap, err)
 	}
 }
 
@@ -114,8 +88,9 @@ func TestDebugStateStaysStartingWhileBuilding(t *testing.T) {
 // compiling (the session is not installed yet) must reach the debuggee, including a
 // file whose breakpoints were all removed.
 func TestBreakpointsChangedDuringBuildTakeEffect(t *testing.T) {
+	const module = "example.com/bpbuild"
 	eng, root := newDebugWorkspace(t, map[string]string{
-		"go.mod":    "module example.com/bpbuild\n\ngo 1.24\n",
+		"go.mod":    "module " + module + "\n\ngo 1.24\n",
 		"main.go":   "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := compute(41)\n\tfmt.Println(\"result:\", x)\n}\n",
 		"helper.go": "package main\n\nfunc compute(v int) int {\n\tr := v + 1\n\treturn r\n}\n",
 	})
@@ -126,33 +101,14 @@ func TestBreakpointsChangedDuringBuildTakeEffect(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var toggled atomic.Bool
-	toggleErr := make(chan error, 1)
-	eng.SetHooks(func() {
-		snap, _ := eng.DebugState(ctx)
-		if !isBuildingOutput(snap) || !toggled.CompareAndSwap(false, true) {
-			return
+	withDebugBuild(t, eng, root, module, func() {
+		if added, err := eng.ToggleBreakpoint(ctx, mainPath, 6, "", "user"); err != nil || added {
+			t.Fatalf("remove main breakpoint: added=%t, err=%v", added, err)
 		}
-		go func() {
-			// While compiling: drop main.go's only breakpoint, add one in helper.go.
-			if _, err := eng.ToggleBreakpoint(ctx, mainPath, 6, "", "user"); err != nil {
-				toggleErr <- err
-				return
-			}
-			_, err := eng.ToggleBreakpoint(ctx, helperPath, 4, "", "user")
-			toggleErr <- err
-		}()
-	}, nil)
-	if err := <-launchInBackground(eng, dap.LaunchConfig{Mode: "debug", Program: "."}); err != nil {
-		t.Skipf("Delve unavailable: %v", err)
-	}
-	defer func() { _, _ = eng.DebugControl(ctx, "stop") }()
-	if !toggled.Load() {
-		t.Fatalf("never observed dlv build output to toggle breakpoints during")
-	}
-	if err := <-toggleErr; err != nil {
-		t.Fatal(err)
-	}
+		if added, err := eng.ToggleBreakpoint(ctx, helperPath, 4, "", "user"); err != nil || !added {
+			t.Fatalf("add helper breakpoint: added=%t, err=%v", added, err)
+		}
+	})
 
 	snap := waitDebugState(t, eng, 30*time.Second, func(s *dap.Snapshot) bool {
 		return s.State == "paused" || s.State == "exited"

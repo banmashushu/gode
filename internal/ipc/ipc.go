@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"gode/internal/dap"
@@ -53,7 +52,7 @@ func RemoveStaleSocket(rootDir string) error {
 		_ = conn.Close()
 		return nil
 	}
-	if !errors.Is(err, syscall.ECONNREFUSED) {
+	if !errors.Is(err, socketConnectionRefused) {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}

@@ -145,6 +145,22 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 // called once Delve has built the program, right before configurationDone, so edits
 // made while it was still compiling take effect.
 func StartWithBreakpoints(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints func() map[string][]BreakpointSpec, onChange func(Snapshot)) (*Client, error) {
+	adapter, err := connectAdapter(ctx, rootDir, cfg, onChange)
+	if err != nil {
+		return nil, err
+	}
+	return adapter.launch(ctx, breakpoints)
+}
+
+// A connected adapter is still starting until its launch handshake completes.
+// Keep the connection setup separate from building and configuring the debuggee.
+type connectedAdapter struct {
+	client     *Client
+	config     LaunchConfig
+	stderrTail func() string
+}
+
+func connectAdapter(ctx context.Context, rootDir string, cfg LaunchConfig, onChange func(Snapshot)) (*connectedAdapter, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, err
@@ -317,7 +333,12 @@ func StartWithBreakpoints(ctx context.Context, rootDir string, cfg LaunchConfig,
 	stderrMu.Unlock()
 
 	go c.readLoop()
+	return &connectedAdapter{client: c, config: cfg, stderrTail: getStderrTail}, nil
+}
 
+func (a *connectedAdapter) launch(ctx context.Context, breakpoints func() map[string][]BreakpointSpec) (*Client, error) {
+	c, cfg := a.client, a.config
+	absRoot := c.rootDir
 	// 1. initialize
 	if _, err := c.request(ctx, "initialize", map[string]any{
 		"clientID":                     "gode",
@@ -382,7 +403,7 @@ func StartWithBreakpoints(ctx context.Context, rootDir string, cfg LaunchConfig,
 	enrichLaunchErr := func(baseErr error) error {
 		detail := c.buildErrorSummary()
 		if detail == "" {
-			detail = getStderrTail()
+			detail = a.stderrTail()
 		}
 		if detail != "" && !strings.Contains(baseErr.Error(), detail) {
 			return fmt.Errorf("dap %s: %w\n%s", reqCmd, baseErr, detail)
@@ -699,6 +720,9 @@ func ensurePathInEnv(env []string, dirs ...string) []string {
 	return append(out, "PATH="+merged)
 }
 
+// ErrDelveNotFound indicates that none of the supported locations contains dlv.
+var ErrDelveNotFound = errors.New("未找到 dlv (Delve) 调试器，请运行 `go install github.com/go-delve/delve/cmd/dlv@latest`")
+
 func findDlv() (string, error) {
 	if p, err := exec.LookPath("dlv"); err == nil {
 		return p, nil
@@ -750,7 +774,7 @@ func findDlv() (string, error) {
 			}
 		}
 	}
-	return "", errors.New("未找到 dlv (Delve) 调试器，请运行 `go install github.com/go-delve/delve/cmd/dlv@latest`")
+	return "", ErrDelveNotFound
 }
 
 // Snapshot returns a copy of the current debug state.

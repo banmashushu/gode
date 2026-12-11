@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -990,6 +991,7 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 
 // RunOptions configures optional initial target file/line and workspace lifecycle hooks.
 type RunOptions struct {
+	OnOpenDocument           func(path string)
 	InitialFile              string
 	InitialLine              int
 	InitialCol               int
@@ -1056,6 +1058,14 @@ func RunWithOptions(eng *engine.Engine, mcpLabel string, opts RunOptions) error 
 			persistOpenWindowsSnapshot()
 		}
 	})
+	if runtime.GOOS == "darwin" && opts.OnOpenDocument != nil {
+		// Register before Run for cold launches. The window restoration callback
+		// was registered first, so the document is opened and focused afterwards.
+		off := mygo.App.OnOpenFile(func(path string) {
+			mygo.App.WhenReady(func() { opts.OnOpenDocument(path) })
+		})
+		defer off()
+	}
 	return mygo.App.Run()
 }
 

@@ -98,8 +98,28 @@ func TestScheduledCheckoutEditsIsolatedHEAD(t *testing.T) {
 		t.Fatal("expected an independent detached checkout")
 	}
 	historical, err := manager.Store().Load(run.ExecutionRoot, run.SessionID)
-	if err != nil || historical.WorkspaceRoot != run.ExecutionRoot {
+	if err != nil {
 		t.Fatalf("missing checkout history: %v", err)
+	}
+	// Windows keeps a case-folded schedule-store path, while Git may return
+	// the same worktree using the on-disk spelling.
+	claimedRoot, err := os.Stat(run.ExecutionRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historyRoot, err := os.Stat(historical.WorkspaceRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(claimedRoot, historyRoot) || historical.ID != run.SessionID {
+		t.Fatalf("run %s in %q loaded session %s in %q", run.SessionID, run.ExecutionRoot, historical.ID, historical.WorkspaceRoot)
+	}
+	if len(historical.Messages) != 2 || historical.Messages[0].Text != "Update report.txt" ||
+		!historical.Messages[1].Done || historical.Messages[1].PlainText() != "Completed" {
+		t.Fatalf("incomplete checkout transcript: %+v", historical.Messages)
+	}
+	if _, err := manager.Store().Load(root, run.SessionID); !os.IsNotExist(err) {
+		t.Fatalf("checkout session must be absent from the original workspace, got %v", err)
 	}
 	if ac, _ := host.ActiveContext(context.Background()); len(ac.OpenFiles) != 0 {
 		t.Fatalf("scheduled edits opened a document in the foreground: %+v", ac)

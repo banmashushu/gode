@@ -6,7 +6,7 @@ APP_DIR="$ROOT_DIR/dist/Gode.app"
 BIN_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 ASSETS_DIR="$ROOT_DIR/assets"
-VERSION="${VERSION:-$(python3 -c 'import json; print(json.load(open("'"$ROOT_DIR"'/mygo.json"))["version"])')}"
+VERSION="${VERSION:-$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$ROOT_DIR/mygo.json")}"
 
 echo "Building Gode v$VERSION for macOS..."
 mkdir -p "$BIN_DIR" "$RES_DIR" "$ASSETS_DIR"
@@ -51,6 +51,22 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
+
+# Advertise the same Finder document types as the MyGo release build.
+python3 - "$ROOT_DIR/mygo.json" "$APP_DIR/Contents/Info.plist" <<'PYPLIST'
+import json
+import plistlib
+import sys
+
+manifest_path, plist_path = sys.argv[1:]
+with open(manifest_path, encoding="utf-8") as manifest:
+    types = json.load(manifest)["macos"]["infoPlist"]["CFBundleDocumentTypes"]
+with open(plist_path, "rb") as plist:
+    info = plistlib.load(plist)
+info["CFBundleDocumentTypes"] = types
+with open(plist_path, "wb") as plist:
+    plistlib.dump(info, plist)
+PYPLIST
 
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true

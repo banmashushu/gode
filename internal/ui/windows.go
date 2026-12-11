@@ -30,11 +30,22 @@ var (
 	windowSessionDisabled      atomic.Bool
 	saveOpenWindowsFunc        = config.SaveOpenWindows
 	focusWindowFunc            = func(w *mygo.Window) {
-		if w != nil {
-			w.Focus()
+		if w != nil && !w.IsDestroyed() {
+			restoreAndFocus(w)
 		}
 	}
 )
+
+func restoreAndFocus(w interface {
+	IsMinimized() bool
+	Restore()
+	Focus()
+}) {
+	if w.IsMinimized() {
+		w.Restore()
+	}
+	w.Focus()
+}
 
 func canonicalWorkspaceKey(dir string) string {
 	clean := filepath.Clean(strings.TrimSpace(dir))
@@ -50,6 +61,19 @@ func canonicalWorkspaceKey(dir string) string {
 	return clean
 }
 
+// liveWindowAppLocked returns an editor that still owns this native window.
+// Callers hold winRegMu and route open requests on the UI thread.
+func liveWindowAppLocked(w *mygo.Window) *App {
+	if w == nil || w.IsDestroyed() {
+		return nil
+	}
+	app := windowApps[w]
+	if app == nil || app.win != w || app.eng == nil {
+		return nil
+	}
+	return app
+}
+
 // FocusExistingWindow brings an already-open Gode workspace window for dir to
 // the foreground instead of opening a duplicate window / second gopls process.
 func FocusExistingWindow(dir string) bool {
@@ -60,8 +84,8 @@ func FocusExistingWindow(dir string) bool {
 	winRegMu.Lock()
 	var match *mygo.Window
 	for _, w := range windowOrder {
-		app := windowApps[w]
-		if app == nil || app.eng == nil {
+		app := liveWindowAppLocked(w)
+		if app == nil {
 			continue
 		}
 		if canonicalWorkspaceKey(app.eng.RootDir()) == target {
@@ -363,6 +387,15 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 	_ = openWorkspaceWindow(eng, mcpLabel, opts)
 }
 
+func (a *App) openInitialFile(path string, line, col int) {
+	if line > 0 || col > 0 {
+		a.navigateTo(path, line, col)
+		return
+	}
+	// A document-open event selects the restored tab without moving its caret.
+	a.openFileTab(path)
+}
+
 func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *mygo.Window {
 	isRestoredBg := opts.RestoredBackground || restoringBackgroundWindows.Load()
 	a := newAppWithOptions(eng, mcpLabel, config.DefaultPath(), true, isRestoredBg)
@@ -375,7 +408,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 	if opts.DiffLeft != "" && opts.DiffRight != "" {
 		a.openCompareDiffTab(opts.DiffLeft, opts.DiffRight)
 	} else if opts.InitialFile != "" {
-		a.navigateTo(opts.InitialFile, max(1, opts.InitialLine), max(1, opts.InitialCol))
+		a.openInitialFile(opts.InitialFile, opts.InitialLine, opts.InitialCol)
 	}
 	a.bindEngineHooks(eng)
 	eng.StartWatcher(1200 * time.Millisecond)

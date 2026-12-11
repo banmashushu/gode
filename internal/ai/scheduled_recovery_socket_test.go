@@ -35,11 +35,16 @@ func TestRecoverInterruptedRunUnlinksAbandonedToolSocket(t *testing.T) {
 		t.Fatalf("recover: %v %v", ok, err)
 	}
 	defer s.ReleaseRunner()
+	_, runs, err := s.Snapshot()
+	if err != nil || len(runs) != 1 || runs[0].Status != RunInterrupted || runs[0].Error != "" {
+		t.Fatalf("interrupted run: %+v %v", runs, err)
+	}
 	if _, err = os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("endpoint was not recovered: %v", err)
 	}
-	_, runs, err := s.Snapshot()
-	if err != nil || len(runs) != 1 || runs[0].Status != RunInterrupted {
-		t.Fatalf("interrupted run: %+v %v", runs, err)
+	reopened, err := net.ListenUnix("unix", addr)
+	if err != nil {
+		t.Fatalf("rebind recovered endpoint: %v", err)
 	}
+	_ = reopened.Close()
 }

@@ -118,7 +118,147 @@
   "macos": {
     "minimumSystemVersion": "13.0",
     "infoPlist": {
-      "LSApplicationCategoryType": "public.app-category.developer-tools"
+      "LSApplicationCategoryType": "public.app-category.developer-tools",
+      "CFBundleDocumentTypes": [
+        {
+          "CFBundleTypeName": "Go Source File",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Default",
+          "CFBundleTypeExtensions": [
+            "go",
+            "mod",
+            "work"
+          ],
+          "CFBundleTypeMIMETypes": [
+            "text/x-go"
+          ]
+        },
+        {
+          "CFBundleTypeName": "TypeScript / JavaScript Source File",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Default",
+          "CFBundleTypeExtensions": [
+            "ts",
+            "tsx",
+            "mts",
+            "cts",
+            "js",
+            "jsx",
+            "mjs",
+            "cjs"
+          ],
+          "CFBundleTypeMIMETypes": [
+            "text/javascript"
+          ]
+        },
+        {
+          "CFBundleTypeName": "Python Source File",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Default",
+          "CFBundleTypeExtensions": [
+            "py",
+            "pyi"
+          ],
+          "CFBundleTypeMIMETypes": [
+            "text/x-python"
+          ]
+        },
+        {
+          "CFBundleTypeName": "Rust Source File",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Default",
+          "CFBundleTypeExtensions": [
+            "rs"
+          ],
+          "CFBundleTypeMIMETypes": [
+            "text/x-rustsrc"
+          ]
+        },
+        {
+          "CFBundleTypeName": "JVM Source File",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Default",
+          "CFBundleTypeExtensions": [
+            "java",
+            "kt",
+            "kts"
+          ],
+          "CFBundleTypeMIMETypes": [
+            "text/x-java-source"
+          ]
+        },
+        {
+          "CFBundleTypeName": "Systems Source File",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Default",
+          "CFBundleTypeExtensions": [
+            "c",
+            "h",
+            "cpp",
+            "cc",
+            "cxx",
+            "hpp",
+            "swift",
+            "zig"
+          ],
+          "CFBundleTypeMIMETypes": [
+            "text/x-c"
+          ]
+        },
+        {
+          "CFBundleTypeName": "Source & Configuration File",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Default",
+          "CFBundleTypeExtensions": [
+            "json",
+            "jsonl",
+            "ndjson",
+            "yaml",
+            "yml",
+            "toml",
+            "xml",
+            "md",
+            "mdx",
+            "markdown",
+            "csv",
+            "tsv",
+            "sql",
+            "proto",
+            "sh",
+            "zsh",
+            "bash",
+            "html",
+            "css",
+            "scss",
+            "txt"
+          ],
+          "CFBundleTypeMIMETypes": [
+            "text/plain"
+          ]
+        },
+        {
+          "CFBundleTypeName": "Document & Spreadsheet File",
+          "CFBundleTypeRole": "Viewer",
+          "LSHandlerRank": "Default",
+          "CFBundleTypeExtensions": [
+            "xlsx",
+            "xlsm",
+            "docx",
+            "pdf"
+          ],
+          "CFBundleTypeMIMETypes": [
+            "application/octet-stream"
+          ]
+        },
+        {
+          "CFBundleTypeName": "Workspace Folder",
+          "CFBundleTypeRole": "Viewer",
+          "LSItemContentTypes": [
+            "public.folder"
+          ],
+          "LSHandlerRank": "None"
+        }
+      ]
     }
   }
 }
