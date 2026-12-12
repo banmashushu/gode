@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gode/internal/dap"
+	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/gotools"
@@ -29,6 +30,15 @@ type AutoAttachService struct {
 	gui       *Client
 	lastProbe time.Time
 }
+
+var (
+	_ engine.Service                 = (*AutoAttachService)(nil)
+	_ engine.CodeActionApplier       = (*AutoAttachService)(nil)
+	_ engine.HierarchyProvider       = (*AutoAttachService)(nil)
+	_ engine.DebugAdvancedController = (*AutoAttachService)(nil)
+	_ engine.DebugM2Controller       = (*AutoAttachService)(nil)
+	_ engine.DepsController          = (*AutoAttachService)(nil)
+)
 
 // NewAutoAttach creates a Late-Attach proxy around fallback for rootDir.
 func NewAutoAttach(rootDir string, fallback engine.Service) *AutoAttachService {
@@ -418,6 +428,160 @@ func (a *AutoAttachService) RequestMCPPermission(ctx context.Context, tool, risk
 func (a *AutoAttachService) RecordMCPCall(ctx context.Context, rec engine.MCPCallRecord) error {
 	s := a.target()
 	err := s.RecordMCPCall(ctx, rec)
+	a.detachOnConnErr(s, err)
+	return err
+}
+
+func (a *AutoAttachService) CallHierarchy(ctx context.Context, path string, line, col int, direction string, maxDepth int) ([]engine.HierarchyNode, error) {
+	s := a.target()
+	hp, ok := s.(engine.HierarchyProvider)
+	if !ok {
+		return nil, errors.New("call hierarchy not supported by backend service")
+	}
+	v, err := hp.CallHierarchy(ctx, path, line, col, direction, maxDepth)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) TypeHierarchy(ctx context.Context, path string, line, col int, direction string, maxDepth int) ([]engine.HierarchyNode, error) {
+	s := a.target()
+	hp, ok := s.(engine.HierarchyProvider)
+	if !ok {
+		return nil, errors.New("type hierarchy not supported by backend service")
+	}
+	v, err := hp.TypeHierarchy(ctx, path, line, col, direction, maxDepth)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugSetVariable(ctx context.Context, parentRef int, name, value string) (dap.Variable, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DebugAdvancedController)
+	if !ok {
+		return dap.Variable{}, errors.New("debug variable mutation not supported by backend service")
+	}
+	v, err := ctrl.DebugSetVariable(ctx, parentRef, name, value)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugWatches(ctx context.Context) ([]string, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DebugAdvancedController)
+	if !ok {
+		return nil, errors.New("debug watches not supported by backend service")
+	}
+	v, err := ctrl.DebugWatches(ctx)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugSetWatches(ctx context.Context, exprs []string) (*dap.Snapshot, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DebugAdvancedController)
+	if !ok {
+		return nil, errors.New("debug watches not supported by backend service")
+	}
+	v, err := ctrl.DebugSetWatches(ctx, exprs)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugSetBreakpointsMuted(ctx context.Context, muted bool) (*dap.Snapshot, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DebugAdvancedController)
+	if !ok {
+		return nil, errors.New("debug breakpoint muting not supported by backend service")
+	}
+	v, err := ctrl.DebugSetBreakpointsMuted(ctx, muted)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugSetExceptionFilters(ctx context.Context, filters []string) (*dap.Snapshot, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DebugAdvancedController)
+	if !ok {
+		return nil, errors.New("debug exception filters not supported by backend service")
+	}
+	v, err := ctrl.DebugSetExceptionFilters(ctx, filters)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugSelectThread(ctx context.Context, threadID int) (*dap.Snapshot, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DebugM2Controller)
+	if !ok {
+		return nil, errors.New("debug thread selection not supported by backend service")
+	}
+	v, err := ctrl.DebugSelectThread(ctx, threadID)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugDumpGoroutines(ctx context.Context) (string, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DebugM2Controller)
+	if !ok {
+		return "", errors.New("debug goroutine dump not supported by backend service")
+	}
+	v, err := ctrl.DebugDumpGoroutines(ctx)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DiscoverDebugProcesses(ctx context.Context) ([]dap.ProcessInfo, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DebugM2Controller)
+	if !ok {
+		return nil, errors.New("debug process discovery not supported by backend service")
+	}
+	v, err := ctrl.DiscoverDebugProcesses(ctx)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DepsList(ctx context.Context, root string, includeUpdates bool) ([]*deps.DependencyGraph, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DepsController)
+	if !ok {
+		return nil, errors.New("dependency inspection not supported by backend service")
+	}
+	v, err := ctrl.DepsList(ctx, root, includeUpdates)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DepsSync(ctx context.Context, root, providerID, actionID string) (string, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DepsController)
+	if !ok {
+		return "", errors.New("dependency sync not supported by backend service")
+	}
+	v, err := ctrl.DepsSync(ctx, root, providerID, actionID)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DepsVulnCheck(ctx context.Context, root, providerID string) ([]deps.VulnAlert, error) {
+	s := a.target()
+	ctrl, ok := s.(engine.DepsController)
+	if !ok {
+		return nil, errors.New("dependency vulnerability checking not supported by backend service")
+	}
+	v, err := ctrl.DepsVulnCheck(ctx, root, providerID)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) UpdateBreakpointSpec(path string, line int, enabled *bool, condition, hitCondition, logMessage string) error {
+	s := a.target()
+	updater, ok := s.(breakpointSpecUpdater)
+	if !ok {
+		return errors.New("breakpoint spec updates not supported by backend service")
+	}
+	err := updater.UpdateBreakpointSpec(path, line, enabled, condition, hitCondition, logMessage)
 	a.detachOnConnErr(s, err)
 	return err
 }

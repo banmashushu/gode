@@ -21,6 +21,7 @@ import (
 	"gode/internal/buildinfo"
 	"gode/internal/config"
 	"gode/internal/dap"
+	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/gotools"
@@ -364,8 +365,10 @@ func isPathWithinDir(target, dir string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-// RoutingService implements engine.Service and engine.CodeActionApplier by
-// dynamically routing each MCP call to the matching open Gode window.
+// RoutingService implements engine.Service, engine.CodeActionApplier,
+// engine.HierarchyProvider, engine.DebugAdvancedController,
+// engine.DebugM2Controller, and engine.DepsController by dynamically routing
+// each MCP call to the matching open Gode window.
 type RoutingService struct {
 	reg         *WindowRegistry
 	fixedWindow bool
@@ -373,6 +376,15 @@ type RoutingService struct {
 	mu         sync.RWMutex
 	pinnedHint string
 }
+
+var (
+	_ engine.Service                 = (*RoutingService)(nil)
+	_ engine.CodeActionApplier       = (*RoutingService)(nil)
+	_ engine.HierarchyProvider       = (*RoutingService)(nil)
+	_ engine.DebugAdvancedController = (*RoutingService)(nil)
+	_ engine.DebugM2Controller       = (*RoutingService)(nil)
+	_ engine.DepsController          = (*RoutingService)(nil)
+)
 
 // NewRoutingService creates a dynamic multi-window engine.Service router.
 // When fixedWindow is true and initialHint is non-empty, the router stays
@@ -495,7 +507,7 @@ func (rs *RoutingService) resolveFromArgsJSON(argsJSON string) (*engine.Engine, 
 		return rs.resolveDefault()
 	}
 	var absPaths []string
-	for _, k := range []string{"path", "old_path", "new_path", "program"} {
+	for _, k := range []string{"path", "old_path", "new_path", "program", "work_dir"} {
 		if v, ok := raw[k].(string); ok && filepath.IsAbs(strings.TrimSpace(v)) {
 			absPaths = append(absPaths, v)
 		}
@@ -509,7 +521,7 @@ func (rs *RoutingService) resolveFromArgsJSON(argsJSON string) (*engine.Engine, 
 		}
 	}
 	var rootHint string
-	for _, k := range []string{"root", "workspace"} {
+	for _, k := range []string{"root", "workspace", "work_dir"} {
 		if v, ok := raw[k].(string); ok && strings.TrimSpace(v) != "" {
 			rootHint = v
 			break
@@ -726,12 +738,36 @@ func (rs *RoutingService) ApplyCodeAction(ctx context.Context, action engine.Cod
 	return touched, err
 }
 
+func (rs *RoutingService) CallHierarchy(ctx context.Context, path string, line, col int, direction string, maxDepth int) ([]engine.HierarchyNode, error) {
+	eng, err := rs.resolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return eng.CallHierarchy(ctx, path, line, col, direction, maxDepth)
+}
+
+func (rs *RoutingService) TypeHierarchy(ctx context.Context, path string, line, col int, direction string, maxDepth int) ([]engine.HierarchyNode, error) {
+	eng, err := rs.resolvePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return eng.TypeHierarchy(ctx, path, line, col, direction, maxDepth)
+}
+
 func (rs *RoutingService) ToggleBreakpoint(ctx context.Context, path string, line int, condition, source string) (bool, error) {
 	eng, err := rs.resolvePath(path)
 	if err != nil {
 		return false, err
 	}
 	return eng.ToggleBreakpoint(ctx, path, line, condition, source)
+}
+
+func (rs *RoutingService) UpdateBreakpointSpec(path string, line int, enabled *bool, condition, hitCondition, logMessage string) error {
+	eng, err := rs.resolvePath(path)
+	if err != nil {
+		return err
+	}
+	return eng.UpdateBreakpointSpec(path, line, enabled, condition, hitCondition, logMessage)
 }
 
 func (rs *RoutingService) ListBreakpoints(ctx context.Context) ([]engine.Breakpoint, error) {
@@ -743,7 +779,7 @@ func (rs *RoutingService) ListBreakpoints(ctx context.Context) ([]engine.Breakpo
 }
 
 func (rs *RoutingService) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Snapshot, error) {
-	eng, err := rs.resolvePath(cfg.Program)
+	eng, err := rs.resolveRoot(cfg.WorkDir, cfg.Program)
 	if err != nil {
 		return nil, err
 	}
@@ -782,6 +818,70 @@ func (rs *RoutingService) DebugSelectFrame(ctx context.Context, frameID int) (*d
 	return eng.DebugSelectFrame(ctx, frameID)
 }
 
+func (rs *RoutingService) DebugSetVariable(ctx context.Context, parentRef int, name, value string) (dap.Variable, error) {
+	eng, err := rs.resolveDefault()
+	if err != nil {
+		return dap.Variable{}, err
+	}
+	return eng.DebugSetVariable(ctx, parentRef, name, value)
+}
+
+func (rs *RoutingService) DebugWatches(ctx context.Context) ([]string, error) {
+	eng, err := rs.resolveDefault()
+	if err != nil {
+		return nil, err
+	}
+	return eng.DebugWatches(ctx)
+}
+
+func (rs *RoutingService) DebugSetWatches(ctx context.Context, exprs []string) (*dap.Snapshot, error) {
+	eng, err := rs.resolveDefault()
+	if err != nil {
+		return nil, err
+	}
+	return eng.DebugSetWatches(ctx, exprs)
+}
+
+func (rs *RoutingService) DebugSetBreakpointsMuted(ctx context.Context, muted bool) (*dap.Snapshot, error) {
+	eng, err := rs.resolveDefault()
+	if err != nil {
+		return nil, err
+	}
+	return eng.DebugSetBreakpointsMuted(ctx, muted)
+}
+
+func (rs *RoutingService) DebugSetExceptionFilters(ctx context.Context, filters []string) (*dap.Snapshot, error) {
+	eng, err := rs.resolveDefault()
+	if err != nil {
+		return nil, err
+	}
+	return eng.DebugSetExceptionFilters(ctx, filters)
+}
+
+func (rs *RoutingService) DebugSelectThread(ctx context.Context, threadID int) (*dap.Snapshot, error) {
+	eng, err := rs.resolveDefault()
+	if err != nil {
+		return nil, err
+	}
+	return eng.DebugSelectThread(ctx, threadID)
+}
+
+func (rs *RoutingService) DebugDumpGoroutines(ctx context.Context) (string, error) {
+	eng, err := rs.resolveDefault()
+	if err != nil {
+		return "", err
+	}
+	return eng.DebugDumpGoroutines(ctx)
+}
+
+func (rs *RoutingService) DiscoverDebugProcesses(ctx context.Context) ([]dap.ProcessInfo, error) {
+	eng, err := rs.resolveDefault()
+	if err != nil {
+		return nil, err
+	}
+	return eng.DiscoverDebugProcesses(ctx)
+}
+
 func (rs *RoutingService) RunTests(ctx context.Context, req gotools.TestRequest) (*gotools.TestReport, error) {
 	eng, err := rs.resolveRoot(req.Root)
 	if err != nil {
@@ -804,6 +904,30 @@ func (rs *RoutingService) RunGoCheck(ctx context.Context, kind, pkg, root string
 		return nil, err
 	}
 	return eng.RunGoCheck(ctx, kind, pkg, root)
+}
+
+func (rs *RoutingService) DepsList(ctx context.Context, root string, includeUpdates bool) ([]*deps.DependencyGraph, error) {
+	eng, err := rs.resolveRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	return eng.DepsList(ctx, root, includeUpdates)
+}
+
+func (rs *RoutingService) DepsSync(ctx context.Context, root, providerID, actionID string) (string, error) {
+	eng, err := rs.resolveRoot(root)
+	if err != nil {
+		return "", err
+	}
+	return eng.DepsSync(ctx, root, providerID, actionID)
+}
+
+func (rs *RoutingService) DepsVulnCheck(ctx context.Context, root, providerID string) ([]deps.VulnAlert, error) {
+	eng, err := rs.resolveRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	return eng.DepsVulnCheck(ctx, root, providerID)
 }
 
 func (rs *RoutingService) WorkspaceSearch(ctx context.Context, req engine.SearchRequest) ([]engine.SearchMatch, error) {

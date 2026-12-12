@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"gode/internal/dap"
+	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/gotools"
@@ -462,17 +463,212 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 			return nil, err
 		}
 		return nil, s.svc.RecordMCPCall(ctx, p)
+	case "call_hierarchy":
+		hp, ok := s.svc.(engine.HierarchyProvider)
+		if !ok {
+			return nil, errors.New("call hierarchy not supported by backend service")
+		}
+		var p struct {
+			Path      string
+			Line      int
+			Col       int
+			Direction string
+			MaxDepth  int
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return hp.CallHierarchy(ctx, p.Path, p.Line, p.Col, p.Direction, p.MaxDepth)
+	case "type_hierarchy":
+		hp, ok := s.svc.(engine.HierarchyProvider)
+		if !ok {
+			return nil, errors.New("type hierarchy not supported by backend service")
+		}
+		var p struct {
+			Path      string
+			Line      int
+			Col       int
+			Direction string
+			MaxDepth  int
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return hp.TypeHierarchy(ctx, p.Path, p.Line, p.Col, p.Direction, p.MaxDepth)
+	case "debug_set_variable":
+		ctrl, ok := s.svc.(engine.DebugAdvancedController)
+		if !ok {
+			return nil, errors.New("debug variable mutation not supported by backend service")
+		}
+		var p struct {
+			ParentRef int
+			Name      string
+			Value     string
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return ctrl.DebugSetVariable(ctx, p.ParentRef, p.Name, p.Value)
+	case "debug_watches":
+		ctrl, ok := s.svc.(engine.DebugAdvancedController)
+		if !ok {
+			return nil, errors.New("debug watches not supported by backend service")
+		}
+		return ctrl.DebugWatches(ctx)
+	case "debug_set_watches":
+		ctrl, ok := s.svc.(engine.DebugAdvancedController)
+		if !ok {
+			return nil, errors.New("debug watches not supported by backend service")
+		}
+		var p struct {
+			Exprs []string
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return ctrl.DebugSetWatches(ctx, p.Exprs)
+	case "debug_set_breakpoints_muted":
+		ctrl, ok := s.svc.(engine.DebugAdvancedController)
+		if !ok {
+			return nil, errors.New("debug breakpoint muting not supported by backend service")
+		}
+		var p struct {
+			Muted bool
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return ctrl.DebugSetBreakpointsMuted(ctx, p.Muted)
+	case "debug_set_exception_filters":
+		ctrl, ok := s.svc.(engine.DebugAdvancedController)
+		if !ok {
+			return nil, errors.New("debug exception filters not supported by backend service")
+		}
+		var p struct {
+			Filters []string
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return ctrl.DebugSetExceptionFilters(ctx, p.Filters)
+	case "debug_select_thread":
+		ctrl, ok := s.svc.(engine.DebugM2Controller)
+		if !ok {
+			return nil, errors.New("debug thread selection not supported by backend service")
+		}
+		var p struct {
+			ThreadID int
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return ctrl.DebugSelectThread(ctx, p.ThreadID)
+	case "debug_dump_goroutines":
+		ctrl, ok := s.svc.(engine.DebugM2Controller)
+		if !ok {
+			return nil, errors.New("debug goroutine dump not supported by backend service")
+		}
+		return ctrl.DebugDumpGoroutines(ctx)
+	case "discover_debug_processes":
+		ctrl, ok := s.svc.(engine.DebugM2Controller)
+		if !ok {
+			return nil, errors.New("debug process discovery not supported by backend service")
+		}
+		return ctrl.DiscoverDebugProcesses(ctx)
+	case "deps_list":
+		ctrl, ok := s.svc.(engine.DepsController)
+		if !ok {
+			return nil, errors.New("dependency inspection not supported by backend service")
+		}
+		var p struct {
+			Root           string
+			IncludeUpdates bool
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return ctrl.DepsList(ctx, p.Root, p.IncludeUpdates)
+	case "deps_sync":
+		ctrl, ok := s.svc.(engine.DepsController)
+		if !ok {
+			return nil, errors.New("dependency sync not supported by backend service")
+		}
+		var p struct {
+			Root       string
+			ProviderID string
+			ActionID   string
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return ctrl.DepsSync(ctx, p.Root, p.ProviderID, p.ActionID)
+	case "deps_vulncheck":
+		ctrl, ok := s.svc.(engine.DepsController)
+		if !ok {
+			return nil, errors.New("dependency vulnerability checking not supported by backend service")
+		}
+		var p struct {
+			Root       string
+			ProviderID string
+		}
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+		}
+		return ctrl.DepsVulnCheck(ctx, p.Root, p.ProviderID)
+	case "update_breakpoint_spec":
+		updater, ok := s.svc.(breakpointSpecUpdater)
+		if !ok {
+			return nil, errors.New("breakpoint spec updates not supported by backend service")
+		}
+		var p struct {
+			Path         string
+			Line         int
+			Enabled      *bool
+			Condition    string
+			HitCondition string
+			LogMessage   string
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		return nil, updater.UpdateBreakpointSpec(p.Path, p.Line, p.Enabled, p.Condition, p.HitCondition, p.LogMessage)
 	default:
 		return nil, fmt.Errorf("unknown ipc method %q", method)
 	}
 }
 
-// Client implements engine.Service by forwarding calls over a Unix socket to a
-// live GUI instance.
+type breakpointSpecUpdater interface {
+	UpdateBreakpointSpec(path string, line int, enabled *bool, condition, hitCondition, logMessage string) error
+}
+
+// Client implements engine.Service, engine.HierarchyProvider,
+// engine.DebugAdvancedController, engine.DebugM2Controller, and
+// engine.DepsController by forwarding calls over a Unix socket to a live GUI
+// instance.
 type Client struct {
 	sockPath string
 	httpCli  *http.Client
 }
+
+var (
+	_ engine.Service                 = (*Client)(nil)
+	_ engine.HierarchyProvider       = (*Client)(nil)
+	_ engine.DebugAdvancedController = (*Client)(nil)
+	_ engine.DebugM2Controller       = (*Client)(nil)
+	_ engine.DepsController          = (*Client)(nil)
+)
 
 // Dial attempts to connect to a running GUI instance for rootDir.
 func Dial(rootDir string) (*Client, error) {
@@ -791,4 +987,117 @@ func (c *Client) GitStage(ctx context.Context, paths []string, root string) erro
 
 func (c *Client) GitCommit(ctx context.Context, message, root string) error {
 	return c.call(ctx, "git_commit", map[string]any{"Message": message, "Root": root}, nil)
+}
+
+func (c *Client) CallHierarchy(ctx context.Context, path string, line, col int, direction string, maxDepth int) ([]engine.HierarchyNode, error) {
+	var out []engine.HierarchyNode
+	err := c.call(ctx, "call_hierarchy", map[string]any{
+		"Path": path, "Line": line, "Col": col, "Direction": direction, "MaxDepth": maxDepth,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) TypeHierarchy(ctx context.Context, path string, line, col int, direction string, maxDepth int) ([]engine.HierarchyNode, error) {
+	var out []engine.HierarchyNode
+	err := c.call(ctx, "type_hierarchy", map[string]any{
+		"Path": path, "Line": line, "Col": col, "Direction": direction, "MaxDepth": maxDepth,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) DebugSetVariable(ctx context.Context, parentRef int, name, value string) (dap.Variable, error) {
+	var out dap.Variable
+	err := c.call(ctx, "debug_set_variable", map[string]any{
+		"ParentRef": parentRef, "Name": name, "Value": value,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) DebugWatches(ctx context.Context) ([]string, error) {
+	var out []string
+	err := c.call(ctx, "debug_watches", nil, &out)
+	return out, err
+}
+
+func (c *Client) DebugSetWatches(ctx context.Context, exprs []string) (*dap.Snapshot, error) {
+	var out *dap.Snapshot
+	if err := c.call(ctx, "debug_set_watches", map[string]any{"Exprs": exprs}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) DebugSetBreakpointsMuted(ctx context.Context, muted bool) (*dap.Snapshot, error) {
+	var out *dap.Snapshot
+	if err := c.call(ctx, "debug_set_breakpoints_muted", map[string]any{"Muted": muted}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) DebugSetExceptionFilters(ctx context.Context, filters []string) (*dap.Snapshot, error) {
+	var out *dap.Snapshot
+	if err := c.call(ctx, "debug_set_exception_filters", map[string]any{"Filters": filters}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) DebugSelectThread(ctx context.Context, threadID int) (*dap.Snapshot, error) {
+	var out *dap.Snapshot
+	if err := c.call(ctx, "debug_select_thread", map[string]any{"ThreadID": threadID}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) DebugDumpGoroutines(ctx context.Context) (string, error) {
+	var out string
+	err := c.call(ctx, "debug_dump_goroutines", nil, &out)
+	return out, err
+}
+
+func (c *Client) DiscoverDebugProcesses(ctx context.Context) ([]dap.ProcessInfo, error) {
+	var out []dap.ProcessInfo
+	err := c.call(ctx, "discover_debug_processes", nil, &out)
+	return out, err
+}
+
+func (c *Client) DepsList(ctx context.Context, root string, includeUpdates bool) ([]*deps.DependencyGraph, error) {
+	var out []*deps.DependencyGraph
+	err := c.call(ctx, "deps_list", map[string]any{
+		"Root":           root,
+		"IncludeUpdates": includeUpdates,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) DepsSync(ctx context.Context, root, providerID, actionID string) (string, error) {
+	var out string
+	err := c.call(ctx, "deps_sync", map[string]any{
+		"Root":       root,
+		"ProviderID": providerID,
+		"ActionID":   actionID,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) DepsVulnCheck(ctx context.Context, root, providerID string) ([]deps.VulnAlert, error) {
+	var out []deps.VulnAlert
+	err := c.call(ctx, "deps_vulncheck", map[string]any{
+		"Root":       root,
+		"ProviderID": providerID,
+	}, &out)
+	return out, err
+}
+
+func (c *Client) UpdateBreakpointSpec(path string, line int, enabled *bool, condition, hitCondition, logMessage string) error {
+	return c.call(context.Background(), "update_breakpoint_spec", map[string]any{
+		"Path":         path,
+		"Line":         line,
+		"Enabled":      enabled,
+		"Condition":    condition,
+		"HitCondition": hitCondition,
+		"LogMessage":   logMessage,
+	}, nil)
 }

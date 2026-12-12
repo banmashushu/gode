@@ -4,8 +4,10 @@ import (
 	"context"
 
 	"gode/internal/dap"
+	"gode/internal/deps"
 	"gode/internal/git"
 	"gode/internal/gotools"
+	"gode/internal/lsp"
 )
 
 // FileEntry represents a file inside the workspace.
@@ -62,6 +64,17 @@ type ImplChoicesResult struct {
 	Choices       []NavChoice `json:"choices,omitempty"`
 }
 
+// IfaceGutterMark represents a GoLand-style interface implementation gutter badge
+// (↑ Implements or ↓ Implemented By) attached to a 0-based document line.
+type IfaceGutterMark struct {
+	Line0     int            `json:"line0"`
+	Direction string         `json:"direction"` // "up" (Implements) or "down" (Implemented By)
+	Symbol    string         `json:"symbol"`
+	Count     int            `json:"count"`
+	Targets   []LocationInfo `json:"targets,omitempty"`
+	Choices   []NavChoice    `json:"choices,omitempty"`
+}
+
 // UsageItem represents a single reference/callsite returned by Find Usages.
 type UsageItem struct {
 	Location LocationInfo        `json:"location"`
@@ -94,11 +107,64 @@ type HoverInfo struct {
 
 // Breakpoint represents a shared breakpoint synchronized between GUI and AI/DAP.
 type Breakpoint struct {
-	Path      string `json:"path"`
-	RelPath   string `json:"rel_path"`
-	Line      int    `json:"line"` // 1-based
-	Condition string `json:"condition,omitempty"`
-	Source    string `json:"source"` // "user" or "ai"
+	Path         string `json:"path"`
+	RelPath      string `json:"rel_path"`
+	Line         int    `json:"line"`              // 1-based
+	Enabled      *bool  `json:"enabled,omitempty"` // nil treated as true
+	Condition    string `json:"condition,omitempty"`
+	HitCondition string `json:"hit_condition,omitempty"`
+	LogMessage   string `json:"log_message,omitempty"`
+	Source       string `json:"source"` // "user" or "ai"
+}
+
+// IsEnabled reports whether this breakpoint is active (nil defaults to true).
+func (b Breakpoint) IsEnabled() bool { return b.Enabled == nil || *b.Enabled }
+
+// HierarchyNode represents a single symbol node in an LSP call or type hierarchy tree.
+type HierarchyNode struct {
+	Key       string                 `json:"key"` // canonical cycle key URI:Line:Name
+	Name      string                 `json:"name"`
+	Detail    string                 `json:"detail,omitempty"`
+	Kind      string                 `json:"kind"`
+	Path      string                 `json:"path"`
+	RelPath   string                 `json:"rel_path"`
+	Line      int                    `json:"line"` // 1-based
+	Col       int                    `json:"col"`  // 1-based
+	CallSites []LocationInfo         `json:"call_sites,omitempty"`
+	RawCall   *lsp.CallHierarchyItem `json:"-"` // opaque handle for lazy expansion
+	RawType   *lsp.TypeHierarchyItem `json:"-"` // opaque handle for lazy expansion
+	Children  []HierarchyNode        `json:"children,omitempty"`
+	Cyclic    bool                   `json:"cyclic,omitempty"`
+}
+
+// HighlightSpan represents a symbol occurrence returned by textDocument/documentHighlight.
+type HighlightSpan struct {
+	Line        int `json:"line"`         // 1-based
+	Col         int `json:"col"`          // 1-based
+	EndLine     int `json:"end_line"`     // 1-based
+	EndCol      int `json:"end_col"`      // 1-based
+	StartOffset int `json:"start_offset"` // 0-based UTF-8 byte offset
+	EndOffset   int `json:"end_offset"`   // 0-based UTF-8 byte offset
+	Kind        int `json:"kind"`         // 1=text, 2=read, 3=write
+}
+
+// SelectionSpan represents a syntactic range returned by textDocument/selectionRange.
+type SelectionSpan struct {
+	StartOffset int `json:"start_offset"` // 0-based UTF-8 byte offset
+	EndOffset   int `json:"end_offset"`   // 0-based UTF-8 byte offset
+	Line        int `json:"line"`         // 1-based
+	Col         int `json:"col"`          // 1-based
+	EndLine     int `json:"end_line"`     // 1-based
+	EndCol      int `json:"end_col"`      // 1-based
+}
+
+// CodeLensInfo represents an actionable LSP CodeLens annotation on a document line.
+type CodeLensInfo struct {
+	Line      int          `json:"line"` // 1-based
+	Title     string       `json:"title"`
+	Command   string       `json:"command"`
+	Arguments []any        `json:"arguments,omitempty"`
+	Raw       lsp.CodeLens `json:"-"`
 }
 
 // FileMeta summarizes size and content classification for a workspace file.
@@ -110,15 +176,26 @@ type FileMeta struct {
 
 // ReadResult holds live buffer text (including unsaved GUI edits).
 type ReadResult struct {
-	Path       string `json:"path"`
-	RelPath    string `json:"rel_path"`
-	Content    string `json:"content"`
-	LineCount  int    `json:"line_count"`
-	Modified   bool   `json:"modified"`
-	Version    uint64 `json:"version"`
-	LargeFile  bool   `json:"large_file,omitempty"`
-	BinaryFile bool   `json:"binary_file,omitempty"`
-	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	Path             string `json:"path"`
+	RelPath          string `json:"rel_path"`
+	Content          string `json:"content"`
+	LineCount        int    `json:"line_count"`
+	Modified         bool   `json:"modified"`
+	Version          uint64 `json:"version"`
+	LargeFile        bool   `json:"large_file,omitempty"`
+	BinaryFile       bool   `json:"binary_file,omitempty"`
+	SizeBytes        int64  `json:"size_bytes,omitempty"`
+	ExternalReadOnly bool   `json:"external_read_only,omitempty"`
+	VirtualURI       string `json:"virtual_uri,omitempty"`
+}
+
+// ExternalDirEntry describes one entry inside a read-only external library directory or archive.
+type ExternalDirEntry struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`     // absolute fs path OR zip://archive!inner/path
+	SubPath string `json:"sub_path"` // relative path under the library root
+	IsDir   bool   `json:"is_dir"`
+	Size    int64  `json:"size,omitempty"`
 }
 
 // EditRequest describes a live-buffer edit made by an AI agent or tool.
@@ -235,4 +312,39 @@ type Service interface {
 // backends that can apply LSP CodeActions directly (including server commands).
 type CodeActionApplier interface {
 	ApplyCodeAction(ctx context.Context, action CodeActionInfo) ([]string, error)
+}
+
+// HierarchyProvider is an optional extension interface implemented by Service
+// backends that support LSP call hierarchy and type hierarchy queries.
+type HierarchyProvider interface {
+	CallHierarchy(ctx context.Context, path string, line, col int, direction string, maxDepth int) ([]HierarchyNode, error)
+	TypeHierarchy(ctx context.Context, path string, line, col int, direction string, maxDepth int) ([]HierarchyNode, error)
+}
+
+// DebugAdvancedController is an optional extension interface implemented by Service
+// backends that support live variable mutation, watch expressions, global
+// breakpoint muting, and exception breakpoint filters.
+type DebugAdvancedController interface {
+	DebugSetVariable(ctx context.Context, parentRef int, name, value string) (dap.Variable, error)
+	DebugWatches(ctx context.Context) ([]string, error)
+	DebugSetWatches(ctx context.Context, exprs []string) (*dap.Snapshot, error)
+	DebugSetBreakpointsMuted(ctx context.Context, muted bool) (*dap.Snapshot, error)
+	DebugSetExceptionFilters(ctx context.Context, filters []string) (*dap.Snapshot, error)
+}
+
+// DebugM2Controller is an optional extension interface implemented by Service
+// backends that support goroutine switching, full goroutine stack dumps, and
+// local debuggable process discovery.
+type DebugM2Controller interface {
+	DebugSelectThread(ctx context.Context, threadID int) (*dap.Snapshot, error)
+	DebugDumpGoroutines(ctx context.Context) (string, error)
+	DiscoverDebugProcesses(ctx context.Context) ([]dap.ProcessInfo, error)
+}
+
+// DepsController is an optional extension interface implemented by Service
+// backends that support build/dependency inspection, syncing, and vulnerability auditing.
+type DepsController interface {
+	DepsList(ctx context.Context, root string, includeUpdates bool) ([]*deps.DependencyGraph, error)
+	DepsSync(ctx context.Context, root, providerID, actionID string) (string, error)
+	DepsVulnCheck(ctx context.Context, root, providerID string) ([]deps.VulnAlert, error)
 }

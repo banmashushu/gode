@@ -5,6 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"os"
@@ -19,9 +22,17 @@ import (
 
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/config"
 	"gode/internal/dap"
+	"gode/internal/deps"
+	"gode/internal/gogen"
 	"gode/internal/gotools"
 	"gode/internal/lsp"
+)
+
+var (
+	_ DebugAdvancedController = (*Engine)(nil)
+	_ DebugM2Controller       = (*Engine)(nil)
 )
 
 // MaxLSPFileBytes is the file size threshold (2 MiB) above which documents are
@@ -114,13 +125,15 @@ func InspectFile(absPath string) (FileMeta, error) {
 // Document holds the live editor.Buffer (shared directly with MyGo's ui/editor)
 // alongside its on-disk baseline buffer for DiffView and LSP sync tracking.
 type Document struct {
-	AbsPath    string
-	RelPath    string
-	URI        string
-	LanguageID string
-	LargeFile  bool
-	BinaryFile bool
-	SizeBytes  int64
+	AbsPath          string
+	RelPath          string
+	URI              string
+	VirtualURI       string
+	LanguageID       string
+	LargeFile        bool
+	BinaryFile       bool
+	ExternalReadOnly bool
+	SizeBytes        int64
 
 	Original *editor.Buffer // Baseline on-disk text for gutter diff & DiffView
 	Buffer   *editor.Buffer // Live editable buffer shared by GUI and MCP
@@ -212,6 +225,8 @@ type Engine struct {
 	lspIdleTimeout       time.Duration
 	lspTaggedIdleTimeout time.Duration
 	lspHotSet            map[string]bool // nil = no hibernation (sync all e.docs); non-nil = active hot absPaths
+	onLSPMessageReq      func(title string, msgType int, actions []string) (string, bool)
+	onLSPShowDoc         func(uri string, external bool, sel *lsp.Range) bool
 
 	logMu           sync.RWMutex
 	logs            []LogEntry
@@ -225,9 +240,12 @@ type Engine struct {
 	// dapCloseDone and dapLaunchDone let a new DebugLaunch wait for any
 	// in-flight Stop/Close or superseded launch teardown to finish releasing
 	// the old process and its listening ports before starting Delve again.
-	dapCloseDone  chan struct{}
-	dapLaunchDone chan struct{}
-	lastDebug     dap.Snapshot
+	dapCloseDone     chan struct{}
+	dapLaunchDone    chan struct{}
+	lastDebug        dap.Snapshot
+	breakpointsMuted bool
+	exceptionFilters []string
+	debugWatches     []string
 	// dapBpMu serializes breakpoint pushes to Delve (see pushFileBreakpoints).
 	dapBpMu sync.Mutex
 
@@ -237,10 +255,17 @@ type Engine struct {
 	vendorModTxtMtime   int64
 	vendorNeedsReadonly bool
 
-	toolsMu      sync.RWMutex
-	lastTests    *gotools.TestReport
-	lastProfile  *gotools.ProfileReport
-	formatterCfg FormatterConfig
+	toolsMu        sync.RWMutex
+	lastTests      *gotools.TestReport
+	lastProfile    *gotools.ProfileReport
+	profileHistory []*gotools.ProfileReport
+	benchHistory   []*gotools.BenchSnapshot
+	formatterCfg   FormatterConfig
+
+	postfixMu    sync.Mutex
+	postfixCache map[string]postfixCacheEntry
+
+	ifaceGutter ifaceGutterCache
 
 	mcpMu             sync.Mutex
 	guiAttached       bool
@@ -261,6 +286,11 @@ type Engine struct {
 	watchMu       sync.Mutex
 	watchStop     chan struct{}
 	watchInterval time.Duration
+
+	depsMgr        *deps.Manager
+	depsEnvMu      sync.RWMutex
+	depsEnvFn      func(providerID string) map[string]string
+	depsGoProvider *deps.GoProvider
 }
 
 // New creates a workspace Engine rooted at rootDir.
@@ -287,6 +317,7 @@ func New(rootDir string, mode string) (*Engine, error) {
 		docs:                 make(map[string]*Document),
 		diags:                make(map[string][]lsp.Diagnostic),
 		compCache:            make(map[string][]lsp.CompletionItem),
+		postfixCache:         make(map[string]postfixCacheEntry),
 		breakpoints:          make(map[string]map[int]Breakpoint),
 		aiEdited:             make(map[string]bool),
 		aiBaselines:          make(map[string]*FileSnapshot),
@@ -302,6 +333,39 @@ func New(rootDir string, mode string) (*Engine, error) {
 			OrganizeImports: true,
 		},
 	}
+	goProv := deps.NewGoProvider()
+	goProv.EnvOverrides = func() map[string]string {
+		return eng.depsEnvFor("go")
+	}
+	mavenProv := deps.NewMavenProvider()
+	mavenProv.EnvOverrides = func() map[string]string {
+		return eng.depsEnvFor("maven")
+	}
+	gradleProv := deps.NewGradleProvider()
+	gradleProv.EnvOverrides = func() map[string]string {
+		return eng.depsEnvFor("gradle")
+	}
+	nodeProv := deps.NewNodeProvider()
+	nodeProv.EnvOverrides = func() map[string]string {
+		return eng.depsEnvFor("node")
+	}
+	cargoProv := deps.NewCargoProvider()
+	cargoProv.EnvOverrides = func() map[string]string {
+		return eng.depsEnvFor("cargo")
+	}
+	pythonProv := deps.NewPythonProvider()
+	pythonProv.EnvOverrides = func() map[string]string {
+		return eng.depsEnvFor("python")
+	}
+	eng.depsGoProvider = goProv
+	eng.depsMgr = deps.NewManager("",
+		goProv,
+		mavenProv,
+		gradleProv,
+		nodeProv,
+		cargoProv,
+		pythonProv,
+	)
 	eng.ConfigureLSPs(lsp.BuiltinServerConfigs(true))
 	return eng, nil
 }
@@ -315,6 +379,64 @@ func (e *Engine) SetHooks(onChange func(), onNavigate func(absPath string, line,
 	e.onChange = onChange
 	e.onNavigate = onNavigate
 	e.listenersMu.Unlock()
+}
+
+// SetLSPMessageRequestHandler registers a callback invoked when any language server
+// sends a server-initiated window/showMessageRequest request, updating all currently
+// running LSP clients as well as future ones.
+func (e *Engine) SetLSPMessageRequestHandler(fn func(title string, msgType int, actions []string) (string, bool)) {
+	e.lspMu.Lock()
+	e.onLSPMessageReq = fn
+	for entryKey, ent := range e.lspEntries {
+		if ent != nil && ent.client != nil {
+			ent.client.SetMessageRequestHandler(e.wrapLSPMessageRequestHandler(entryKey, ent, ent.gen, fn))
+		}
+	}
+	e.lspMu.Unlock()
+}
+
+// SetLSPShowDocumentHandler registers a callback invoked when any language server
+// sends a server-initiated window/showDocument request, updating all currently
+// running LSP clients as well as future ones.
+func (e *Engine) SetLSPShowDocumentHandler(fn func(uri string, external bool, sel *lsp.Range) bool) {
+	e.lspMu.Lock()
+	e.onLSPShowDoc = fn
+	for entryKey, ent := range e.lspEntries {
+		if ent != nil && ent.client != nil {
+			ent.client.SetShowDocumentHandler(e.wrapLSPShowDocumentHandler(entryKey, ent, ent.gen, fn))
+		}
+	}
+	e.lspMu.Unlock()
+}
+
+func (e *Engine) wrapLSPMessageRequestHandler(entryKey string, ent *lspEntry, gen uint64, fn func(title string, msgType int, actions []string) (string, bool)) func(title string, msgType int, actions []string) (string, bool) {
+	if fn == nil {
+		return nil
+	}
+	return func(title string, msgType int, actions []string) (string, bool) {
+		e.lspMu.RLock()
+		active := e.lspEntries[entryKey] == ent && ent.gen == gen
+		e.lspMu.RUnlock()
+		if !active {
+			return "", false
+		}
+		return fn(title, msgType, actions)
+	}
+}
+
+func (e *Engine) wrapLSPShowDocumentHandler(entryKey string, ent *lspEntry, gen uint64, fn func(uri string, external bool, sel *lsp.Range) bool) func(uri string, external bool, sel *lsp.Range) bool {
+	if fn == nil {
+		return nil
+	}
+	return func(uri string, external bool, sel *lsp.Range) bool {
+		e.lspMu.RLock()
+		active := e.lspEntries[entryKey] == ent && ent.gen == gen
+		e.lspMu.RUnlock()
+		if !active {
+			return false
+		}
+		return fn(uri, external, sel)
+	}
 }
 
 func (e *Engine) notifyChange() {
@@ -430,7 +552,9 @@ func sameServerConfig(a, b lsp.ServerConfig) bool {
 		a.DisableAutoModReadonly != b.DisableAutoModReadonly ||
 		a.LanguageID != b.LanguageID ||
 		a.MemoryLimit != b.MemoryLimit ||
-		a.LightweightTagView != b.LightweightTagView {
+		a.LightweightTagView != b.LightweightTagView ||
+		a.GoplsStaticcheck != b.GoplsStaticcheck ||
+		a.GoplsCompositeLiteralTypes != b.GoplsCompositeLiteralTypes {
 		return false
 	}
 	return slices.Equal(a.Args, b.Args) &&
@@ -609,6 +733,8 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 
 	e.lspMu.Lock()
 	if cur := e.lspEntries[entryKey]; cur == ent && cur.gen == gen {
+		client.SetMessageRequestHandler(e.wrapLSPMessageRequestHandler(entryKey, ent, gen, e.onLSPMessageReq))
+		client.SetShowDocumentHandler(e.wrapLSPShowDocumentHandler(entryKey, ent, gen, e.onLSPShowDoc))
 		cur.client = client
 		cur.status = client.ReadyStatus()
 		cur.starting = false
@@ -630,6 +756,9 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 	e.mu.RLock()
 	docs := make([]*Document, 0, len(e.docs))
 	for _, d := range e.docs {
+		if d == nil || d.LargeFile || d.BinaryFile || d.VirtualURI != "" {
+			continue
+		}
 		if e.serverKeyForLang(d.LanguageID) == key &&
 			sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) &&
 			e.docLSPBuildTags(d) == buildTags {
@@ -770,7 +899,7 @@ func (e *Engine) workspaceHasExt(ext string) bool {
 // EnsureLSPForDoc lazily starts the configured LSP server for doc's language
 // and owning workspace root in the background when auto-start is enabled.
 func (e *Engine) EnsureLSPForDoc(doc *Document) {
-	if doc == nil || doc.LargeFile || doc.BinaryFile {
+	if doc == nil || doc.LargeFile || doc.BinaryFile || doc.VirtualURI != "" {
 		return
 	}
 	e.ensureLSPForLangInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
@@ -1133,7 +1262,7 @@ func (e *Engine) getLSPForLangInRootWithTags(langID, rootDir, buildTags string) 
 }
 
 func (e *Engine) getLSPForDoc(doc *Document) *lsp.Client {
-	if doc == nil {
+	if doc == nil || doc.VirtualURI != "" {
 		return nil
 	}
 	return e.getLSPForLangInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
@@ -1245,6 +1374,13 @@ func (e *Engine) ResolvePath(path string) (string, string, error) {
 	if path == "" {
 		return "", "", errors.New("path is empty")
 	}
+	if deps.IsZipURI(path) {
+		archive, inner, ok := deps.ParseZipURI(path)
+		if !ok || inner == "" {
+			return "", "", fmt.Errorf("%w: %q", deps.ErrInvalidZipURI, path)
+		}
+		return deps.FormatZipURI(archive, inner), zipDisplayRelPath(archive, inner), nil
+	}
 	if filepath.IsAbs(path) {
 		abs := filepath.Clean(path)
 		return abs, e.VirtualRelPath(abs), nil
@@ -1270,8 +1406,9 @@ func (e *Engine) ResolvePath(path string) (string, string, error) {
 
 // SetActiveCursor records the active file and 1-based cursor position from the GUI.
 func (e *Engine) SetActiveCursor(absPath string, line, col int) {
+	clean := cleanDocKey(absPath)
 	e.mu.Lock()
-	e.activeFile = filepath.Clean(absPath)
+	e.activeFile = clean
 	e.cursorLine = line
 	e.cursorCol = col
 	e.mu.Unlock()
@@ -1294,6 +1431,9 @@ func (e *Engine) GetOrOpenDocumentDeferredLSP(path string) (*Document, error) {
 }
 
 func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error) {
+	if trimmed := strings.TrimSpace(path); deps.IsZipURI(trimmed) {
+		return e.openZipDocument(trimmed)
+	}
 	abs, rel, err := e.ResolvePath(path)
 	if err != nil {
 		return nil, err
@@ -1329,22 +1469,23 @@ func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error
 	orig := editor.NewBuffer(text)
 	buf := editor.NewBuffer(text)
 	if !meta.BinaryFile && !meta.LargeFile {
-		if lang := editor.LanguageForText(filepath.Base(abs), text); lang != nil {
+		if lang := EditorLanguageForText(filepath.Base(abs), text); lang != nil {
 			orig.SetLanguage(lang)
 			buf.SetLanguage(lang)
 		}
 	}
 
 	doc := &Document{
-		AbsPath:    abs,
-		RelPath:    rel,
-		URI:        lsp.PathToURI(abs),
-		LanguageID: e.detectLanguageIDForPath(abs),
-		LargeFile:  meta.LargeFile,
-		BinaryFile: meta.BinaryFile,
-		SizeBytes:  meta.SizeBytes,
-		Original:   orig,
-		Buffer:     buf,
+		AbsPath:          abs,
+		RelPath:          rel,
+		URI:              lsp.PathToURI(abs),
+		LanguageID:       e.detectLanguageIDForPath(abs),
+		LargeFile:        meta.LargeFile,
+		BinaryFile:       meta.BinaryFile,
+		ExternalReadOnly: e.IsExternalPath(abs),
+		SizeBytes:        meta.SizeBytes,
+		Original:         orig,
+		Buffer:           buf,
 	}
 
 	e.mu.Lock()
@@ -1370,13 +1511,19 @@ func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error
 // CloseDocument removes absPath from the open document cache and sends
 // textDocument/didClose if an LSP client is attached for its language.
 func (e *Engine) CloseDocument(absPath string) {
-	if strings.TrimSpace(absPath) == "" {
+	trimmed := strings.TrimSpace(absPath)
+	if trimmed == "" {
 		return
 	}
-	clean := filepath.Clean(absPath)
-	if !filepath.IsAbs(clean) {
-		if resolved, _, err := e.ResolvePath(absPath); err == nil {
-			clean = resolved
+	var clean string
+	if deps.IsZipURI(trimmed) {
+		clean = cleanDocKey(trimmed)
+	} else {
+		clean = filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) {
+			if resolved, _, err := e.ResolvePath(trimmed); err == nil {
+				clean = resolved
+			}
 		}
 	}
 
@@ -1392,7 +1539,12 @@ func (e *Engine) CloseDocument(absPath string) {
 		}
 	}
 	e.mu.Unlock()
+	e.clearPostfixCache(clean)
+	e.ifaceGutter.clearPath(clean)
 	if !ok || doc == nil {
+		return
+	}
+	if doc.VirtualURI != "" {
 		return
 	}
 
@@ -1438,14 +1590,14 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 	}
 	pinnedSet := make(map[string]bool, len(pinnedAbs))
 	for _, p := range pinnedAbs {
-		if clean := filepath.Clean(strings.TrimSpace(p)); clean != "" && clean != "." {
+		if clean := cleanDocKey(p); clean != "" && clean != "." {
 			pinnedSet[clean] = true
 		}
 	}
 
 	e.mu.Lock()
 	if len(pinnedAbs) > 0 {
-		if first := filepath.Clean(strings.TrimSpace(pinnedAbs[0])); first != "" && first != "." {
+		if first := cleanDocKey(pinnedAbs[0]); first != "" && first != "." {
 			if _, ok := e.docs[first]; ok {
 				e.activeFile = first
 			}
@@ -1464,7 +1616,7 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 	hotSet := make(map[string]bool, maxHotClean+len(pinnedSet)+4)
 	cleanCount := 0
 	for p := range pinnedSet {
-		if d := docByPath[p]; d != nil && !d.LargeFile && !d.BinaryFile {
+		if d := docByPath[p]; d != nil && !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" {
 			hotSet[p] = true
 			if d.Buffer == nil || !d.Buffer.Modified() {
 				cleanCount++
@@ -1473,7 +1625,7 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 	}
 	// Dirty buffers are always kept hot so unsaved diagnostics and completions stay live.
 	for _, d := range docs {
-		if !d.LargeFile && !d.BinaryFile && d.Buffer != nil && d.Buffer.Modified() {
+		if !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" && d.Buffer != nil && d.Buffer.Modified() {
 			hotSet[d.AbsPath] = true
 		}
 	}
@@ -1483,12 +1635,12 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 		if cleanCount >= maxHotClean {
 			break
 		}
-		clean := filepath.Clean(strings.TrimSpace(p))
+		clean := cleanDocKey(p)
 		if hotSet[clean] {
 			continue
 		}
 		d := docByPath[clean]
-		if d == nil || d.LargeFile || d.BinaryFile {
+		if d == nil || d.LargeFile || d.BinaryFile || d.VirtualURI != "" {
 			continue
 		}
 		if e.docLSPBuildTags(d) != "" {
@@ -1504,7 +1656,7 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 
 	// Ensure pinned docs are awake in their LSP.
 	for p := range pinnedSet {
-		if d := docByPath[p]; d != nil && !d.LargeFile && !d.BinaryFile {
+		if d := docByPath[p]; d != nil && !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" {
 			e.EnsureLSPForDoc(d)
 			e.syncDocToLSP(d)
 		}
@@ -1699,7 +1851,7 @@ func (e *Engine) RestartLSP(serverKey string) {
 		d.lspVersion = 0
 		d.mu.Unlock()
 		delete(e.diags, abs)
-		if !d.LargeFile && !d.BinaryFile {
+		if !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" {
 			if abs == activeAbs || (hotSet != nil && hotSet[abs]) {
 				wakeDocs = append(wakeDocs, d)
 			}
@@ -1727,7 +1879,7 @@ func (e *Engine) ActiveLSPDocStats() (totalOpen, activeInLSP, hibernated, tagged
 	e.mu.RLock()
 	docs := make([]*Document, 0, len(e.docs))
 	for _, d := range e.docs {
-		if d != nil && !d.LargeFile && !d.BinaryFile {
+		if d != nil && !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" {
 			docs = append(docs, d)
 		}
 	}
@@ -1775,7 +1927,7 @@ func (e *Engine) openDocsCountForEntry(serverKey, rootDir, buildTags string) int
 
 	count := 0
 	for _, d := range docs {
-		if d != nil && !d.LargeFile && !d.BinaryFile &&
+		if d != nil && !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" &&
 			e.serverKeyForLang(d.LanguageID) == serverKey &&
 			sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) &&
 			e.docLSPBuildTags(d) == buildTags {
@@ -1852,7 +2004,7 @@ func (e *Engine) SyncDocument(doc *Document) {
 }
 
 func (e *Engine) syncDocToLSP(doc *Document) {
-	if doc == nil || doc.LargeFile || doc.BinaryFile {
+	if doc == nil || doc.LargeFile || doc.BinaryFile || doc.VirtualURI != "" {
 		return
 	}
 	if doc.Buffer != nil && int64(doc.Buffer.Len()) > MaxLSPFileBytes {
@@ -1915,23 +2067,40 @@ func (e *Engine) EditorDiagnostics(doc *Document) []editor.Diagnostic {
 }
 
 // Complete queries the document's LSP server for code completion at a byte offset
-// and maps the result directly to MyGo editor.Completion items.
+// and maps the result directly to MyGo editor.Completion items. For Go documents,
+// local postfix completion templates (e.g. `.err`, `.if`, `.forr`, `.print`) are
+// also matched and merged even if gopls is offline or returns empty.
 func (e *Engine) Complete(ctx context.Context, doc *Document, offset int) ([]editor.Completion, error) {
+	var postfixSrc []byte
+	var postfixCands []gogen.PostfixCandidate
+	if doc != nil && doc.Buffer != nil && doc.LanguageID == "go" && !doc.LargeFile && !doc.BinaryFile {
+		snap := doc.Buffer.Snapshot()
+		postfixSrc = []byte(snap.String())
+		postfixCands = gogen.MatchPostfix(postfixSrc, offset)
+		e.setPostfixCache(doc.AbsPath, snap.Version(), postfixCands)
+	}
+
 	client := e.getLSPForDoc(doc)
 	if client == nil {
+		if len(postfixCands) > 0 {
+			return mergePostfixCompletions(nil, postfixSrc, offset, postfixCands), nil
+		}
 		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	pos := offsetToLSPPos(doc.Buffer, offset)
 	items, err := client.Completion(ctx, doc.URI, pos)
 	if err != nil {
+		if len(postfixCands) > 0 {
+			return mergePostfixCompletions(nil, postfixSrc, offset, postfixCands), nil
+		}
 		return nil, err
 	}
 	e.mu.Lock()
 	e.compCache[doc.AbsPath] = slices.Clone(items)
 	e.mu.Unlock()
 
-	out := make([]editor.Completion, 0, len(items))
+	out := make([]editor.Completion, 0, len(items)+len(postfixCands))
 	for _, it := range items {
 		comp := editor.Completion{
 			Label:         it.Label,
@@ -1954,6 +2123,9 @@ func (e *Engine) Complete(ctx context.Context, doc *Document, offset int) ([]edi
 			comp.Insert = insert
 		}
 		out = append(out, comp)
+	}
+	if len(postfixCands) > 0 {
+		out = mergePostfixCompletions(out, postfixSrc, offset, postfixCands)
 	}
 	return out, nil
 }
@@ -2138,48 +2310,86 @@ func (e *Engine) isGoInterfaceLocation(absPath string, oneBasedLine int) bool {
 	if strings.ToLower(filepath.Ext(absPath)) != ".go" || oneBasedLine < 1 {
 		return false
 	}
-	var lines []string
+	var src string
 	e.mu.RLock()
 	doc, ok := e.docs[filepath.Clean(absPath)]
 	e.mu.RUnlock()
 	if ok {
-		lines = strings.Split(doc.Buffer.String(), "\n")
+		src = doc.Buffer.String()
 	} else {
 		data, err := os.ReadFile(absPath)
 		if err != nil {
 			return false
 		}
-		lines = strings.Split(string(data), "\n")
+		src = string(data)
 	}
-	if oneBasedLine > len(lines) {
+	return isGoInterfaceSourceLine(src, oneBasedLine)
+}
+
+func isGoInterfaceSourceLine(src string, oneBasedLine int) bool {
+	if oneBasedLine < 1 || strings.TrimSpace(src) == "" {
 		return false
 	}
-	trimmed := strings.TrimSpace(lines[oneBasedLine-1])
-	if trimmed == "" ||
-		strings.HasPrefix(trimmed, "func ") ||
-		strings.HasPrefix(trimmed, "var ") ||
-		strings.HasPrefix(trimmed, "const ") ||
-		strings.HasPrefix(trimmed, "package ") ||
-		strings.HasPrefix(trimmed, "import ") {
+	fset := token.NewFileSet()
+	file, _ := parser.ParseFile(fset, "", src, parser.SkipObjectResolution)
+	if file == nil {
 		return false
 	}
-	if strings.HasPrefix(trimmed, "type ") {
-		return strings.Contains(trimmed, " interface")
-	}
-	// Interface method declaration sits inside an enclosing `interface {` block.
-	depth := 0
-	for i := oneBasedLine - 2; i >= 0; i-- {
-		l := strings.TrimSpace(lines[i])
-		if idx := strings.Index(l, "//"); idx >= 0 {
-			l = strings.TrimSpace(l[:idx])
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found || n == nil {
+			return false
 		}
-		depth += strings.Count(l, "}")
-		depth -= strings.Count(l, "{")
-		if depth < 0 {
-			return strings.Contains(l, "interface")
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Type == nil {
+			return true
 		}
-	}
-	return false
+		typ := ts.Type
+		for {
+			p, ok := typ.(*ast.ParenExpr)
+			if !ok {
+				break
+			}
+			typ = p.X
+		}
+		iface, ok := typ.(*ast.InterfaceType)
+		if !ok {
+			return true
+		}
+		// Match the interface declaration header (handles single-line,
+		// grouped `type (...)`, generic `type Repo[T any] interface { ... }`,
+		// and multi-line type parameter lists).
+		if ts.Name != nil && ts.Name.Pos().IsValid() && iface.Interface.IsValid() {
+			nameLine := fset.Position(ts.Name.Pos()).Line
+			ifaceLine := fset.Position(iface.Interface).Line
+			if oneBasedLine >= nameLine && oneBasedLine <= ifaceLine {
+				found = true
+				return false
+			}
+		} else if iface.Interface.IsValid() && fset.Position(iface.Interface).Line == oneBasedLine {
+			found = true
+			return false
+		}
+		// Match interface method declarations and embedded interfaces.
+		if iface.Methods != nil {
+			for _, field := range iface.Methods.List {
+				if field == nil || !field.Pos().IsValid() {
+					continue
+				}
+				startLine := fset.Position(field.Pos()).Line
+				endLine := startLine
+				if field.End().IsValid() {
+					endLine = fset.Position(field.End()).Line
+				}
+				if oneBasedLine >= startLine && oneBasedLine <= endLine {
+					found = true
+					return false
+				}
+			}
+		}
+		return false
+	})
+	return found
 }
 
 func isTestOrMockPath(relPath string) bool {
@@ -2207,6 +2417,7 @@ func (e *Engine) BreakpointsForFile(absPath string) []Breakpoint {
 	}
 	out := make([]Breakpoint, 0, len(m))
 	for _, bp := range m {
+		bp.Enabled = cloneBoolPtr(bp.Enabled)
 		out = append(out, bp)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Line < out[j].Line })
@@ -2307,7 +2518,7 @@ func (e *Engine) ListFiles(_ context.Context, pattern string) ([]FileEntry, erro
 				RelPath: relSlash,
 				AbsPath: cleanAbs,
 			}
-			if doc, ok := docs[cleanAbs]; ok {
+			if doc, ok := docs[cleanAbs]; ok && !doc.ExternalReadOnly {
 				entry.Modified = doc.Buffer.Modified()
 			}
 			for _, dg := range diags[cleanAbs] {
@@ -2338,7 +2549,13 @@ func (e *Engine) ActiveContext(ctx context.Context) (*ActiveContext, error) {
 	sort.Strings(openFiles)
 	activeRel := ""
 	if e.activeFile != "" {
-		activeRel = e.VirtualRelPath(e.activeFile)
+		if d, ok := e.docs[e.activeFile]; ok && d != nil && d.RelPath != "" {
+			activeRel = d.RelPath
+		} else if archive, inner, ok := deps.ParseZipURI(e.activeFile); ok && inner != "" {
+			activeRel = zipDisplayRelPath(archive, inner)
+		} else {
+			activeRel = e.VirtualRelPath(e.activeFile)
+		}
 	}
 	line, col := e.cursorLine, e.cursorCol
 	e.mu.RUnlock()
@@ -2373,15 +2590,17 @@ func (e *Engine) OpenFile(_ context.Context, path string, line, col int) (*ReadR
 	e.notifyNavigate(doc.AbsPath, line, col)
 	e.notifyChange()
 	return &ReadResult{
-		Path:       doc.AbsPath,
-		RelPath:    doc.RelPath,
-		Content:    doc.Buffer.String(),
-		LineCount:  doc.Buffer.LineCount(),
-		Modified:   doc.Buffer.Modified(),
-		Version:    doc.Buffer.Version(),
-		LargeFile:  doc.LargeFile,
-		BinaryFile: doc.BinaryFile,
-		SizeBytes:  doc.SizeBytes,
+		Path:             doc.AbsPath,
+		RelPath:          doc.RelPath,
+		Content:          doc.Buffer.String(),
+		LineCount:        doc.Buffer.LineCount(),
+		Modified:         doc.Buffer.Modified(),
+		Version:          doc.Buffer.Version(),
+		LargeFile:        doc.LargeFile,
+		BinaryFile:       doc.BinaryFile,
+		SizeBytes:        doc.SizeBytes,
+		ExternalReadOnly: doc.ExternalReadOnly,
+		VirtualURI:       doc.VirtualURI,
 	}, nil
 }
 
@@ -2410,25 +2629,33 @@ func (e *Engine) ReadFile(_ context.Context, path string, startLine, endLine int
 		}
 	}
 	return &ReadResult{
-		Path:       doc.AbsPath,
-		RelPath:    doc.RelPath,
-		Content:    content,
-		LineCount:  total,
-		Modified:   doc.Buffer.Modified(),
-		Version:    doc.Buffer.Version(),
-		LargeFile:  doc.LargeFile,
-		BinaryFile: doc.BinaryFile,
-		SizeBytes:  doc.SizeBytes,
+		Path:             doc.AbsPath,
+		RelPath:          doc.RelPath,
+		Content:          content,
+		LineCount:        total,
+		Modified:         doc.Buffer.Modified(),
+		Version:          doc.Buffer.Version(),
+		LargeFile:        doc.LargeFile,
+		BinaryFile:       doc.BinaryFile,
+		SizeBytes:        doc.SizeBytes,
+		ExternalReadOnly: doc.ExternalReadOnly,
+		VirtualURI:       doc.VirtualURI,
 	}, nil
 }
 
 func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, error) {
+	if e.IsExternalPath(req.Path) {
+		return nil, ErrReadOnlyExternal
+	}
 	if _, _, err := e.ensureWithinRoot(req.Path); err != nil {
 		return nil, err
 	}
 	doc, err := e.GetOrOpenDocument(req.Path)
 	if err != nil {
 		return nil, err
+	}
+	if doc.ExternalReadOnly {
+		return nil, ErrReadOnlyExternal
 	}
 	if doc.BinaryFile {
 		return nil, fmt.Errorf("cannot edit binary file %s", doc.RelPath)
@@ -2474,12 +2701,18 @@ func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, erro
 }
 
 func (e *Engine) SaveFile(_ context.Context, path string) error {
+	if e.IsExternalPath(path) {
+		return ErrReadOnlyExternal
+	}
 	if _, _, err := e.ensureWithinRoot(path); err != nil {
 		return err
 	}
 	doc, err := e.GetOrOpenDocument(path)
 	if err != nil {
 		return err
+	}
+	if doc.ExternalReadOnly {
+		return ErrReadOnlyExternal
 	}
 	if err := e.saveDocument(doc); err != nil {
 		return err
@@ -2491,6 +2724,9 @@ func (e *Engine) SaveFile(_ context.Context, path string) error {
 func (e *Engine) saveDocument(doc *Document) error {
 	if doc == nil {
 		return errors.New("document is nil")
+	}
+	if doc.ExternalReadOnly {
+		return ErrReadOnlyExternal
 	}
 	if doc.BinaryFile {
 		return fmt.Errorf("cannot save binary file %s as text", doc.RelPath)
@@ -2753,6 +2989,9 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 	if doc == nil {
 		return nil, errors.New("document is nil")
 	}
+	if doc.ExternalReadOnly {
+		return nil, ErrReadOnlyExternal
+	}
 	if doc.BinaryFile {
 		return nil, fmt.Errorf("cannot format binary file %s", doc.RelPath)
 	}
@@ -2961,6 +3200,7 @@ func (e *Engine) ListBreakpoints(_ context.Context) ([]Breakpoint, error) {
 			if bp.Path != "" {
 				bp.RelPath = e.VirtualRelPath(bp.Path)
 			}
+			bp.Enabled = cloneBoolPtr(bp.Enabled)
 			out = append(out, bp)
 		}
 	}
@@ -2998,6 +3238,206 @@ func (e *Engine) SetBreakpointCondition(path string, line int, condition string)
 	e.syncFileBreakpointsToDAP(abs)
 	e.notifyChange()
 	return nil
+}
+
+// UpdateBreakpointSpec updates an existing breakpoint's enabled state (when non-nil),
+// condition, hit condition, and log message, syncing immediately to any active Delve session.
+func (e *Engine) UpdateBreakpointSpec(path string, line int, enabled *bool, condition, hitCondition, logMessage string) error {
+	abs, _, err := e.ResolvePath(path)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	m, ok := e.breakpoints[abs]
+	if !ok {
+		e.mu.Unlock()
+		return errors.New("breakpoint not found")
+	}
+	bp, exists := m[line]
+	if !exists {
+		e.mu.Unlock()
+		return errors.New("breakpoint not found")
+	}
+	if enabled != nil {
+		bp.Enabled = cloneBoolPtr(enabled)
+	}
+	bp.Condition = strings.TrimSpace(condition)
+	bp.HitCondition = strings.TrimSpace(hitCondition)
+	bp.LogMessage = strings.TrimSpace(logMessage)
+	m[line] = bp
+	e.mu.Unlock()
+
+	e.syncFileBreakpointsToDAP(abs)
+	e.notifyChange()
+	return nil
+}
+
+// ToggleBreakpointEnabled flips an existing breakpoint between enabled and disabled,
+// syncing immediately to any active Delve session, and returns the new enabled state.
+func (e *Engine) ToggleBreakpointEnabled(path string, line int) (bool, error) {
+	abs, _, err := e.ResolvePath(path)
+	if err != nil {
+		return false, err
+	}
+	e.mu.Lock()
+	m, ok := e.breakpoints[abs]
+	if !ok {
+		e.mu.Unlock()
+		return false, errors.New("breakpoint not found")
+	}
+	bp, exists := m[line]
+	if !exists {
+		e.mu.Unlock()
+		return false, errors.New("breakpoint not found")
+	}
+	next := !bp.IsEnabled()
+	bp.Enabled = &next
+	m[line] = bp
+	e.mu.Unlock()
+
+	e.syncFileBreakpointsToDAP(abs)
+	e.notifyChange()
+	return next, nil
+}
+
+// BreakpointsMuted reports whether breakpoints are globally muted.
+func (e *Engine) BreakpointsMuted() bool {
+	e.dapMu.RLock()
+	defer e.dapMu.RUnlock()
+	return e.breakpointsMuted
+}
+
+// SetBreakpointsMuted toggles global breakpoint muting, pushing the change to the
+// active Delve session when one is running.
+func (e *Engine) SetBreakpointsMuted(ctx context.Context, muted bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.dapMu.Lock()
+	e.breakpointsMuted = muted
+	e.lastDebug.BreakpointsMuted = muted
+	dc := e.dapClient
+	e.dapMu.Unlock()
+
+	if dc != nil && isDAPClientActive(dc) {
+		e.dapBpMu.Lock()
+		allBps := e.snapshotBreakpointsByFile()
+		err := dc.SetBreakpointsMuted(ctx, muted, allBps)
+		e.dapBpMu.Unlock()
+		e.notifyChange()
+		return err
+	}
+	e.notifyChange()
+	return nil
+}
+
+// ExceptionBreakFilters returns a copy of the active DAP exception breakpoint filters.
+func (e *Engine) ExceptionBreakFilters() []string {
+	e.dapMu.RLock()
+	defer e.dapMu.RUnlock()
+	return append([]string(nil), e.exceptionFilters...)
+}
+
+// SetExceptionBreakFilters updates the DAP exception breakpoint filters (e.g. "panic")
+// and pushes them to the active Delve session when one is running.
+func (e *Engine) SetExceptionBreakFilters(ctx context.Context, filters []string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleaned := normalizeDebugStringList(filters)
+	e.dapMu.Lock()
+	e.exceptionFilters = cleaned
+	e.lastDebug.ExceptionFilters = append([]string(nil), cleaned...)
+	dc := e.dapClient
+	e.dapMu.Unlock()
+
+	if dc != nil && isDAPClientActive(dc) {
+		err := dc.SetExceptionBreakpoints(ctx, cleaned)
+		e.notifyChange()
+		return err
+	}
+	e.notifyChange()
+	return nil
+}
+
+// RestoreDebugSession restores persisted breakpoints, global mute state, exception
+// filters, and watch expressions from a saved WorkspaceSession.
+func (e *Engine) RestoreDebugSession(bps []config.SavedBreakpoint, muted bool, filters []string, watches []string) {
+	nextBps := make(map[string]map[int]Breakpoint)
+	for _, sb := range bps {
+		if strings.TrimSpace(sb.Path) == "" || sb.Line < 1 {
+			continue
+		}
+		abs, rel, err := e.ResolvePath(sb.Path)
+		if err != nil {
+			continue
+		}
+		src := strings.TrimSpace(sb.Source)
+		if src == "" {
+			src = "user"
+		}
+		m, ok := nextBps[abs]
+		if !ok {
+			m = make(map[int]Breakpoint)
+			nextBps[abs] = m
+		}
+		m[sb.Line] = Breakpoint{
+			Path:         abs,
+			RelPath:      rel,
+			Line:         sb.Line,
+			Enabled:      cloneBoolPtr(sb.Enabled),
+			Condition:    strings.TrimSpace(sb.Condition),
+			HitCondition: strings.TrimSpace(sb.HitCondition),
+			LogMessage:   strings.TrimSpace(sb.LogMessage),
+			Source:       src,
+		}
+	}
+
+	e.mu.Lock()
+	e.breakpoints = nextBps
+	e.mu.Unlock()
+
+	normFilters := normalizeDebugStringList(filters)
+	normWatches := normalizeDebugStringList(watches)
+
+	e.dapMu.Lock()
+	e.breakpointsMuted = muted
+	e.exceptionFilters = normFilters
+	e.debugWatches = normWatches
+	e.lastDebug.BreakpointsMuted = muted
+	e.lastDebug.ExceptionFilters = append([]string(nil), normFilters...)
+	if e.dapClient == nil {
+		e.lastDebug.Watches = emptyWatchVars(normWatches)
+	}
+	e.dapMu.Unlock()
+
+	e.notifyChange()
+}
+
+// ExportSavedBreakpoints serializes all current breakpoints into workspace-portable
+// config.SavedBreakpoint entries for WorkspaceSession persistence.
+func (e *Engine) ExportSavedBreakpoints() []config.SavedBreakpoint {
+	bps, _ := e.ListBreakpoints(context.Background())
+	if len(bps) == 0 {
+		return nil
+	}
+	out := make([]config.SavedBreakpoint, 0, len(bps))
+	for _, bp := range bps {
+		savedPath := bp.RelPath
+		if savedPath == "" || strings.HasPrefix(savedPath, "..") {
+			savedPath = bp.Path
+		}
+		out = append(out, config.SavedBreakpoint{
+			Path:         savedPath,
+			Line:         bp.Line,
+			Enabled:      cloneBoolPtr(bp.Enabled),
+			Condition:    bp.Condition,
+			HitCondition: bp.HitCondition,
+			LogMessage:   bp.LogMessage,
+			Source:       bp.Source,
+		})
+	}
+	return out
 }
 
 // ClearBreakpoints removes all breakpoints across all files and syncs the cleared
@@ -3208,6 +3648,86 @@ func (e *Engine) PackageHasTests(pkg string) bool {
 	return false
 }
 
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func normalizeDebugStringList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func emptyWatchVars(exprs []string) []dap.Variable {
+	if len(exprs) == 0 {
+		return nil
+	}
+	out := make([]dap.Variable, len(exprs))
+	for i, expr := range exprs {
+		out[i] = dap.Variable{
+			Name:         expr,
+			EvaluateName: expr,
+		}
+	}
+	return out
+}
+
+func isDAPClientActive(dc *dap.Client) bool {
+	if dc == nil {
+		return false
+	}
+	st := dc.Snapshot().State
+	return st != "exited" && st != "error" && st != "idle"
+}
+
+func breakpointToDAPSpec(bp Breakpoint) dap.BreakpointSpec {
+	return dap.BreakpointSpec{
+		Line:         bp.Line,
+		Enabled:      cloneBoolPtr(bp.Enabled),
+		Condition:    bp.Condition,
+		HitCondition: bp.HitCondition,
+		LogMessage:   bp.LogMessage,
+	}
+}
+
+func breakpointSpecEqual(a, b dap.BreakpointSpec) bool {
+	return a.Line == b.Line &&
+		a.IsEnabled() == b.IsEnabled() &&
+		a.Condition == b.Condition &&
+		a.HitCondition == b.HitCondition &&
+		a.LogMessage == b.LogMessage
+}
+
+func breakpointSpecsEqual(a, b []dap.BreakpointSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !breakpointSpecEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (e *Engine) snapshotBreakpointsByFile() map[string][]dap.BreakpointSpec {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
@@ -3215,7 +3735,7 @@ func (e *Engine) snapshotBreakpointsByFile() map[string][]dap.BreakpointSpec {
 	for abs, m := range e.breakpoints {
 		specs := make([]dap.BreakpointSpec, 0, len(m))
 		for _, bp := range m {
-			specs = append(specs, dap.BreakpointSpec{Line: bp.Line, Condition: bp.Condition})
+			specs = append(specs, breakpointToDAPSpec(bp))
 		}
 		sort.Slice(specs, func(i, j int) bool { return specs[i].Line < specs[j].Line })
 		out[abs] = specs
@@ -3245,7 +3765,7 @@ func (e *Engine) pushFileBreakpoints(dc *dap.Client, absPath string) {
 	bps := e.BreakpointsForFile(absPath)
 	specs := make([]dap.BreakpointSpec, 0, len(bps))
 	for _, bp := range bps {
-		specs = append(specs, dap.BreakpointSpec{Line: bp.Line, Condition: bp.Condition})
+		specs = append(specs, breakpointToDAPSpec(bp))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -3257,7 +3777,7 @@ func (e *Engine) pushFileBreakpoints(dc *dap.Client, absPath string) {
 func changedBreakpointFiles(sent, current map[string][]dap.BreakpointSpec) []string {
 	var out []string
 	for path, specs := range current {
-		if !slices.Equal(specs, sent[path]) {
+		if !breakpointSpecsEqual(specs, sent[path]) {
 			out = append(out, path)
 		}
 	}
@@ -3275,13 +3795,14 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	if cfg.Mode == "" {
 		cfg.Mode = "debug"
 	}
+	isAttachOrRemote := cfg.Mode == "attach" || cfg.Mode == "remote" || cfg.ProcessID > 0
 	launchRoot := e.rootDir
 	if wd := strings.TrimSpace(cfg.WorkDir); wd != "" {
 		if r, err := e.ResolveWorkspaceRoot(wd); err == nil {
 			launchRoot = r.Dir
 			if sameDirPath(r.Dir, wd) || strings.EqualFold(r.Name, strings.TrimSuffix(filepath.ToSlash(wd), "/")) {
 				cfg.WorkDir = r.Dir
-				if cfg.Mode != "attach" && cfg.ProcessID <= 0 {
+				if !isAttachOrRemote {
 					cfg.Program = stripRootPrefixFromPkg(r, strings.TrimSpace(cfg.Program))
 				}
 			} else if !filepath.IsAbs(wd) {
@@ -3294,13 +3815,13 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 		} else {
 			return nil, err
 		}
-	} else if cfg.Mode != "attach" && cfg.ProcessID <= 0 && strings.TrimSpace(cfg.Program) != "" {
+	} else if !isAttachOrRemote && strings.TrimSpace(cfg.Program) != "" {
 		if r, localProg, err := e.ResolveRootAndPackage("", cfg.Program); err == nil {
 			launchRoot = r.Dir
 			cfg.Program = localProg
 		}
 	}
-	if cfg.Mode != "attach" && cfg.ProcessID <= 0 && strings.TrimSpace(cfg.Program) == "" {
+	if !isAttachOrRemote && strings.TrimSpace(cfg.Program) == "" {
 		cfg.Program = "."
 	}
 
@@ -3322,6 +3843,18 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	prevCancel := e.dapLaunchCancel
 	prevCloseDone := e.dapCloseDone
 	prevLaunchDone := e.dapLaunchDone
+	initMuted := e.breakpointsMuted
+	initFilters := append([]string(nil), e.exceptionFilters...)
+	initWatches := append([]string(nil), e.debugWatches...)
+	if !cfg.BreakpointsMuted && initMuted {
+		cfg.BreakpointsMuted = true
+	}
+	if len(cfg.ExceptionFilters) == 0 && len(initFilters) > 0 {
+		cfg.ExceptionFilters = append([]string(nil), initFilters...)
+	}
+	if len(cfg.Watches) == 0 && len(initWatches) > 0 {
+		cfg.Watches = append([]string(nil), initWatches...)
+	}
 	e.dapClient = nil
 	e.dapLaunchSeq++
 	mySeq := e.dapLaunchSeq
@@ -3333,14 +3866,19 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 		e.dapCloseDone = myCloseDone
 	}
 	startLine := fmt.Sprintf("正在编译并启动 Delve (%s · %s)...", cfg.Mode, cfg.Program)
-	if cfg.Mode == "attach" || cfg.ProcessID > 0 {
+	if cfg.Mode == "remote" {
+		startLine = fmt.Sprintf("正在连接远端 Delve (%s)...", cfg.RemoteAddr)
+	} else if cfg.Mode == "attach" || cfg.ProcessID > 0 {
 		startLine = fmt.Sprintf("正在 Attach Delve 到进程 PID %d...", cfg.ProcessID)
 	}
 	e.lastDebug = dap.Snapshot{
-		State:   "starting",
-		Mode:    cfg.Mode,
-		Program: cfg.Program,
-		Output:  []string{startLine},
+		State:            "starting",
+		Mode:             cfg.Mode,
+		Program:          cfg.Program,
+		BreakpointsMuted: cfg.BreakpointsMuted,
+		ExceptionFilters: append([]string(nil), cfg.ExceptionFilters...),
+		Watches:          emptyWatchVars(cfg.Watches),
+		Output:           []string{startLine},
 	}
 	e.dapMu.Unlock()
 	if prevCancel != nil {
@@ -3373,7 +3911,7 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	}
 	e.notifyChange()
 
-	if cfg.Mode != "attach" && cfg.ProcessID <= 0 && e.usesModReadonlyInDir(launchRoot) && !strings.Contains(cfg.BuildFlags, "-mod=") {
+	if !isAttachOrRemote && e.usesModReadonlyInDir(launchRoot) && !strings.Contains(cfg.BuildFlags, "-mod=") {
 		if strings.TrimSpace(cfg.BuildFlags) == "" {
 			cfg.BuildFlags = "-mod=readonly"
 		} else {
@@ -3456,6 +3994,9 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	e.dapLaunchCancel = nil
 	snap := dc.Snapshot()
 	e.lastDebug = snap
+	curMuted := e.breakpointsMuted
+	curFilters := append([]string(nil), e.exceptionFilters...)
+	curWatches := append([]string(nil), e.debugWatches...)
 	e.dapMu.Unlock()
 	e.notifyChange()
 
@@ -3467,6 +4008,24 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	for _, path := range changedBreakpointFiles(sent, e.snapshotBreakpointsByFile()) {
 		e.pushFileBreakpoints(dc, path)
 	}
+	if curMuted != initMuted {
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		e.dapBpMu.Lock()
+		_ = dc.SetBreakpointsMuted(syncCtx, curMuted, e.snapshotBreakpointsByFile())
+		e.dapBpMu.Unlock()
+		syncCancel()
+	}
+	if !slices.Equal(curFilters, initFilters) {
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = dc.SetExceptionBreakpoints(syncCtx, curFilters)
+		syncCancel()
+	}
+	if !slices.Equal(curWatches, initWatches) {
+		syncCtx, syncCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = dc.SetWatches(syncCtx, curWatches)
+		syncCancel()
+	}
+	snap = dc.Snapshot()
 	return &snap, nil
 }
 
@@ -3540,15 +4099,26 @@ func (e *Engine) DebugState(_ context.Context) (*dap.Snapshot, error) {
 	e.dapMu.RLock()
 	dc := e.dapClient
 	last := e.lastDebug
+	muted := e.breakpointsMuted
+	filters := append([]string(nil), e.exceptionFilters...)
+	watches := append([]string(nil), e.debugWatches...)
 	e.dapMu.RUnlock()
 
 	if dc != nil {
 		snap := dc.Snapshot()
+		if snap.State == "exited" || snap.State == "error" || snap.State == "idle" {
+			snap.BreakpointsMuted = muted
+			snap.ExceptionFilters = filters
+			snap.Watches = emptyWatchVars(watches)
+		}
 		return &snap, nil
 	}
 	if last.State == "" {
 		last.State = "idle"
 	}
+	last.BreakpointsMuted = muted
+	last.ExceptionFilters = filters
+	last.Watches = emptyWatchVars(watches)
 	return &last, nil
 }
 
@@ -3760,6 +4330,136 @@ func (e *Engine) DebugStepInTarget(ctx context.Context, targetID int) (*dap.Snap
 	return &snap, nil
 }
 
+// DebugWatches returns the persisted list of debugger watch expressions.
+func (e *Engine) DebugWatches(_ context.Context) ([]string, error) {
+	e.dapMu.RLock()
+	defer e.dapMu.RUnlock()
+	return append([]string(nil), e.debugWatches...), nil
+}
+
+func (e *Engine) applyDebugWatches(ctx context.Context, exprs []string, dc *dap.Client) (*dap.Snapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if dc != nil {
+		if err := dc.SetWatches(ctx, exprs); err != nil {
+			e.notifyChange()
+			return nil, err
+		}
+	}
+	e.notifyChange()
+	return e.DebugState(ctx)
+}
+
+// DebugSetWatches replaces the debugger watch expression list (trimming and
+// deduplicating), pushes it to the active Delve session if running, and returns
+// the updated debug snapshot.
+func (e *Engine) DebugSetWatches(ctx context.Context, exprs []string) (*dap.Snapshot, error) {
+	cleaned := normalizeDebugStringList(exprs)
+	e.dapMu.Lock()
+	e.debugWatches = cleaned
+	dc := e.dapClient
+	if dc == nil {
+		e.lastDebug.Watches = emptyWatchVars(cleaned)
+	}
+	e.dapMu.Unlock()
+	return e.applyDebugWatches(ctx, cleaned, dc)
+}
+
+// AddDebugWatch appends a new watch expression (trimming and deduplicating) and
+// syncs it to any active debug session.
+func (e *Engine) AddDebugWatch(ctx context.Context, expr string) (*dap.Snapshot, error) {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil, errors.New("watch expression is required")
+	}
+	e.dapMu.Lock()
+	next := normalizeDebugStringList(append(append([]string(nil), e.debugWatches...), trimmed))
+	e.debugWatches = next
+	dc := e.dapClient
+	if dc == nil {
+		e.lastDebug.Watches = emptyWatchVars(next)
+	}
+	e.dapMu.Unlock()
+	return e.applyDebugWatches(ctx, next, dc)
+}
+
+// RemoveDebugWatch removes the watch expression at index idx and syncs to any active session.
+func (e *Engine) RemoveDebugWatch(ctx context.Context, idx int) (*dap.Snapshot, error) {
+	e.dapMu.Lock()
+	if idx < 0 || idx >= len(e.debugWatches) {
+		e.dapMu.Unlock()
+		return nil, fmt.Errorf("watch index %d out of range", idx)
+	}
+	next := make([]string, 0, len(e.debugWatches)-1)
+	next = append(next, e.debugWatches[:idx]...)
+	next = append(next, e.debugWatches[idx+1:]...)
+	if len(next) == 0 {
+		next = nil
+	}
+	e.debugWatches = next
+	dc := e.dapClient
+	if dc == nil {
+		e.lastDebug.Watches = emptyWatchVars(next)
+	}
+	e.dapMu.Unlock()
+	return e.applyDebugWatches(ctx, next, dc)
+}
+
+// UpdateDebugWatch updates the watch expression at index idx (trimming and deduplicating)
+// and syncs to any active session.
+func (e *Engine) UpdateDebugWatch(ctx context.Context, idx int, expr string) (*dap.Snapshot, error) {
+	trimmed := strings.TrimSpace(expr)
+	if trimmed == "" {
+		return nil, errors.New("watch expression is required")
+	}
+	e.dapMu.Lock()
+	if idx < 0 || idx >= len(e.debugWatches) {
+		e.dapMu.Unlock()
+		return nil, fmt.Errorf("watch index %d out of range", idx)
+	}
+	updated := append([]string(nil), e.debugWatches...)
+	updated[idx] = trimmed
+	next := normalizeDebugStringList(updated)
+	e.debugWatches = next
+	dc := e.dapClient
+	if dc == nil {
+		e.lastDebug.Watches = emptyWatchVars(next)
+	}
+	e.dapMu.Unlock()
+	return e.applyDebugWatches(ctx, next, dc)
+}
+
+// DebugSetVariable mutates a variable inside parentRef via DAP setVariable on the
+// active debug session.
+func (e *Engine) DebugSetVariable(ctx context.Context, parentRef int, name, value string) (dap.Variable, error) {
+	e.dapMu.RLock()
+	dc := e.dapClient
+	e.dapMu.RUnlock()
+	if dc == nil || !isDAPClientActive(dc) {
+		return dap.Variable{}, errors.New("no active debug session")
+	}
+	return dc.SetVariable(ctx, parentRef, name, value)
+}
+
+// DebugSetBreakpointsMuted implements DebugAdvancedController by toggling global
+// breakpoint muting and returning the updated debug snapshot.
+func (e *Engine) DebugSetBreakpointsMuted(ctx context.Context, muted bool) (*dap.Snapshot, error) {
+	if err := e.SetBreakpointsMuted(ctx, muted); err != nil {
+		return nil, err
+	}
+	return e.DebugState(ctx)
+}
+
+// DebugSetExceptionFilters implements DebugAdvancedController by setting exception
+// breakpoint filters and returning the updated debug snapshot.
+func (e *Engine) DebugSetExceptionFilters(ctx context.Context, filters []string) (*dap.Snapshot, error) {
+	if err := e.SetExceptionBreakFilters(ctx, filters); err != nil {
+		return nil, err
+	}
+	return e.DebugState(ctx)
+}
+
 // RunTests executes `go test -json` in the resolved workspace root (supporting
 // req.Root or "<rootName>/<pkg>" prefixes in multi-root mode) and caches the report.
 func (e *Engine) RunTests(ctx context.Context, req gotools.TestRequest) (*gotools.TestReport, error) {
@@ -3824,6 +4524,7 @@ func (e *Engine) RunProfile(ctx context.Context, req gotools.ProfileRequest) (*g
 	}
 	e.toolsMu.Lock()
 	e.lastProfile = rep
+	e.appendProfileHistoryLocked(rep)
 	e.toolsMu.Unlock()
 	e.notifyChange()
 	return rep, nil
