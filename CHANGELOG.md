@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.7.0 (2026-12-12)
+
+### 中文
+
+- **Go 深度编码体验升级（Call / Type Hierarchy、接口 `↑/↓` 导航、Postfix 与 `⌘N` 代码生成）**：
+  - 完整接入 `gopls` **调用层级（Call Hierarchy，`⌃⌥H`）**与**类型层级（Type Hierarchy，`⌃H` / macOS `⌃⌘H`）**，新增底部层级面板（支持双向切换 Incoming/Outgoing、Supertypes/Subtypes、懒加载展开、防环检测与右侧源码预览），并同步开放 `lsp_call_hierarchy` / `lsp_type_hierarchy` MCP 工具。
+  - 新增编辑器左侧**接口 `↑/↓` Gutter 图标**（支持多窗格防抖合并与 AST 精准识别分组 `type (...)` / 泛型接口），一键直达接口定义或弹出全部实现列表；补齐 `ignoredError` 诊断、AST 智能扩展/收缩选区（`⌥↑`/`⌥↓`）及 `window/showMessageRequest` 交互弹窗。
+  - 新增纯 Go **Postfix 补全**（`.err` / `.if` / `.else` / `.nn` / `.nil` / `.for` / `.forr` / `.var` / `.return` / `.len` / `.print`）与 **`⌘N` 代码生成菜单**（生成构造函数自动避让包名/结构体名/泛型参数遮蔽、实现接口桩支持跨包前缀与自动补 import、批量结构体 Tag 与泛型表驱动测试生成），以及 **`⇧F6` 重命名字段同步更新 `json`/`yaml`/`db`/`gorm` Struct Tag**（支持从调用点跨文件反查声明）。
+- **Delve 调试器与性能剖析全面补完（Watch、高级断点、Remote Attach、GPU 火焰图与 Benchstat）**：
+  - 调试面板新增 **Watch 监视表达式**、**条件断点 / 命中次数（HitCondition）/ 日志点（Logpoints）**、**在 Panic 时中断**（`runtime-fatal-throw` + `unrecovered-panic`）与**静音全部断点**、断点校验错误透出、**变量原地改值（`setVariable`）**（按稳定变量路径保活展开树，跨暂停无句柄串值）、**Goroutine 分组导出**与**行内调试变量幽灵值**。
+  - 新增**本地进程选择器**（支持 macOS/Linux 完整命令行解析与精准工作区标记）与**远端无头 Delve Attach**（支持符号链接规范化 `substitutePath` 及保存为 `go-remote` 运行配置），并同步扩展 `debug_watch` / `debug_set_variable` / `debug_processes` / `debug_attach` / `debug_goroutine_dump` MCP 工具。
+  - 性能面板升级为三视图（**交互式 GPU 火焰图 + Profile Diff** / **Top 热点列表** / **纯 Go Benchstat 回归对比**），采用与官方 `benchstat` 一致的 Mann-Whitney U 检验，支持多包区分与 `MB/s` / 自定义指标列动态渲染。
+- **多语言依赖管理与外部依赖库只读浏览（Go / Maven / Gradle / Cargo / Node / Python）**：
+  - 新增左侧**依赖（Dependencies）工具窗**与统一多语言 Provider 架构：原生支持 Go Modules（含 `vendor/` 仓库 `-mod=readonly` 与 `go.work`）、Maven（含 `settings.xml`/Profile/多模块去重与 `jdtls` 项目同步）、Gradle、Cargo、Node 与 Python，支持依赖树浏览、更新检查、安全审计（`govulncheck`）、清单文件脏标记同步横幅、`Skip Tests` 开关，以及 `deps_list` / `deps_sync` / `deps_vulncheck` MCP 工具；同步支持 Maven / Gradle / Java 主类运行配置自动探测与设置页工具链覆盖（450ms 防抖生效）。
+  - 文件树底部新增常驻可折叠 **`External Libraries`** 抽屉，支持浏览 Go SDK / `GOMODCACHE`、Maven/Gradle `.jar`（内置 `zip://`/`jar://` 虚拟文件系统与 `javap` `.class` 骨架反编译）、Cargo、Node `node_modules` 及 Python 虚拟环境，并全面实施**外部依赖只读锁定保护**（拦截编辑器、替换、重构、代码生成与 AI 写入）。
+- **纯 Go AST 语法高亮引擎与编辑器/Diff 体验修复**：
+  - 新增基于 `go/parser` 的纯 Go AST 语法高亮器（支持自定义类型、常量、结构体字段、泛型调用与复合强转、词法作用域遮蔽与大文件非阻塞后台解析），并统一接入主编辑器及 **7 处次级代码视图**（分屏/统一/行内 Diff、三向合并、层级预览、断点预览、右侧 Minimap），同时为非 Go 语言补齐跨行有状态词法高亮。
+  - 修复可编辑 Diff 界面点击「还原」改动块后 Git 变更列表未即时刷新的问题，以及 Sticky Scroll 偶尔重复吸顶当前首行声明的问题。
+
+### English
+
+- **Go Deep Coding Experience (Call/Type Hierarchy, Interface `↑/↓` Gutter, Postfix & `⌘N` Codegen)**:
+  - Integrated `gopls` **Call Hierarchy (`⌃⌥H`)** and **Type Hierarchy (`⌃H` / macOS `⌃⌘H`)** with a bottom Hierarchy panel (Incoming/Outgoing and Supertypes/Subtypes switching, lazy expansion, cycle protection, and source preview) plus `lsp_call_hierarchy` and `lsp_type_hierarchy` MCP tools.
+  - Added clickable **Interface `↑/↓` Gutter icons** (with split-pane anti-thrashing and AST-accurate detection for grouped `type (...)` and generic interfaces), `ignoredError` diagnostics, AST smart expand/shrink selection (`⌥↑`/`⌥↓`), and `window/showMessageRequest` interactive prompts.
+  - Added pure-Go **Postfix completions** (`.err`, `.if`, `.else`, `.nn`, `.nil`, `.for`, `.forr`, `.var`, `.return`, `.len`, `.print`), **`⌘N` Go Code Generation** (shadowing-safe constructors, cross-package/multi-file interface stubs with auto-imports, batch struct tags, and generic/pointer-safe table-driven tests), and **`⇧F6` Rename Struct Tag Sync** for `json`/`yaml`/`db`/`gorm` tags (including usage-site cross-file declaration lookup).
+- **Delve Debugger & Profiler Expansion (Watch, Advanced Breakpoints, Remote Attach, GPU Flamegraph & Benchstat)**:
+  - Upgraded the Debugger with **Watch expressions**, **Conditional / HitCondition / Logpoint breakpoints**, **Break on Panic** (`runtime-fatal-throw` + `unrecovered-panic`), **Mute All Breakpoints**, Delve breakpoint verification error reporting, **in-place `setVariable` editing** (with stable logical-path tree expansion across stops), **grouped Goroutine Dump**, and inline debug variable overlays.
+  - Added a **Local Process Picker** (untruncated `ps -ww` executable parsing & accurate workspace matching) and **Remote Headless Delve Attach** (symlink-normalized `substitutePath` + `go-remote` run configs), along with `debug_watch`, `debug_set_variable`, `debug_processes`, `debug_attach`, and `debug_goroutine_dump` MCP tools.
+  - Upgraded the Profiler panel with **Interactive GPU Flamegraph & Profile Diff**, **Top Hotspots**, and a pure-Go **Benchstat** regression comparator using Mann-Whitney U significance testing, multi-package disambiguation, and dynamic `MB/s` / custom metric columns.
+- **Multi-Language Dependencies & Read-Only External Libraries (Go / Maven / Gradle / Cargo / Node / Python)**:
+  - Added a **Dependencies** sidebar and pluggable provider engine supporting Go Modules (including vendored `-mod=readonly` repos and `go.work`), Maven (`settings.xml`, profiles, reactor deduplication, and `jdtls` project sync), Gradle, Cargo, Node, and Python — featuring dependency graphs, outdated checks, `govulncheck` auditing, manifest dirty sync banners, `Skip Tests` toggles, `deps_list`/`deps_sync`/`deps_vulncheck` MCP tools, Maven/Gradle/Java run configuration detection, and debounced Toolchain Settings overrides.
+  - Added a pinned collapsible **`External Libraries`** drawer in the Files sidebar for browsing Go SDK / `GOMODCACHE`, Maven/Gradle JAR archives (`zip://`/`jar://` ZipFS + `javap` `.class` skeleton inspection), Cargo, `node_modules`, and Python virtualenvs with full **read-only protection** across editor, find/replace, codegen, rename, and AI edit flows.
+- **Pure-Go AST Syntax Highlighter & Editor/Diff Fixes**:
+  - Built a pure-Go `go/parser` AST syntax highlighter (custom types, constants, struct fields, generic calls, composite conversions, lexical scope shadowing, and non-blocking async parsing for large files) and wired it alongside stateful multi-line lexing into both the main editor and all **7 secondary code views** (split/unified/inline Git Diff, 3-way Merge Resolver, Hierarchy preview, Breakpoints preview, and Minimap).
+  - Fixed Editable Diff hunk revert not immediately refreshing the Git changes sidebar, and fixed Sticky Scroll occasionally duplicating an already-visible top scope header.
+
+
 ## v0.6.14 (2026-12-11)
 
 - fix(macos): open documents selected in Finder (#2 by @MingLiu0923)
