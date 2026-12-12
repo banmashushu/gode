@@ -21,8 +21,11 @@ import (
 	"gode/internal/buildinfo"
 	"gode/internal/config"
 	"gode/internal/dap"
+	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/git"
+	"gode/internal/gogen"
+	"gode/internal/gotools"
 	"gode/internal/keymap"
 	"gode/internal/lsp"
 	"gode/internal/mcpserver"
@@ -42,34 +45,62 @@ const (
 )
 
 type editorTab struct {
-	doc              *engine.Document
-	editor           *editor.State
-	diff             *editor.DiffState
-	lastVersion      uint64
-	outline          []engine.SymbolEntry
-	outlineVersion   uint64
-	outlineLoaded    bool
-	headLoaded       bool
-	compOpen         bool
-	compSeenThisTick bool
-	compSelLabel     string
-	compSelDetail    string
-	compVer          uint64
-	lspInlays        []editor.Inlay
-	lspInlaysVer     uint64
-	lspInlaysLoading bool
-	sigHelp          *engine.SignatureHelpInfo
-	sigHelpOff       int
-	sigHelpVer       uint64
-	blocksVer        uint64
-	blocksDark       bool
-	blocksEnabled    bool
+	doc                    *engine.Document
+	editor                 *editor.State
+	diff                   *editor.DiffState
+	lastVersion            uint64
+	outline                []engine.SymbolEntry
+	outlineVersion         uint64
+	outlineLoaded          bool
+	headLoaded             bool
+	compOpen               bool
+	compSeenThisTick       bool
+	compSelLabel           string
+	compSelDetail          string
+	compVer                uint64
+	lspInlays              []editor.Inlay
+	lspInlaysVer           uint64
+	lspInlaysLoading       bool
+	sigHelp                *engine.SignatureHelpInfo
+	sigHelpOff             int
+	sigHelpVer             uint64
+	blocksVer              uint64
+	blocksDark             bool
+	blocksEnabled          bool
+	docHighlights          []engine.HighlightSpan
+	docHighlightKey        string
+	docHighlightPendingKey string
+	docHighlightSeq        uint64
+	docHighlightTimer      *time.Timer
+	codeLenses             []engine.CodeLensInfo
+	codeLensVer            uint64
+	codeLensLoading        bool
+	codeLensSeq            uint64
+	inlineDbgCacheKey      string
+	inlineDbgLines         []engine.InlineDebugLine
+	ifaceMarks             map[int]engine.IfaceGutterMark
+	ifaceMarksVer          uint64
+	ifaceMarksVisKey       string
+	ifaceMarksSeq          uint64
+	ifaceMarksTimer        *time.Timer
+	ifaceMarksCancel       context.CancelFunc
+}
+
+type flameHitRect struct {
+	Rect  ui.Rect
+	Node  *gotools.FlameNode
+	Depth int
 }
 
 type navEntry struct {
 	absPath string
 	line    int
 	col     int
+}
+
+type lspMsgReqReply struct {
+	action string
+	ok     bool
 }
 
 type diffTabKind int
@@ -224,6 +255,37 @@ type App struct {
 	renameNewName          string
 	renameLoading          bool
 	renameErr              string
+	renameSyncTags         bool
+	renameHasStructTag     bool
+	renameSeq              uint64
+	renameTagTargetAbs     string
+	renameTagTargetOffset  int
+	renameTagTargetSrc     []byte
+	genModalOpen           bool
+	genModalStep           string // "menu", "constructor", "interface", "table_test", "struct_tags"
+	genDoc                 *engine.Document
+	genOffset              int
+	genAnchor              popupAnchor
+	genStruct              *gogen.StructInfo
+	genFunc                *gogen.FuncInfo
+	genStructFallback      bool
+	genFuncFallback        bool
+	genCtorFields          map[string]bool
+	genCtorPointer         bool
+	genIfaceQuery          string
+	genIfaceItems          []engine.SymbolEntry
+	genIfaceLoading        bool
+	genIfaceErr            string
+	genIfaceSelIdx         int
+	genIfacePointer        bool
+	genIfaceSeq            uint64
+	genTestTestify         bool
+	genTagKeys             map[string]bool
+	genTagCase             string // "snake", "camel", "pascal"
+	genTagOmitEmpty        bool
+	genTagOmitZero         bool
+	genTagOverwrite        bool
+	genTagGo124Plus        bool
 	quickFixOpen           bool
 	quickFixItems          []engine.CodeActionInfo
 	quickFixSelIdx         int
@@ -337,6 +399,8 @@ type App struct {
 	deferLSPUntilFocus     bool
 	goplsBgTimer           *time.Timer
 	goplsBgDeferredByDebug bool
+	toolchainDebounceTimer *time.Timer
+	toolchainDirty         bool
 	lspScopeOpen           bool
 	lspScopeDirs           []lspScopeDirEntry
 	lspScopeSelected       map[string]bool
@@ -408,7 +472,111 @@ type App struct {
 	breakpointsOpen         bool
 	bpSelIdx                int
 	bpCondInput             string
+	bpHitCondInput          string
+	bpLogMsgInput           string
 	bpCondKey               string
+	dbgWatchCollapsed       bool
+	dbgWatchAddInput        string
+	dbgWatchEditActive      bool
+	dbgWatchEditIdx         int
+	dbgWatchEditInput       string
+	dbgEditVarKey           string
+	dbgEditVarParentRef     int
+	dbgEditVarName          string
+	dbgEditVarInput         string
+	dbgEditVarFocusPending  bool
+	hierMode                string // "call" or "type"
+	hierDirection           string // "incoming"|"outgoing"|"supertypes"|"subtypes"
+	hierSymbol              string
+	hierRoots               []engine.HierarchyNode
+	hierExpanded            map[string]bool
+	hierChildren            map[string][]engine.HierarchyNode
+	hierLoadingKeys         map[string]bool
+	hierSelectedKey         string
+	hierSelectedNode        *engine.HierarchyNode
+	hierLoading             bool
+	hierErr                 string
+	hierSeq                 uint64
+	hierListScroll          ui.ScrollState
+	hierListWidth           float32
+	hierDraggingSash        bool
+	lspMsgReqOpen           bool
+	lspMsgReqTitle          string
+	lspMsgReqType           int
+	lspMsgReqActions        []string
+	lspMsgReqReplyCh        chan lspMsgReqReply
+	selRangeStack           []engine.SelectionSpan
+	selRangeDocAbs          string
+	selRangeDocVer          uint64
+	selRangeBaseStart       int
+	selRangeBaseEnd         int
+	selRangeIdx             int
+	selRangeSeq             uint64
+	procPickerOpen          bool
+	procPickerQuery         string
+	procPickerLoading       bool
+	procPickerErr           string
+	procPickerItems         []dap.ProcessInfo
+	procPickerSelIdx        int
+	remoteAttachOpen        bool
+	remoteAttachAddr        string
+	remoteAttachSubPaths    string
+	dbgShowSystemGoroutines bool
+	dbgGoroutineSearch      string
+	dbgGoroutineGrouped     bool
+	dbgDumpOpen             bool
+	dbgDumpTitle            string
+	dbgDumpContent          string
+	dbgDumpLoading          bool
+	runConfigSubPathsInput  string
+	runConfigSubPathsKey    string
+	profViewTab             string // "flame", "top", "bench"
+	profFlameSearch         string
+	profFlameZoomPath       []string
+	profFlameHovered        *gotools.FlameNode
+	profFlameIcicle         bool
+	profDiffBasePath        string
+	profDiffGraph           *gotools.FlameGraph
+	profDiffLoading         bool
+	profDiffErr             string
+	profCanvasHandle        ui.Handle
+	profFlameHits           []flameHitRect
+	benchPkgInput           string
+	benchRegexInput         string
+	benchCountInput         string
+	benchLabelInput         string
+	benchRunning            bool
+	benchErr                string
+	benchBaseID             string
+	benchCurrID             string
+	depsModules             []deps.ModuleDescriptor
+	depsGraphs              map[string]*deps.DependencyGraph
+	depsLoading             map[string]bool
+	depsErrors              map[string]string
+	depsDirectOnly          bool
+	depsFilterQuery         string
+	depsExpandedNodes       map[string]bool
+	depsActiveProfiles      map[string]map[string]bool
+	depsSkipTests           bool
+	depsOffline             bool
+	depsActionRunning       bool
+	depsActionTitle         string
+	depsActionOutput        string
+	depsActionCancel        context.CancelFunc
+	depsActionSeq           uint64
+	depsSeq                 uint64
+	depsUpdatingUpdates     bool
+	depsCheckingVulns       bool
+	depsScroll              ui.ScrollState
+	extLibsExpanded         bool
+	extLibsLoaded           bool
+	extLibsLoading          bool
+	extLibsSeq              uint64
+	extLibsScroll           ui.ScrollState
+	extLibsRoots            []deps.ExternalLibRoot
+	extLibsNodeOpen         map[string]bool
+	extLibsDirCache         map[string][]engine.ExternalDirEntry
+	manifestDirtyPaths      map[string]bool
 	lastDebugCfg            *dap.LaunchConfig
 	lastDebugLabel          string
 	lastDebugPausedPath     string
@@ -694,6 +862,8 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 	eng.SetGUIAttached(true)
 	eng.SetMCPPolicy(cfg.MCPMode, false)
 	eng.ConfigureLSPs(cfg.BuildLSPConfigsForWorkspace(eng.RootDir()))
+	a.registerLSPWindowHandlers(eng)
+	a.syncDepsToolchainEnv()
 	a.applyFormatterConfig(eng)
 	a.initAI()
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
@@ -712,6 +882,9 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 	} else {
 		a.restoreSession()
 	}
+	// Run dependency module detection after restoreSession() so secondary
+	// workspace roots restored from sess.ExtraRoots are included at startup.
+	a.refreshDepsModules(false)
 	return a
 }
 
@@ -749,6 +922,8 @@ func (a *App) restoreSession() bool {
 			a.updateWindowWorkspaceTitle()
 		}
 	}
+	// Restore persisted debug breakpoints, mute state, exception filters, and watch expressions.
+	a.eng.RestoreDebugSession(sess.DebugBreakpoints, sess.DebugBreakpointsMuted, sess.DebugExceptionFilters, sess.DebugWatches)
 	if len(sess.OpenFiles) == 0 {
 		return false
 	}
@@ -871,21 +1046,26 @@ func (a *App) saveSession() {
 	showSB := a.showSidebar
 	showBot := a.showBottom
 	showAI := a.ai.show
+	dbgWatches, _ := a.eng.DebugWatches(context.Background())
 	sess := config.WorkspaceSession{
-		ExtraRoots:          a.eng.ExtraRootDirs(),
-		Cursors:             make(map[string]config.CursorPos, len(a.openOrder)),
-		SidebarWidth:        a.sidebarWidth,
-		TerminalHeight:      a.bottomHeight,
-		GitLogHeight:        a.gitLogHeight,
-		GitLogOpen:          a.showGitLog,
-		TerminalOpen:        a.showBottom && a.bottomTab == bottomTerminal,
-		TerminalDockedRight: a.cfg.PanelDockRight,
-		ShowSidebar:         &showSB,
-		ShowBottom:          &showBot,
-		BottomTab:           a.bottomTab,
-		ShowAI:              &showAI,
-		AIWidth:             a.ai.width,
-		ActiveAISessionID:   a.ai.activeID,
+		ExtraRoots:            a.eng.ExtraRootDirs(),
+		Cursors:               make(map[string]config.CursorPos, len(a.openOrder)),
+		SidebarWidth:          a.sidebarWidth,
+		TerminalHeight:        a.bottomHeight,
+		GitLogHeight:          a.gitLogHeight,
+		GitLogOpen:            a.showGitLog,
+		TerminalOpen:          a.showBottom && a.bottomTab == bottomTerminal,
+		TerminalDockedRight:   a.cfg.PanelDockRight,
+		ShowSidebar:           &showSB,
+		ShowBottom:            &showBot,
+		BottomTab:             a.bottomTab,
+		ShowAI:                &showAI,
+		AIWidth:               a.ai.width,
+		ActiveAISessionID:     a.ai.activeID,
+		DebugWatches:          dbgWatches,
+		DebugBreakpoints:      a.eng.ExportSavedBreakpoints(),
+		DebugBreakpointsMuted: a.eng.BreakpointsMuted(),
+		DebugExceptionFilters: a.eng.ExceptionBreakFilters(),
 	}
 	if a.cfg.HotExit {
 		sess.UnsavedBuffers = make(map[string]string)
@@ -1691,6 +1871,9 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 		if m.Item("跨文件重命名符号").Trailing(a.shortcutHint(keymap.ActionRenameElement)).Chosen() {
 			a.openRenameSymbol(doc, st.Cursor())
 		}
+		if doc.LanguageID == "go" && m.Item("代码生成 (Generate...)").Trailing(a.shortcutHint(keymap.ActionGenerate)).Chosen() {
+			a.openGenerateModal(tab)
+		}
 		m.Separator()
 		if m.Item("智能跳转到实现 / 定义").Trailing(a.shortcutHint(keymap.ActionGotoDeclaration)).Chosen() {
 			a.smartJump(doc, st.Cursor())
@@ -1709,6 +1892,12 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 		}
 		if m.Item("查找所有用法 (Find Usages)").Trailing(a.shortcutHint(keymap.ActionFindUsages)).Chosen() {
 			a.findUsages(doc, st.Cursor())
+		}
+		if m.Item("调用层级 (Call Hierarchy)").Trailing(a.shortcutHint(keymap.ActionCallHierarchy)).Chosen() {
+			a.openCallHierarchy(doc, st.Cursor())
+		}
+		if m.Item("类型层级 (Type Hierarchy)").Trailing(a.shortcutHint(keymap.ActionTypeHierarchy)).Chosen() {
+			a.openTypeHierarchy(doc, st.Cursor())
 		}
 		m.Separator()
 		if m.Item("整理导入并格式化").Trailing(a.shortcutHint(keymap.ActionReformatCode)).Chosen() {
@@ -2331,6 +2520,23 @@ func (a *App) cleanupPerAppCaches() {
 
 func (a *App) stopAllTimers() {
 	a.cancelPendingNav()
+	a.resolveLSPMessageRequest("", false)
+	for _, t := range a.tabs {
+		if t != nil {
+			if t.docHighlightTimer != nil {
+				t.docHighlightTimer.Stop()
+				t.docHighlightTimer = nil
+			}
+			if t.ifaceMarksTimer != nil {
+				t.ifaceMarksTimer.Stop()
+				t.ifaceMarksTimer = nil
+			}
+			if t.ifaceMarksCancel != nil {
+				t.ifaceMarksCancel()
+				t.ifaceMarksCancel = nil
+			}
+		}
+	}
 	a.usagesSeq++
 	if a.usagesCancel != nil {
 		a.usagesCancel()
@@ -2350,6 +2556,13 @@ func (a *App) stopAllTimers() {
 		a.testCancel()
 		a.testCancel = nil
 	}
+	if a.depsActionCancel != nil {
+		a.depsActionCancel()
+		a.depsActionCancel = nil
+	}
+	a.depsSeq++
+	a.extLibsSeq++
+	a.renameSeq++
 	a.clearFIMGhost()
 	a.closeInlineAIEdit()
 	a.syncMu.Lock()
@@ -2361,6 +2574,11 @@ func (a *App) stopAllTimers() {
 		a.goplsBgTimer.Stop()
 		a.goplsBgTimer = nil
 	}
+	if a.toolchainDebounceTimer != nil {
+		a.toolchainDebounceTimer.Stop()
+		a.toolchainDebounceTimer = nil
+	}
+	a.toolchainDirty = false
 	a.goplsBgDeferredByDebug = false
 	for k, t := range a.syncTimers {
 		t.Stop()
@@ -2458,6 +2676,7 @@ func (a *App) autoSaveDocument(doc *engine.Document, expectedVer uint64) {
 	}
 	if a.win != nil {
 		a.win.Update(func() {
+			a.markManifestDirtyIfApplicable(doc.AbsPath)
 			a.refreshGit()
 		})
 	}
@@ -3156,7 +3375,8 @@ func (a *App) hasBlockingModal() bool {
 		a.hasGitAdvancedModalOpen() || tagOpen || a.inlineAI.open ||
 		a.tabSwitcherOpen || a.settingsOpen || a.dirtyCloseOpen || a.gotoLineOpen ||
 		a.smartStepOpen || a.breakpointsOpen || a.aiReviewOpen || a.ai.importOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
-		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen || a.treeDeleteConfirm
+		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen || a.treeDeleteConfirm || a.lspMsgReqOpen ||
+		a.genModalOpen || a.procPickerOpen || a.remoteAttachOpen || a.dbgDumpOpen
 }
 
 func (a *App) jumpLastEditLocation() {
@@ -3280,6 +3500,21 @@ func (a *App) jumpMethod(tab *editorTab, dir int) {
 		a.pushHistory()
 		tab.editor.GoTo(editor.Pos{Line: targetLine - 1, Col: 0})
 	}
+}
+
+func (a *App) warnExternalReadOnly(doc *engine.Document) bool {
+	if doc == nil || !doc.ExternalReadOnly {
+		return false
+	}
+	name := filepath.Base(doc.AbsPath)
+	if name == "" || name == "." {
+		name = doc.RelPath
+	}
+	title := a.tr("外部只读文件不可修改", "External Read-Only File")
+	detail := fmt.Sprintf(a.tr("%s 属于外部依赖库（只读），无法编辑", "%s is an external library file (read-only) and cannot be modified"), name)
+	a.statusMsg = detail
+	a.notifyToast(title, detail, "warning")
+	return true
 }
 
 func (a *App) toggleCaseSelection(ed *editor.State) {
@@ -3549,6 +3784,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionShowSettings) {
 		if a.settingsOpen {
 			a.settingsOpen = false
+			a.flushPendingToolchainApply()
 		} else {
 			a.openSettings(a.settingsPage)
 		}
@@ -3696,6 +3932,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 				if err := a.eng.SaveFile(context.Background(), saveTab.doc.AbsPath); err != nil {
 					a.statusMsg = "保存失败: " + err.Error()
 				} else {
+					a.markManifestDirtyIfApplicable(saveTab.doc.AbsPath)
 					a.statusMsg = "已保存 " + saveTab.doc.RelPath
 					a.requestFilesRefresh()
 				}
@@ -3741,8 +3978,24 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 				a.findUsagesAnchored(doc, off, a.captureCaretAnchor(doc, off))
 			}
 		}
+		if triggered(keymap.ActionCallHierarchy) {
+			if doc, off := a.activeNavTarget(tab); doc != nil {
+				a.openCallHierarchy(doc, off)
+			}
+		}
+		// Type Hierarchy: ⌃H in IDEA/Winc, plus ⌃⌘H macOS secondary alias so it
+		// remains reachable even when a TextInput/SearchField is focused (MyGo's
+		// macOS TextInput Emacs bindings claim ⌃H as Backspace before shortcuts).
+		if triggered(keymap.ActionTypeHierarchy) || (ui.Cmd != ui.Ctrl && (isIdea || a.cfg.KeymapPreset == "winc") && c.Shortcut(ui.Ctrl|ui.Cmd, ui.KeyH)) {
+			if doc, off := a.activeNavTarget(tab); doc != nil {
+				a.openTypeHierarchy(doc, off)
+			}
+		}
 		if triggered(keymap.ActionRenameElement) {
 			a.openRenameSymbol(tab.doc, tab.editor.Cursor())
+		}
+		if triggered(keymap.ActionGenerate) {
+			a.openGenerateModal(tab)
 		}
 		if triggered(keymap.ActionShowIntentionActions) {
 			sel := tab.editor.Selection()
@@ -3783,17 +4036,31 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		// Focused-editor custom actions (pure editor.Command bindings live directly on st.Bindings
 		// via buildEditorBindings so MyGo's Zed defaults never hijack IDEA/Winc/VS Code keys!)
 		if !a.hasBlockingModal() {
-			if _, ed := a.focusedEditor(tab); ed != nil {
+			if ft, ed := a.focusedEditor(tab); ed != nil {
+				if triggered(keymap.ActionExtendSelection) {
+					a.extendASTSelection(ft, ed)
+				}
+				if triggered(keymap.ActionShrinkSelection) {
+					a.shrinkASTSelection(ft, ed)
+				}
 				if triggered(keymap.ActionDuplicateLine) {
-					sel := ed.Selection()
-					if sel.Anchor != sel.Head {
-						ed.Run(editor.DuplicateSelection)
+					if ft != nil && a.warnExternalReadOnly(ft.doc) {
+						// Read-only external library document; do not mutate.
 					} else {
-						ed.Run(editor.DuplicateLinesDown)
+						sel := ed.Selection()
+						if sel.Anchor != sel.Head {
+							ed.Run(editor.DuplicateSelection)
+						} else {
+							ed.Run(editor.DuplicateLinesDown)
+						}
 					}
 				}
 				if triggered(keymap.ActionToggleCase) {
-					a.toggleCaseSelection(ed)
+					if ft != nil && a.warnExternalReadOnly(ft.doc) {
+						// Read-only external library document; do not mutate.
+					} else {
+						a.toggleCaseSelection(ed)
+					}
 				}
 			}
 		}
@@ -4367,6 +4634,18 @@ func (a *App) view(c *ui.Context) {
 	if a.debugVarModal.open {
 		a.debugVarInspectorModal(c, p)
 	}
+	if a.genModalOpen {
+		a.generateModal(c, p)
+	}
+	if a.procPickerOpen {
+		a.processPickerModal(c, p)
+	}
+	if a.remoteAttachOpen {
+		a.remoteAttachModal(c, p)
+	}
+	if a.dbgDumpOpen {
+		a.goroutineDumpModal(c, p)
+	}
 	if a.aiReviewOpen {
 		a.aiReviewModal(c, p)
 	}
@@ -4390,6 +4669,9 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.eng.PendingPermission() != nil {
 		a.mcpPermissionModal(c, p)
+	}
+	if a.lspMsgReqOpen {
+		a.lspMessageRequestModal(c, p)
 	}
 	if a.suppressAutoFocusAbs != "" && a.activeAbs != a.suppressAutoFocusAbs {
 		a.suppressAutoFocusAbs = ""
@@ -4499,6 +4781,7 @@ func (a *App) formatAndSaveTab(tab *editorTab) {
 			a.notifyToast(a.tr("保存失败", "Save Failed"), saveErr.Error(), "error")
 			return
 		}
+		a.markManifestDirtyIfApplicable(tab.doc.AbsPath)
 		a.requestFilesRefresh()
 		a.refreshGit()
 		if fmtErr == nil {

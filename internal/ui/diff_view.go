@@ -1,7 +1,10 @@
 package ui
 
 import (
+	"bytes"
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +19,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/theme"
@@ -147,10 +151,12 @@ func (a *App) diffScrollState(key string) *ui.ScrollState {
 }
 
 type diffFileLinesEntry struct {
-	oldLines []string
-	newLines []string
-	loading  bool
-	loaded   bool
+	oldLines  []string
+	newLines  []string
+	oldTokens [][]editor.Token
+	newTokens [][]editor.Token
+	loading   bool
+	loaded    bool
 }
 
 type diffFileLinesKey struct {
@@ -207,20 +213,25 @@ func diffFileLinesKeyForTab(root string, dt *diffTab, res *git.FileDiffResult) (
 }
 
 func (a *App) peekDiffFileLinesForTab(dt *diffTab, res *git.FileDiffResult) (oldLines, newLines []string, loaded bool) {
+	oldLines, newLines, _, _, loaded = a.peekDiffFileTokensForTab(dt, res)
+	return oldLines, newLines, loaded
+}
+
+func (a *App) peekDiffFileTokensForTab(dt *diffTab, res *git.FileDiffResult) (oldLines, newLines []string, oldTokens, newTokens [][]editor.Token, loaded bool) {
 	if a.gitRepo == nil {
-		return nil, nil, false
+		return nil, nil, nil, nil, false
 	}
 	key, ok := diffFileLinesKeyForTab(a.gitRepo.Root(), dt, res)
 	if !ok {
-		return nil, nil, false
+		return nil, nil, nil, nil, false
 	}
 	diffFileLinesMu.RLock()
 	e := diffFileLinesMap[key]
 	if e != nil && e.loaded {
-		oldLines, newLines, loaded = e.oldLines, e.newLines, true
+		oldLines, newLines, oldTokens, newTokens, loaded = e.oldLines, e.newLines, e.oldTokens, e.newTokens, true
 	}
 	diffFileLinesMu.RUnlock()
-	return oldLines, newLines, loaded
+	return oldLines, newLines, oldTokens, newTokens, loaded
 }
 
 func (a *App) requestDiffFileLinesForTab(dt *diffTab, res *git.FileDiffResult) {
@@ -248,7 +259,7 @@ func (a *App) requestDiffFileLinesForTab(dt *diffTab, res *git.FileDiffResult) {
 	diffFileLinesMu.Unlock()
 
 	repo := a.gitRepo
-	fetch := func() ([]string, []string) {
+	fetch := func() ([]string, []string, [][]editor.Token, [][]editor.Token) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		var oldText, newText string
@@ -258,21 +269,27 @@ func (a *App) requestDiffFileLinesForTab(dt *diffTab, res *git.FileDiffResult) {
 		if key.rightRef != "" {
 			newText, _ = repo.ShowFileAtRef(ctx, key.rightRef, key.relPath)
 		}
-		return splitFileLines(oldText), splitFileLines(newText)
+		oldPath := key.oldPath
+		if oldPath == "" {
+			oldPath = key.relPath
+		}
+		return splitFileLines(oldText), splitFileLines(newText),
+			tokenizeSourceLinesCached(oldPath, oldText),
+			tokenizeSourceLinesCached(key.relPath, newText)
 	}
 
 	if a.win == nil {
-		oldL, newL := fetch()
+		oldL, newL, oldT, newT := fetch()
 		diffFileLinesMu.Lock()
-		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, loaded: true}
+		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, oldTokens: oldT, newTokens: newT, loaded: true}
 		diffFileLinesMu.Unlock()
 		return
 	}
 	win := a.win
 	go func() {
-		oldL, newL := fetch()
+		oldL, newL, oldT, newT := fetch()
 		diffFileLinesMu.Lock()
-		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, loaded: true}
+		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, oldTokens: oldT, newTokens: newT, loaded: true}
 		diffFileLinesMu.Unlock()
 		win.Update(func() {})
 	}()
@@ -292,17 +309,22 @@ func invalidateDiffFileLines(root, relPath string) {
 }
 
 func (a *App) peekDiffFileLines(relPath string, staged bool) (oldLines, newLines []string, loaded bool) {
+	oldLines, newLines, _, _, loaded = a.peekDiffFileTokens(relPath, staged)
+	return oldLines, newLines, loaded
+}
+
+func (a *App) peekDiffFileTokens(relPath string, staged bool) (oldLines, newLines []string, oldTokens, newTokens [][]editor.Token, loaded bool) {
 	if a.gitRepo == nil || relPath == "" {
-		return nil, nil, false
+		return nil, nil, nil, nil, false
 	}
 	key := diffFileLinesKey{root: a.gitRepo.Root(), relPath: filepath.ToSlash(relPath), staged: staged}
 	diffFileLinesMu.RLock()
 	e := diffFileLinesMap[key]
 	if e != nil && e.loaded {
-		oldLines, newLines, loaded = e.oldLines, e.newLines, true
+		oldLines, newLines, oldTokens, newTokens, loaded = e.oldLines, e.newLines, e.oldTokens, e.newTokens, true
 	}
 	diffFileLinesMu.RUnlock()
-	return oldLines, newLines, loaded
+	return oldLines, newLines, oldTokens, newTokens, loaded
 }
 
 // requestDiffFileLines loads old (HEAD) and new (working/open buffer) lines off the UI thread
@@ -338,7 +360,7 @@ func (a *App) requestDiffFileLines(relPath string, staged bool) {
 		}
 	}
 	repo := a.gitRepo
-	fetch := func() ([]string, []string) {
+	fetch := func() ([]string, []string, [][]editor.Token, [][]editor.Token) {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		headText, _ := repo.ShowHEADFile(ctx, rel)
@@ -354,20 +376,22 @@ func (a *App) requestDiffFileLines(relPath string, staged bool) {
 				newText = headText
 			}
 		}
-		return oldLines, splitFileLines(newText)
+		return oldLines, splitFileLines(newText),
+			tokenizeSourceLinesCached(rel, headText),
+			tokenizeSourceLinesCached(rel, newText)
 	}
 
 	if a.win == nil {
-		oldL, newL := fetch()
+		oldL, newL, oldT, newT := fetch()
 		diffFileLinesMu.Lock()
-		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, loaded: true}
+		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, oldTokens: oldT, newTokens: newT, loaded: true}
 		diffFileLinesMu.Unlock()
 		return
 	}
 	go func() {
-		oldL, newL := fetch()
+		oldL, newL, oldT, newT := fetch()
 		diffFileLinesMu.Lock()
-		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, loaded: true}
+		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, oldTokens: oldT, newTokens: newT, loaded: true}
 		diffFileLinesMu.Unlock()
 		if a.win != nil {
 			a.win.Update(func() {})
@@ -397,6 +421,25 @@ func tokenizerForPath(relPath string) (string, editor.Tokenizer) {
 	return lang.Name, lang.Tokenizer
 }
 
+func mixTokenColor(fg, bg ui.Color, t float32) ui.Color {
+	mix := func(f, b uint8) uint8 {
+		v := float32(b) + (float32(f)-float32(b))*t + 0.5
+		if v < 0 {
+			return 0
+		}
+		if v > 255 {
+			return 255
+		}
+		return uint8(v)
+	}
+	return ui.Color{
+		R: mix(fg.R, bg.R),
+		G: mix(fg.G, bg.G),
+		B: mix(fg.B, bg.B),
+		A: 255,
+	}
+}
+
 func tokenColorForKind(kind editor.TokenKind, p theme.Palette) (col ui.Color, italic bool, weight int) {
 	switch kind {
 	case editor.TokenKeyword, editor.TokenEscape, editor.TokenTag:
@@ -405,6 +448,8 @@ func tokenColorForKind(kind editor.TokenKind, p theme.Palette) (col ui.Color, it
 		return p.SynType, false, 0
 	case editor.TokenFunction:
 		return p.SynFunc, false, 0
+	case editor.TokenProperty:
+		return mixTokenColor(p.SynFunc, p.SynText, 0.45), false, 0
 	case editor.TokenString, editor.TokenRegexp, editor.TokenCode:
 		return p.SynString, false, 0
 	case editor.TokenNumber, editor.TokenConstant:
@@ -432,6 +477,380 @@ func tokenColorForKind(kind editor.TokenKind, p theme.Palette) (col ui.Color, it
 	}
 }
 
+// --- Bounded LRU Full-Source Line Tokenizer Cache (Go AST + Stateful Multi-Line Lexer) ---
+
+const (
+	sourceTokensMaxEntries = 64
+	sourceTokensMaxBytes   = 16 * 1024 * 1024
+	sourceTokensMaxLineLen = 10000
+)
+
+type sourceTokensCacheKey struct {
+	langKey string
+	hash    [32]byte
+	size    int
+}
+
+type sourceTokensCacheEntry struct {
+	key    sourceTokensCacheKey
+	tokens [][]editor.Token
+	bytes  int
+}
+
+var (
+	sourceTokensMu         sync.Mutex
+	sourceTokensMap        = make(map[sourceTokensCacheKey]*list.Element, sourceTokensMaxEntries)
+	sourceTokensLRU        = list.New()
+	sourceTokensTotalBytes int
+)
+
+func estimateSourceTokensBytes(lines [][]editor.Token) int {
+	n := len(lines)*24 + 128
+	for _, toks := range lines {
+		n += len(toks) * 16
+	}
+	return n
+}
+
+// tokenizeSourceLinesCached tokenizes a full source file line-by-line and caches the
+// resulting [][]editor.Token in a bounded LRU cache (<= 64 files, <= 16 MB).
+//
+// For .go files it runs engine.HighlightGoSource so custom types, constants, struct
+// fields, generics, and multi-line comments/strings highlight identically to the main
+// Go editor. For all other languages with a MyGo tokenizer it threads lexer state
+// sequentially across every line so multi-line /* ... */ comments, triple-quoted
+// strings, and template literals never break across line boundaries.
+func tokenizeSourceLinesCached(path, content string) [][]editor.Token {
+	if content == "" {
+		return nil
+	}
+	isGo := strings.EqualFold(filepath.Ext(path), ".go")
+	var (
+		langKey string
+		tok     editor.Tokenizer
+	)
+	if isGo {
+		langKey = ".go"
+	} else {
+		langKey, tok = tokenizerForPath(path)
+		if tok == nil {
+			return nil
+		}
+	}
+
+	norm := content
+	if strings.Contains(norm, "\r\n") {
+		norm = strings.ReplaceAll(norm, "\r\n", "\n")
+	}
+	key := sourceTokensCacheKey{
+		langKey: langKey,
+		hash:    sha256.Sum256([]byte(norm)),
+		size:    len(norm),
+	}
+
+	sourceTokensMu.Lock()
+	if elem, ok := sourceTokensMap[key]; ok {
+		sourceTokensLRU.MoveToFront(elem)
+		toks := elem.Value.(*sourceTokensCacheEntry).tokens
+		sourceTokensMu.Unlock()
+		return toks
+	}
+	sourceTokensMu.Unlock()
+
+	var out [][]editor.Token
+	if isGo {
+		out = engine.HighlightGoSource(norm)
+	} else {
+		lines := strings.Split(norm, "\n")
+		out = make([][]editor.Token, len(lines))
+		var state uint64
+		scratch := make([]editor.Token, 0, 32)
+		for i, line := range lines {
+			if len(line) > sourceTokensMaxLineLen {
+				out[i] = []editor.Token{{End: len(line), Kind: editor.TokenText}}
+				continue
+			}
+			scratch, state = tok.Tokenize(line, state, scratch[:0])
+			if len(line) == 0 {
+				continue
+			}
+			cp := make([]editor.Token, len(scratch))
+			copy(cp, scratch)
+			out[i] = cp
+		}
+	}
+
+	estBytes := estimateSourceTokensBytes(out)
+	if estBytes <= sourceTokensMaxBytes {
+		sourceTokensMu.Lock()
+		if elem, ok := sourceTokensMap[key]; ok {
+			sourceTokensLRU.MoveToFront(elem)
+		} else {
+			for sourceTokensLRU.Len() >= sourceTokensMaxEntries ||
+				(sourceTokensTotalBytes+estBytes > sourceTokensMaxBytes && sourceTokensLRU.Len() > 0) {
+				back := sourceTokensLRU.Back()
+				if back == nil {
+					break
+				}
+				old := back.Value.(*sourceTokensCacheEntry)
+				delete(sourceTokensMap, old.key)
+				sourceTokensTotalBytes -= old.bytes
+				sourceTokensLRU.Remove(back)
+			}
+			ent := &sourceTokensCacheEntry{key: key, tokens: out, bytes: estBytes}
+			elem := sourceTokensLRU.PushFront(ent)
+			sourceTokensMap[key] = elem
+			sourceTokensTotalBytes += estBytes
+		}
+		sourceTokensMu.Unlock()
+	}
+
+	return out
+}
+
+func lookupDiffLineTokens(lines []string, tokens [][]editor.Token, lineNum1 int, text string) []editor.Token {
+	if lineNum1 <= 0 {
+		return nil
+	}
+	idx := lineNum1 - 1
+	if idx < 0 || idx >= len(lines) || idx >= len(tokens) {
+		return nil
+	}
+	if lines[idx] != text {
+		return nil
+	}
+	return tokens[idx]
+}
+
+type diffHunkFallbackTokens struct {
+	oldByLine map[int]struct {
+		text   string
+		tokens []editor.Token
+	}
+	newByLine map[int]struct {
+		text   string
+		tokens []editor.Token
+	}
+}
+
+func (f *diffHunkFallbackTokens) lookup(isOld bool, lineNum1 int, text string) []editor.Token {
+	if f == nil || lineNum1 <= 0 {
+		return nil
+	}
+	m := f.newByLine
+	if isOld {
+		m = f.oldByLine
+	}
+	if ent, ok := m[lineNum1]; ok && ent.text == text {
+		return ent.tokens
+	}
+	return nil
+}
+
+// buildDiffHunkFallbackTokens tokenizes hunk lines via tokenizeSourceLinesCached when full
+// repository file contents are not yet loaded (or when rendering synthetic diffs without gitRepo).
+func buildDiffHunkFallbackTokens(path string, res *git.FileDiffResult) *diffHunkFallbackTokens {
+	if res == nil || len(res.Hunks) == 0 || path == "" {
+		return nil
+	}
+	type numberedLine struct {
+		num  int
+		text string
+	}
+	var oldRecs, newRecs []numberedLine
+	for _, h := range res.Hunks {
+		oldCtxStart := max(1, h.OldStart-len(h.CtxBefore))
+		newCtxStart := max(1, h.NewStart-len(h.CtxBefore))
+		for ci, dl := range h.CtxBefore {
+			oldRecs = append(oldRecs, numberedLine{num: oldCtxStart + ci, text: dl.Text})
+			newRecs = append(newRecs, numberedLine{num: newCtxStart + ci, text: dl.Text})
+		}
+		for li, dl := range h.LeftLines {
+			num := dl.Num
+			if num <= 0 {
+				num = h.OldStart + li
+			}
+			oldRecs = append(oldRecs, numberedLine{num: num, text: dl.Text})
+		}
+		for ri, dl := range h.RightLines {
+			num := dl.Num
+			if num <= 0 {
+				num = h.NewStart + ri
+			}
+			newRecs = append(newRecs, numberedLine{num: num, text: dl.Text})
+		}
+		oldAfterStart := h.OldStart + len(h.LeftLines)
+		newAfterStart := h.NewStart + len(h.RightLines)
+		for ci, dl := range h.CtxAfter {
+			oldRecs = append(oldRecs, numberedLine{num: oldAfterStart + ci, text: dl.Text})
+			newRecs = append(newRecs, numberedLine{num: newAfterStart + ci, text: dl.Text})
+		}
+	}
+
+	buildSide := func(recs []numberedLine) map[int]struct {
+		text   string
+		tokens []editor.Token
+	} {
+		if len(recs) == 0 {
+			return nil
+		}
+		lines := make([]string, len(recs))
+		for i, r := range recs {
+			lines[i] = r.text
+		}
+		toks := tokenizeSourceLinesCached(path, strings.Join(lines, "\n"))
+		if len(toks) == 0 {
+			return nil
+		}
+		out := make(map[int]struct {
+			text   string
+			tokens []editor.Token
+		}, len(recs))
+		for i, r := range recs {
+			if i < len(toks) {
+				out[r.num] = struct {
+					text   string
+					tokens []editor.Token
+				}{text: r.text, tokens: toks[i]}
+			}
+		}
+		return out
+	}
+
+	return &diffHunkFallbackTokens{
+		oldByLine: buildSide(oldRecs),
+		newByLine: buildSide(newRecs),
+	}
+}
+
+type sourcePreviewCacheEntry struct {
+	absPath  string
+	langPath string
+	bufVer   uint64
+	fromTab  bool
+	modTime  int64
+	size     int64
+	lines    []string
+	tokens   [][]editor.Token
+}
+
+var (
+	sourcePreviewMu    sync.Mutex
+	sourcePreviewCache = make(map[string]*sourcePreviewCacheEntry, 16)
+)
+
+// sourcePreviewLinesAndTokens returns a ctxRadius-padded slice of lines around targetLine (1-based)
+// together with full-file Go AST / stateful multi-line lexer tokens for Breakpoints and Hierarchy
+// source previews, cached per (absPath, bufferVersion) or (absPath, mtime, size).
+func (a *App) sourcePreviewLinesAndTokens(absPath, relPath string, targetLine, ctxRadius int) (lines []string, tokens [][]editor.Token, startLine1 int) {
+	langPath := relPath
+	if langPath == "" {
+		langPath = absPath
+	}
+
+	sliceWindow := func(allLines []string, allTokens [][]editor.Token) ([]string, [][]editor.Token, int) {
+		if len(allLines) == 0 {
+			return nil, nil, max(1, targetLine)
+		}
+		start0 := max(0, targetLine-1-ctxRadius)
+		end0 := min(len(allLines)-1, targetLine-1+ctxRadius)
+		if start0 > end0 {
+			return nil, nil, start0 + 1
+		}
+		winLines := allLines[start0 : end0+1]
+		var winTokens [][]editor.Token
+		if len(allTokens) > start0 {
+			tokEnd := min(len(allTokens), end0+1)
+			winTokens = allTokens[start0:tokEnd]
+		}
+		return winLines, winTokens, start0 + 1
+	}
+
+	cleanAbs := filepath.Clean(absPath)
+	var openTab *editorTab
+	if a != nil && a.tabs != nil {
+		if t, ok := a.tabs[absPath]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
+			openTab = t
+		} else if t, ok := a.tabs[cleanAbs]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
+			openTab = t
+		}
+	}
+
+	if openTab != nil && openTab.doc.Buffer != nil {
+		ver := openTab.doc.Buffer.Version()
+		cacheKey := openTab.doc.AbsPath
+		sourcePreviewMu.Lock()
+		ent := sourcePreviewCache[cacheKey]
+		if ent != nil && ent.fromTab && ent.bufVer == ver && ent.langPath == langPath {
+			allL, allT := ent.lines, ent.tokens
+			sourcePreviewMu.Unlock()
+			return sliceWindow(allL, allT)
+		}
+		sourcePreviewMu.Unlock()
+
+		src := openTab.doc.Buffer.String()
+		norm := src
+		if strings.Contains(norm, "\r\n") {
+			norm = strings.ReplaceAll(norm, "\r\n", "\n")
+		}
+		allL := strings.Split(norm, "\n")
+		allT := tokenizeSourceLinesCached(langPath, norm)
+
+		sourcePreviewMu.Lock()
+		if len(sourcePreviewCache) >= 32 {
+			clear(sourcePreviewCache)
+		}
+		sourcePreviewCache[cacheKey] = &sourcePreviewCacheEntry{
+			absPath:  cacheKey,
+			langPath: langPath,
+			bufVer:   ver,
+			fromTab:  true,
+			lines:    allL,
+			tokens:   allT,
+		}
+		sourcePreviewMu.Unlock()
+		return sliceWindow(allL, allT)
+	}
+
+	var mtime, fsize int64
+	if st, sErr := os.Stat(absPath); sErr == nil {
+		mtime = st.ModTime().UnixNano()
+		fsize = st.Size()
+	}
+	sourcePreviewMu.Lock()
+	ent := sourcePreviewCache[absPath]
+	if ent != nil && !ent.fromTab && ent.modTime == mtime && ent.size == fsize && ent.langPath == langPath && len(ent.lines) > 0 {
+		allL, allT := ent.lines, ent.tokens
+		sourcePreviewMu.Unlock()
+		return sliceWindow(allL, allT)
+	}
+	sourcePreviewMu.Unlock()
+
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return []string{"(无法读取源文件)"}, nil, max(1, targetLine)
+	}
+	norm := strings.ReplaceAll(string(data), "\r\n", "\n")
+	allL := strings.Split(norm, "\n")
+	allT := tokenizeSourceLinesCached(langPath, norm)
+
+	sourcePreviewMu.Lock()
+	if len(sourcePreviewCache) >= 32 {
+		clear(sourcePreviewCache)
+	}
+	sourcePreviewCache[absPath] = &sourcePreviewCacheEntry{
+		absPath:  absPath,
+		langPath: langPath,
+		fromTab:  false,
+		modTime:  mtime,
+		size:     fsize,
+		lines:    allL,
+		tokens:   allT,
+	}
+	sourcePreviewMu.Unlock()
+	return sliceWindow(allL, allT)
+}
+
 // renderSyntaxDiffLine renders one line of code with MyGo Tokenizer syntax highlighting
 // while preserving word-level diff background highlights in a single RichText element.
 func renderSyntaxDiffLine(c *ui.Context, p theme.Palette, tok editor.Tokenizer, line string, spans []git.WordSpan, wordBg ui.Color, font ui.Font) {
@@ -439,6 +858,18 @@ func renderSyntaxDiffLine(c *ui.Context, p theme.Palette, tok editor.Tokenizer, 
 }
 
 func renderSyntaxDiffLineNamed(c *ui.Context, p theme.Palette, langName string, tok editor.Tokenizer, line string, spans []git.WordSpan, wordBg ui.Color, font ui.Font) {
+	var tokens []editor.Token
+	if tok != nil && line != "" && len(line) <= 400 {
+		if langName != "" {
+			tokens = tokenizeLineCached(langName, tok, line)
+		} else {
+			tokens, _ = tok.Tokenize(line, 0, nil)
+		}
+	}
+	renderSyntaxDiffLineTokens(c, p, tokens, line, spans, wordBg, font)
+}
+
+func renderSyntaxDiffLineTokens(c *ui.Context, p theme.Palette, tokens []editor.Token, line string, spans []git.WordSpan, wordBg ui.Color, font ui.Font) {
 	fam := font.Family
 	if fam == "" {
 		fam = "monospace"
@@ -460,7 +891,7 @@ func renderSyntaxDiffLineNamed(c *ui.Context, p theme.Palette, langName string, 
 	}
 
 	// Fast plain fallback for unknown languages or very long minified lines (>400 bytes).
-	if tok == nil || len(line) > 400 {
+	if len(tokens) == 0 || len(line) > 400 {
 		if len(spans) == 0 || wordBg == ui.Transparent {
 			applyTextStyle(ui.Text(c, strings.ReplaceAll(line, "\t", "    ")).TextColor(p.SynText))
 			return
@@ -486,13 +917,6 @@ func renderSyntaxDiffLineNamed(c *ui.Context, p theme.Palette, langName string, 
 		}
 		applyTextStyle(ui.RichText(c, uiSpans...))
 		return
-	}
-
-	var tokens []editor.Token
-	if langName != "" {
-		tokens = tokenizeLineCached(langName, tok, line)
-	} else {
-		tokens, _ = tok.Tokenize(line, 0, nil)
 	}
 
 	// Build normalized syntax byte segments covering [0, len(line)).
@@ -812,7 +1236,7 @@ func (a *App) diffTargetAbsPaths(relPath string) []string {
 }
 
 // diffTargetHasUnsavedBuffer reports whether relPath, or any file under it, is
-// open in an editor tab with unsaved edits.
+// open in an editor tab or live-editable diff tab with unsaved edits.
 func (a *App) diffTargetHasUnsavedBuffer(relPath string) bool {
 	if relPath == "" {
 		return false
@@ -823,6 +1247,15 @@ func (a *App) diffTargetHasUnsavedBuffer(relPath string) bool {
 			if t == nil || t.doc == nil || !t.doc.Buffer.Modified() {
 				continue
 			}
+			if abs == target || strings.HasPrefix(abs, prefix) {
+				return true
+			}
+		}
+		for _, dt := range a.diffTabs {
+			if dt == nil || dt.EditDoc == nil || !dt.EditDoc.Buffer.Modified() {
+				continue
+			}
+			abs := filepath.Clean(dt.EditDoc.AbsPath)
 			if abs == target || strings.HasPrefix(abs, prefix) {
 				return true
 			}
@@ -894,22 +1327,56 @@ func withDiffEntry(stack []diffUndoEntry, e diffUndoEntry) []diffUndoEntry {
 	return out
 }
 
-// syncOpenBufferFromDisk reloads an open, unmodified editor buffer from disk.
-// Buffers with unsaved edits are never touched (EditRemote bypasses undo).
+func editorBufferBytes(buf *editor.Buffer) []byte {
+	if buf == nil {
+		return nil
+	}
+	var sb strings.Builder
+	_, _ = buf.WriteTo(&sb)
+	return []byte(sb.String())
+}
+
+// syncOpenBufferFromDisk reloads an open, unmodified editor or live-editable
+// diff buffer from disk. Buffers with unsaved edits are never touched
+// (EditRemote bypasses undo).
 func (a *App) syncOpenBufferFromDisk(relPath string) {
 	if a.eng == nil || relPath == "" {
 		return
 	}
 	abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(relPath)))
-	t, ok := a.tabs[abs]
-	if !ok || t == nil || t.doc == nil || t.doc.BinaryFile || t.doc.Buffer.Modified() {
+	var docs []*engine.Document
+	seen := make(map[*engine.Document]bool, 2)
+	if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile && !t.doc.Buffer.Modified() {
+		docs = append(docs, t.doc)
+		seen[t.doc] = true
+	}
+	for _, dt := range a.diffTabs {
+		if dt != nil && dt.EditDoc != nil && filepath.Clean(dt.EditDoc.AbsPath) == abs &&
+			!dt.EditDoc.BinaryFile && !dt.EditDoc.Buffer.Modified() && !seen[dt.EditDoc] {
+			docs = append(docs, dt.EditDoc)
+			seen[dt.EditDoc] = true
+		}
+	}
+	if len(docs) == 0 {
 		return
 	}
-	if data, rErr := os.ReadFile(abs); rErr == nil {
-		diskText := string(data)
-		if diskText != t.doc.Buffer.String() {
-			t.doc.Buffer.EditRemote(editor.Edit{Start: 0, End: t.doc.Buffer.Len(), Text: diskText})
-			t.doc.Buffer.MarkSaved()
+	data, rErr := os.ReadFile(abs)
+	if rErr != nil {
+		return
+	}
+	diskText := string(data)
+	for _, doc := range docs {
+		if !bytes.Equal(data, editorBufferBytes(doc.Buffer)) {
+			doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: diskText})
+			doc.Buffer.MarkSaved()
+		}
+	}
+	if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil {
+		t.lastVersion = t.doc.Buffer.Version()
+	}
+	for _, dt := range a.diffTabs {
+		if dt != nil && dt.EditDoc != nil && filepath.Clean(dt.EditDoc.AbsPath) == abs {
+			dt.EditLastVer = dt.EditDoc.Buffer.Version()
 		}
 	}
 }
@@ -1252,9 +1719,7 @@ func (a *App) ensureEditableDiffState(dt *diffTab) bool {
 
 func newDiffBaseBuffer(relPath, text string) *editor.Buffer {
 	buf := editor.NewBuffer(text)
-	if lang := editor.LanguageForText(filepath.Base(relPath), text); lang != nil {
-		buf.SetLanguage(lang)
-	} else if lang := editor.LanguageFor(filepath.Base(relPath)); lang != nil {
+	if lang := engine.EditorLanguageForText(filepath.Base(relPath), text); lang != nil {
 		buf.SetLanguage(lang)
 	}
 	return buf
@@ -1398,12 +1863,90 @@ func (a *App) configureEditableDiffView(p theme.Palette, dt *diffTab) {
 				ui.Text(c, "↩ "+a.tr("还原", "Revert")).FontSize(10.5).Bold().TextColor(p.Text).SingleLine()
 			})
 			if btn.Clicked() {
-				ha.Revert()
-				a.statusMsg = fmt.Sprintf(a.tr("已还原改动块（未保存，可按 %s 撤回或 %s 保存）", "Reverted hunk (unsaved — %s undo, %s save)"),
-					keymap.DisplayStroke("⌘Z"), keymap.DisplayStroke("⌘S"))
+				a.revertEditableDiffHunk(dt, ha)
 			}
 		})
 	}
+}
+
+// revertEditableDiffHunk reverts one hunk in IDEA-style live-editable diff and
+// immediately persists the exact reverted bytes to disk (without reformatting
+// unrelated lines) so Git Changes / status updates immediately. Buffer Undo
+// stays intact across SaveFile/MarkSaved, and a diffUndoEntry is also recorded
+// so ⌘Z / "撤回" works cleanly even after reverting the final hunk.
+func (a *App) revertEditableDiffHunk(dt *diffTab, ha *editor.DiffHunkActions) {
+	if dt == nil || ha == nil || dt.EditDoc == nil || a.eng == nil {
+		return
+	}
+	beforeBytes := editorBufferBytes(dt.EditDoc.Buffer)
+	ha.Revert()
+	afterBytes := editorBufferBytes(dt.EditDoc.Buffer)
+
+	if err := a.saveEditableDiffTabSync(dt); err != nil {
+		return
+	}
+	if a.gitRepo != nil && dt.RelPath != "" {
+		invalidateDiffFileLines(a.gitRepo.Root(), dt.RelPath)
+	}
+	a.reloadAllMatchingDiffTabs(dt, dt.RelPath)
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		a.recordEditableDiffRevertUndo(dt.RelPath, beforeBytes, afterBytes)
+	}
+	a.statusMsg = fmt.Sprintf(a.tr("已还原改动块并保存（按 %s 可撤回）", "Reverted hunk & saved (%s to undo)"),
+		keymap.DisplayStroke("⌘Z"))
+}
+
+func (a *App) recordEditableDiffRevertUndo(relPath string, beforeBytes, afterBytes []byte) {
+	if a.gitRepo == nil || strings.TrimSpace(relPath) == "" {
+		return
+	}
+	relSlash := filepath.ToSlash(relPath)
+	repo := a.gitRepo
+	label := a.tr("还原改动块", "Revert Hunk")
+	beforeCopy := append([]byte(nil), beforeBytes...)
+	afterCopy := append([]byte(nil), afterBytes...)
+	capture := func() *diffUndoEntry {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		afterSnap, err := repo.CaptureFileState(ctx, relSlash)
+		if err != nil || !afterSnap.WorkExists || !bytes.Equal(afterSnap.WorkBytes, afterCopy) {
+			return nil
+		}
+		beforeSnap := afterSnap
+		beforeSnap.WorkBytes = beforeCopy
+		if beforeSnap.Equal(afterSnap) {
+			return nil
+		}
+		return &diffUndoEntry{
+			Seq:       diffUndoSeq.Add(1),
+			RelPath:   relSlash,
+			Label:     label,
+			Before:    beforeSnap,
+			After:     afterSnap,
+			IndexOnly: false,
+		}
+	}
+	apply := func(rec *diffUndoEntry) {
+		if rec == nil || a.gitRepo != repo {
+			return
+		}
+		a.diffUndoStack = withDiffEntry(a.diffUndoStack, *rec)
+		a.diffRedoStack = nil
+	}
+	if a.win == nil {
+		apply(capture())
+		return
+	}
+	win := a.win
+	go func() {
+		rec := capture()
+		if rec == nil {
+			return
+		}
+		win.Update(func() {
+			apply(rec)
+		})
+	}()
 }
 
 // --- Independent Diff Tab View (Single-File, All Changes, Stash) ---
@@ -2458,6 +3001,34 @@ func (a *App) renderFileSplitBezierDiff(
 	const lh = theme.CodeLineHeight
 	rel := res.RelPath
 	langName, tok := tokenizerForPath(rel)
+	oldFileLines, newFileLines, oldFileTokens, newFileTokens, tokensLoaded := a.peekDiffFileTokensForTab(dt, res)
+	if !tokensLoaded && a.gitRepo != nil {
+		a.requestDiffFileLinesForTab(dt, res)
+		oldFileLines, newFileLines, oldFileTokens, newFileTokens, tokensLoaded = a.peekDiffFileTokensForTab(dt, res)
+	}
+	var hunkFallback *diffHunkFallbackTokens
+	if !tokensLoaded {
+		hunkFallback = buildDiffHunkFallbackTokens(rel, res)
+	}
+	tokensForSide := func(isOld bool, lineNum1 int, text string) []editor.Token {
+		if tokensLoaded {
+			if isOld {
+				if t := lookupDiffLineTokens(oldFileLines, oldFileTokens, lineNum1, text); len(t) > 0 {
+					return t
+				}
+			} else {
+				if t := lookupDiffLineTokens(newFileLines, newFileTokens, lineNum1, text); len(t) > 0 {
+					return t
+				}
+			}
+		}
+		if hunkFallback != nil {
+			if t := hunkFallback.lookup(isOld, lineNum1, text); len(t) > 0 {
+				return t
+			}
+		}
+		return nil
+	}
 	font := a.diffCodeFont()
 	showBlame := a.cfg.GutterBlame
 	var blames []git.BlameLine
@@ -2589,15 +3160,23 @@ func (a *App) renderFileSplitBezierDiff(
 		})
 	}
 
-	renderSplitCodeRow := func(key string, dl git.DiffLine, kind string, checked bool, minW float32) {
+	renderSplitCodeRow := func(key string, dl git.DiffLine, lineNum1 int, isOld bool, kind string, checked bool, minW float32) {
 		row := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).MinWidth(minW).FillWidth().
 			Padding(0, 8).AlignItems(ui.Center).Tooltip(dl.Text)
 		bg, wordBg := diffRowColors(kind, checked, p)
 		if bg != ui.Transparent {
 			row.Background(bg)
 		}
+		if lineNum1 <= 0 {
+			lineNum1 = dl.Num
+		}
+		lineToks := tokensForSide(isOld, lineNum1, dl.Text)
 		row.Children(func() {
-			renderSyntaxDiffLineNamed(c, p, langName, tok, dl.Text, dl.Spans, wordBg, font)
+			if len(lineToks) > 0 {
+				renderSyntaxDiffLineTokens(c, p, lineToks, dl.Text, dl.Spans, wordBg, font)
+			} else {
+				renderSyntaxDiffLineNamed(c, p, langName, tok, dl.Text, dl.Spans, wordBg, font)
+			}
 		})
 	}
 
@@ -2668,15 +3247,17 @@ func (a *App) renderFileSplitBezierDiff(
 		})
 		if g.expanded && g.showLines > 0 {
 			lines := g.newLines
+			startNum := g.newFrom
 			if isLeft {
 				lines = g.oldLines
+				startNum = g.oldFrom
 			}
 			vc.emitRows(c, g.showLines, lh, func(i int) {
 				txt := ""
 				if i < len(lines) {
 					txt = lines[i]
 				}
-				renderSplitCodeRow(fmt.Sprintf("%s-ec-%d", key, i), git.DiffLine{Text: txt}, "", false, minW)
+				renderSplitCodeRow(fmt.Sprintf("%s-ec-%d", key, i), git.DiffLine{Num: startNum + i, Text: txt}, startNum+i, isLeft, "", false, minW)
 			})
 		}
 	}
@@ -2753,8 +3334,9 @@ func (a *App) renderFileSplitBezierDiff(
 						if pl.gapBefore.count > 0 {
 							renderGapCode(vc, fmt.Sprintf("%slgapc-%d", prefix, hi), pl.gapBefore, true, leftColW)
 						}
+						oldCtxStart := max(1, h.OldStart-len(h.CtxBefore))
 						vc.emitRows(c, len(h.CtxBefore), lh, func(ci int) {
-							renderSplitCodeRow(fmt.Sprintf("%slcb-%d-%d", prefix, hi, ci), h.CtxBefore[ci], "", false, leftColW)
+							renderSplitCodeRow(fmt.Sprintf("%slcb-%d-%d", prefix, hi, ci), h.CtxBefore[ci], oldCtxStart+ci, true, "", false, leftColW)
 						})
 						if pl.selCount > 0 {
 							hCopy := h
@@ -2766,16 +3348,22 @@ func (a *App) renderFileSplitBezierDiff(
 							leftLines := h.LeftLines
 							hKind := h.Kind
 							selKey := pl.selKey
+							oldStart := h.OldStart
 							vc.emitRows(c, len(leftLines), lh, func(li int) {
-								renderSplitCodeRow(fmt.Sprintf("%sll-%d-%d", prefix, hi, li), leftLines[li], hKind, isLineSelected(selKey, li), leftColW)
+								num := leftLines[li].Num
+								if num <= 0 {
+									num = oldStart + li
+								}
+								renderSplitCodeRow(fmt.Sprintf("%sll-%d-%d", prefix, hi, li), leftLines[li], num, true, hKind, isLineSelected(selKey, li), leftColW)
 							})
 						} else {
 							vc.emitBlock(c, 2, func() {
 								ui.Box(c).Height(2).MinWidth(leftColW).FillWidth().Background(p.DiffAddEdge)
 							})
 						}
+						oldAfterStart := h.OldStart + len(h.LeftLines)
 						vc.emitRows(c, len(h.CtxAfter), lh, func(ci int) {
-							renderSplitCodeRow(fmt.Sprintf("%slca-%d-%d", prefix, hi, ci), h.CtxAfter[ci], "", false, leftColW)
+							renderSplitCodeRow(fmt.Sprintf("%slca-%d-%d", prefix, hi, ci), h.CtxAfter[ci], oldAfterStart+ci, true, "", false, leftColW)
 						})
 					}
 					vc.flush(c)
@@ -2990,8 +3578,9 @@ func (a *App) renderFileSplitBezierDiff(
 						if pl.gapBefore.count > 0 {
 							renderGapCode(vc, fmt.Sprintf("%srgapc-%d", prefix, hi), pl.gapBefore, false, rightColW)
 						}
+						newCtxStart := max(1, h.NewStart-len(h.CtxBefore))
 						vc.emitRows(c, len(h.CtxBefore), lh, func(ci int) {
-							renderSplitCodeRow(fmt.Sprintf("%srcb-%d-%d", prefix, hi, ci), h.CtxBefore[ci], "", false, rightColW)
+							renderSplitCodeRow(fmt.Sprintf("%srcb-%d-%d", prefix, hi, ci), h.CtxBefore[ci], newCtxStart+ci, false, "", false, rightColW)
 						})
 						if pl.selCount > 0 {
 							hIdx := hi
@@ -3004,17 +3593,23 @@ func (a *App) renderFileSplitBezierDiff(
 							leftLen := len(h.LeftLines)
 							hKind := h.Kind
 							selKey := pl.selKey
+							newStart := h.NewStart
 							vc.emitRows(c, len(rightLines), lh, func(ri int) {
 								lineIdx := leftLen + ri
-								renderSplitCodeRow(fmt.Sprintf("%srl-%d-%d", prefix, hi, ri), rightLines[ri], hKind, isLineSelected(selKey, lineIdx), rightColW)
+								num := rightLines[ri].Num
+								if num <= 0 {
+									num = newStart + ri
+								}
+								renderSplitCodeRow(fmt.Sprintf("%srl-%d-%d", prefix, hi, ri), rightLines[ri], num, false, hKind, isLineSelected(selKey, lineIdx), rightColW)
 							})
 						} else {
 							vc.emitBlock(c, 2, func() {
 								ui.Box(c).Height(2).MinWidth(rightColW).FillWidth().Background(p.DiffDelEdge)
 							})
 						}
+						newAfterStart := h.NewStart + len(h.RightLines)
 						vc.emitRows(c, len(h.CtxAfter), lh, func(ci int) {
-							renderSplitCodeRow(fmt.Sprintf("%srca-%d-%d", prefix, hi, ci), h.CtxAfter[ci], "", false, rightColW)
+							renderSplitCodeRow(fmt.Sprintf("%srca-%d-%d", prefix, hi, ci), h.CtxAfter[ci], newAfterStart+ci, false, "", false, rightColW)
 						})
 					}
 					vc.flush(c)
@@ -3242,6 +3837,34 @@ func (a *App) renderFileInlineDiff(
 	const inlineHdrH float32 = 24
 	rel := res.RelPath
 	langName, tok := tokenizerForPath(rel)
+	oldFileLines, newFileLines, oldFileTokens, newFileTokens, tokensLoaded := a.peekDiffFileTokensForTab(dt, res)
+	if !tokensLoaded && a.gitRepo != nil {
+		a.requestDiffFileLinesForTab(dt, res)
+		oldFileLines, newFileLines, oldFileTokens, newFileTokens, tokensLoaded = a.peekDiffFileTokensForTab(dt, res)
+	}
+	var hunkFallback *diffHunkFallbackTokens
+	if !tokensLoaded {
+		hunkFallback = buildDiffHunkFallbackTokens(rel, res)
+	}
+	tokensForInline := func(isOld bool, lineNum1 int, text string) []editor.Token {
+		if tokensLoaded {
+			if isOld {
+				if t := lookupDiffLineTokens(oldFileLines, oldFileTokens, lineNum1, text); len(t) > 0 {
+					return t
+				}
+			} else {
+				if t := lookupDiffLineTokens(newFileLines, newFileTokens, lineNum1, text); len(t) > 0 {
+					return t
+				}
+			}
+		}
+		if hunkFallback != nil {
+			if t := hunkFallback.lookup(isOld, lineNum1, text); len(t) > 0 {
+				return t
+			}
+		}
+		return nil
+	}
 	font := a.diffCodeFont()
 	prefix := fmt.Sprintf("uf%d:", fileIdx)
 
@@ -3344,15 +3967,23 @@ func (a *App) renderFileInlineDiff(
 		})
 	}
 
-	renderInlineCode := func(key string, dl git.DiffLine, kind string, checked bool, minW float32) {
+	renderInlineCode := func(key string, dl git.DiffLine, lineNum1 int, isOld bool, kind string, checked bool, minW float32) {
 		row := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).MinWidth(minW).FillWidth().
 			Padding(0, 8).AlignItems(ui.Center).Tooltip(dl.Text)
 		bg, wordBg := diffRowColors(kind, checked, p)
 		if bg != ui.Transparent {
 			row.Background(bg)
 		}
+		if lineNum1 <= 0 {
+			lineNum1 = dl.Num
+		}
+		lineToks := tokensForInline(isOld, lineNum1, dl.Text)
 		row.Children(func() {
-			renderSyntaxDiffLineNamed(c, p, langName, tok, dl.Text, dl.Spans, wordBg, font)
+			if len(lineToks) > 0 {
+				renderSyntaxDiffLineTokens(c, p, lineToks, dl.Text, dl.Spans, wordBg, font)
+			} else {
+				renderSyntaxDiffLineNamed(c, p, langName, tok, dl.Text, dl.Spans, wordBg, font)
+			}
 		})
 	}
 
@@ -3412,7 +4043,7 @@ func (a *App) renderFileInlineDiff(
 										if i < len(g.newLines) {
 											txt = g.newLines[i]
 										}
-										renderInlineCode(fmt.Sprintf("%sgapc-%d-%d", prefix, hi, i), git.DiffLine{Text: txt}, "", false, gapColW)
+										renderInlineCode(fmt.Sprintf("%sgapc-%d-%d", prefix, hi, i), git.DiffLine{Num: g.newFrom + i, Text: txt}, g.newFrom+i, false, "", false, gapColW)
 									})
 									cvc.flush(c)
 								})
@@ -3518,21 +4149,31 @@ func (a *App) renderFileInlineDiff(
 						hxU.Children(func() {
 							ui.Column(c).MinWidth(hunkColW).Children(func() {
 								cvc := newDiffVirtualCol(localTop, localBottom, hunkColW)
+								newCtxStart := max(1, hCopy.NewStart-len(hCopy.CtxBefore))
 								cvc.emitRows(c, len(hCopy.CtxBefore), lh, func(ci int) {
-									renderInlineCode(fmt.Sprintf("%sucb-%d-%d", prefix, hIdx, ci), hCopy.CtxBefore[ci], "", false, hunkColW)
+									renderInlineCode(fmt.Sprintf("%sucb-%d-%d", prefix, hIdx, ci), hCopy.CtxBefore[ci], newCtxStart+ci, false, "", false, hunkColW)
 								})
 								cvc.emitRows(c, len(hCopy.LeftLines), lh, func(li int) {
 									checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][li]
-									renderInlineCode(fmt.Sprintf("%sul-%d-%d", prefix, hIdx, li), hCopy.LeftLines[li], "del", checked, hunkColW)
+									num := hCopy.LeftLines[li].Num
+									if num <= 0 {
+										num = hCopy.OldStart + li
+									}
+									renderInlineCode(fmt.Sprintf("%sul-%d-%d", prefix, hIdx, li), hCopy.LeftLines[li], num, true, "del", checked, hunkColW)
 								})
 								leftLen := len(hCopy.LeftLines)
 								cvc.emitRows(c, len(hCopy.RightLines), lh, func(ri int) {
 									lineIdx := leftLen + ri
 									checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
-									renderInlineCode(fmt.Sprintf("%sur-%d-%d", prefix, hIdx, ri), hCopy.RightLines[ri], "add", checked, hunkColW)
+									num := hCopy.RightLines[ri].Num
+									if num <= 0 {
+										num = hCopy.NewStart + ri
+									}
+									renderInlineCode(fmt.Sprintf("%sur-%d-%d", prefix, hIdx, ri), hCopy.RightLines[ri], num, false, "add", checked, hunkColW)
 								})
+								newAfterStart := hCopy.NewStart + len(hCopy.RightLines)
 								cvc.emitRows(c, len(hCopy.CtxAfter), lh, func(ci int) {
-									renderInlineCode(fmt.Sprintf("%suca-%d-%d", prefix, hIdx, ci), hCopy.CtxAfter[ci], "", false, hunkColW)
+									renderInlineCode(fmt.Sprintf("%suca-%d-%d", prefix, hIdx, ci), hCopy.CtxAfter[ci], newAfterStart+ci, false, "", false, hunkColW)
 								})
 								cvc.flush(c)
 							})
@@ -3770,8 +4411,28 @@ func (a *App) diffSyntaxCodeRow(
 	}
 
 	renderCode := func() {
+		var lineToks []editor.Token
+		if a.gitDiffRelPath != "" && dl.Num > 0 {
+			oldL, newL, oldT, newT, loaded := a.peekDiffFileTokens(a.gitDiffRelPath, a.gitDiffStaged)
+			if loaded {
+				if kind == "del" || numOnRight {
+					lineToks = lookupDiffLineTokens(oldL, oldT, dl.Num, dl.Text)
+				} else {
+					lineToks = lookupDiffLineTokens(newL, newT, dl.Num, dl.Text)
+				}
+			}
+		}
+		if len(lineToks) == 0 && strings.EqualFold(langName, "Go") && dl.Text != "" {
+			if lines := tokenizeSourceLinesCached("inline.go", dl.Text); len(lines) > 0 {
+				lineToks = lines[0]
+			}
+		}
 		ui.Row(c).Grow(1).MinWidth(0).Padding(0, 8).AlignItems(ui.Center).Clip().Tooltip(dl.Text).Children(func() {
-			renderSyntaxDiffLineNamed(c, p, langName, tok, dl.Text, dl.Spans, wordBg, font)
+			if len(lineToks) > 0 {
+				renderSyntaxDiffLineTokens(c, p, lineToks, dl.Text, dl.Spans, wordBg, font)
+			} else {
+				renderSyntaxDiffLineNamed(c, p, langName, tok, dl.Text, dl.Spans, wordBg, font)
+			}
 		})
 	}
 
@@ -3806,6 +4467,11 @@ func (a *App) diffSyntaxCodeRow(
 
 // diffCodeRow preserved for backward compatibility with any external caller.
 func (a *App) diffCodeRow(c *ui.Context, p theme.Palette, key string, dl git.DiffLine, kind string, numOnRight bool, showBlame bool, bl *git.BlameLine) {
+	if a.gitRepo != nil && a.gitDiffRelPath != "" {
+		if _, _, _, _, loaded := a.peekDiffFileTokens(a.gitDiffRelPath, a.gitDiffStaged); !loaded {
+			a.requestDiffFileLines(a.gitDiffRelPath, a.gitDiffStaged)
+		}
+	}
 	langName, tok := tokenizerForPath(a.gitDiffRelPath)
 	a.diffSyntaxCodeRow(c, p, key, dl, kind, numOnRight, showBlame, bl, langName, tok, a.diffCodeFont(), false, false, nil)
 }

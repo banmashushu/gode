@@ -1631,6 +1631,9 @@ func (a *App) applyMarkdownCodeToActiveEditor(code string) {
 		a.notifyToast(a.tr("无法应用代码", "Cannot Apply Code"), a.tr("请先在编辑器中打开目标文件", "Open a target file in the editor first"), "warning")
 		return
 	}
+	if a.warnExternalReadOnly(tab.doc) {
+		return
+	}
 	doc := tab.doc
 	a.eng.CapturePreEditSnapshot(doc.AbsPath)
 	sel := tab.editor.Selection()

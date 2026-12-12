@@ -22,12 +22,15 @@ func (a *App) pickedRunConfig() (config.RunConfig, bool) {
 	return a.selectedTerminalRunConfig(a.mergedRunConfigs())
 }
 
-// isDelveDebuggable reports whether rc targets a single Go main or test package that
-// Delve can launch (shell tasks and multi-package `./...` patterns cannot be debugged).
+// isDelveDebuggable reports whether rc targets a single Go main/test package or a
+// remote Delve endpoint that Delve can launch/attach to (shell tasks and multi-package
+// `./...` patterns cannot be debugged).
 func isDelveDebuggable(rc config.RunConfig) bool {
 	switch rc.EffectiveKind() {
 	case "go-run", "go-test":
 		return !strings.Contains(rc.Package, "...")
+	case "go-remote":
+		return strings.TrimSpace(rc.RemoteAddr) != ""
 	}
 	return false
 }
@@ -59,6 +62,8 @@ func normalizeRunConfigForEdit(rc config.RunConfig) config.RunConfig {
 	rc.Kind = kind
 	if kind == "go-test" {
 		rc.Mode = "test"
+	} else if kind == "go-remote" {
+		rc.Mode = "remote"
 	} else if kind == "go-run" || kind == "go-build" {
 		rc.Mode = "debug"
 	}
@@ -69,6 +74,7 @@ func normalizeRunConfigForEdit(rc config.RunConfig) config.RunConfig {
 // automatically promoting an auto-detected task into a saved editable config if needed.
 func (a *App) openRunConfigForEdit(rc config.RunConfig) {
 	a.runConfigOpen = true
+	a.runConfigSubPathsKey = ""
 	for i, existing := range a.runConfigs.Configs {
 		if existing.Name == rc.Name {
 			a.runConfigSelIdx = i
@@ -115,17 +121,20 @@ func (a *App) newRunConfig() {
 	a.runConfigs.Configs = append(a.runConfigs.Configs, rc)
 	a.runConfigSelIdx = len(a.runConfigs.Configs) - 1
 	a.runConfigs.Active = rc.Name
+	a.runConfigSubPathsKey = ""
 	a.runConfigOpen = true
 	a.persistRunConfigs()
 }
 
 func (a *App) openRunConfigModal(prefill *config.RunConfig) {
 	a.runConfigOpen = true
+	a.runConfigSubPathsKey = ""
 	if prefill != nil {
 		promoted := normalizeRunConfigForEdit(*prefill)
 		// Check if matching name or package+mode already exists; otherwise append.
 		for i, rc := range a.runConfigs.Configs {
-			if rc.Name == promoted.Name || (promoted.EffectiveKind() != "command" && rc.Package == promoted.Package && rc.Mode == promoted.Mode) {
+			pKind := promoted.EffectiveKind()
+			if rc.Name == promoted.Name || (pKind != "command" && pKind != "go-remote" && rc.Package == promoted.Package && rc.Mode == promoted.Mode) {
 				a.runConfigSelIdx = i
 				a.runConfigs.Active = rc.Name
 				return
@@ -178,28 +187,79 @@ func (a *App) openRunConfigModal(prefill *config.RunConfig) {
 	}
 }
 
-// debugRunConfig launches Delve DAP using rc's exact Mode, Package, Args, Env, BuildFlags, and WorkDir.
-func (a *App) debugRunConfig(rc config.RunConfig) {
+func toDAPPathMappings(mappings []config.DebugPathMapping) []dap.PathMapping {
+	if len(mappings) == 0 {
+		return nil
+	}
+	out := make([]dap.PathMapping, 0, len(mappings))
+	for _, m := range mappings {
+		from := strings.TrimSpace(m.From)
+		to := strings.TrimSpace(m.To)
+		if from == "" || to == "" {
+			continue
+		}
+		out = append(out, dap.PathMapping{From: from, To: to})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// runConfigToLaunchConfig converts a saved RunConfig into a Delve DAP LaunchConfig,
+// supporting local launch ("go-run"/"go-test") and remote headless attach ("go-remote").
+func runConfigToLaunchConfig(rc config.RunConfig) dap.LaunchConfig {
+	var hideSys *bool
+	if rc.HideSystemGoroutines != nil {
+		v := *rc.HideSystemGoroutines
+		hideSys = &v
+	}
+	if rc.EffectiveKind() == "go-remote" {
+		return dap.LaunchConfig{
+			Mode:                 "remote",
+			RemoteAddr:           strings.TrimSpace(rc.RemoteAddr),
+			SubstitutePath:       toDAPPathMappings(rc.SubstitutePath),
+			HideSystemGoroutines: hideSys,
+		}
+	}
 	pkg := strings.TrimSpace(rc.Package)
 	if pkg == "" {
 		pkg = "."
 	}
 	mode := rc.Mode
-	if mode != "test" {
+	if rc.EffectiveKind() == "go-test" || strings.EqualFold(strings.TrimSpace(mode), "test") {
+		mode = "test"
+	} else {
 		mode = "debug"
+	}
+	return dap.LaunchConfig{
+		Mode:                 mode,
+		Program:              pkg,
+		Args:                 rc.EffectiveArgs(),
+		Env:                  rc.EffectiveEnv(),
+		WorkDir:              rc.EffectiveWorkDir(),
+		BuildFlags:           strings.TrimSpace(rc.BuildFlags),
+		HideSystemGoroutines: hideSys,
+	}
+}
+
+// debugRunConfig launches Delve DAP using rc's exact Mode, Package/RemoteAddr,
+// SubstitutePath, HideSystemGoroutines, Args, Env, BuildFlags, and WorkDir.
+func (a *App) debugRunConfig(rc config.RunConfig) {
+	cfg := runConfigToLaunchConfig(rc)
+	if cfg.HideSystemGoroutines == nil {
+		hideSys := !a.dbgShowSystemGoroutines
+		cfg.HideSystemGoroutines = &hideSys
 	}
 	label := strings.TrimSpace(rc.Name)
 	if label == "" {
-		label = pkg
+		if cfg.Mode == "remote" && cfg.RemoteAddr != "" {
+			label = cfg.RemoteAddr
+		} else {
+			label = cfg.Program
+		}
 	}
-	a.launchDebugConfig(label, dap.LaunchConfig{
-		Mode:       mode,
-		Program:    pkg,
-		Args:       config.SplitArgs(rc.Args),
-		Env:        config.ParseEnvMap(rc.Env),
-		WorkDir:    strings.TrimSpace(rc.WorkDir),
-		BuildFlags: strings.TrimSpace(rc.BuildFlags),
-	})
+	a.launchDebugConfig(label, cfg)
 }
 
 // runConfigModal renders GoLand's Run/Debug Configurations editor modal.
@@ -252,6 +312,9 @@ func (a *App) runConfigModal(c *ui.Context, p theme.Palette) {
 									case "go-test":
 										ic = theme.IconTest
 										col = p.Accent
+									case "go-remote":
+										ic = theme.IconGlobe
+										col = p.AIViolet
 									case "command":
 										ic = theme.IconTerm
 										col = p.Warning
@@ -267,6 +330,7 @@ func (a *App) runConfigModal(c *ui.Context, p theme.Palette) {
 								if row.Clicked() {
 									a.runConfigSelIdx = idx
 									a.runConfigs.Active = rc.Name
+									a.runConfigSubPathsKey = ""
 									a.persistRunConfigs()
 								}
 							}
@@ -293,6 +357,8 @@ func (a *App) runConfigModal(c *ui.Context, p theme.Palette) {
 										col := p.TextDim
 										if rcDet.EffectiveKind() == "go-test" {
 											ic = theme.IconTest
+										} else if rcDet.EffectiveKind() == "go-remote" {
+											ic = theme.IconGlobe
 										} else if rcDet.EffectiveKind() == "command" {
 											ic = theme.IconTerm
 										}
@@ -330,20 +396,20 @@ func (a *App) runConfigModal(c *ui.Context, p theme.Palette) {
 					}
 					kind := rc.EffectiveKind()
 
-					fieldRow := func(label string, val *string, placeholder string) {
+					fieldRow := func(key, label string, val *string, placeholder string) {
 						ui.Row(c).Gap(10).AlignItems(ui.Center).FillWidth().Children(func() {
-							ui.Text(c, label).FontSize(11.5).TextColor(p.TextMuted).Width(92)
-							ui.TextInput(c, val).Grow(1).Placeholder(placeholder)
+							ui.Text(c, label).FontSize(11.5).TextColor(p.TextMuted).Width(98).SingleLine().Ellipsis("…")
+							ui.TextInput(c.Key("rc-inp-"+key), val).Grow(1).Placeholder(placeholder)
 						})
 					}
 
 					prevName := rc.Name
-					fieldRow("配置名称", &rc.Name, "例如: API Server")
+					fieldRow("name", a.tr("配置名称", "Name"), &rc.Name, a.tr("例如: API Server", "e.g. API Server"))
 					if rc.Name != prevName {
 						a.runConfigs.Active = rc.Name
 					}
-					ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-						ui.Text(c, "运行类型").FontSize(11.5).TextColor(p.TextMuted).Width(92)
+					ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Wrap().Children(func() {
+						ui.Text(c, a.tr("运行类型", "Kind")).FontSize(11.5).TextColor(p.TextMuted).Width(98)
 						if wincPillBtn(c, p, "rc-mode-main", "Go Main", kind == "go-run" || kind == "go-build") {
 							rc.Kind = "go-run"
 							rc.Mode = "debug"
@@ -354,21 +420,47 @@ func (a *App) runConfigModal(c *ui.Context, p theme.Palette) {
 							rc.Mode = "test"
 							rc.Command = ""
 						}
-						if wincPillBtn(c, p, "rc-mode-cmd", "自定义命令", kind == "command") {
+						if wincPillBtn(c, p, "rc-mode-remote", a.tr("远端 Delve", "Remote Delve"), kind == "go-remote") {
+							rc.Kind = "go-remote"
+							rc.Mode = "remote"
+							rc.Command = ""
+							if strings.TrimSpace(rc.RemoteAddr) == "" {
+								rc.RemoteAddr = "127.0.0.1:2345"
+							}
+							a.runConfigSubPathsKey = ""
+						}
+						if wincPillBtn(c, p, "rc-mode-cmd", a.tr("自定义命令", "Command"), kind == "command") {
 							rc.Kind = "command"
 							rc.Mode = ""
 						}
 					})
+					kind = rc.EffectiveKind()
 					if kind == "command" {
-						fieldRow("执行命令", &rc.Command, "例如: make / npm / cargo")
-						fieldRow("命令参数 Args", &rc.Args, "例如: dev-web 或 run dev")
+						fieldRow("cmd", a.tr("执行命令", "Command"), &rc.Command, a.tr("例如: make / npm / cargo", "e.g. make / npm / cargo"))
+						fieldRow("cmd-args", a.tr("命令参数 Args", "Args"), &rc.Args, a.tr("例如: dev-web 或 run dev", "e.g. dev-web or run dev"))
+					} else if kind == "go-remote" {
+						subKey := fmt.Sprintf("idx-%d", a.runConfigSelIdx)
+						if a.runConfigSubPathsKey != subKey {
+							a.runConfigSubPathsKey = subKey
+							a.runConfigSubPathsInput = config.FormatSubstitutePaths(rc.SubstitutePath)
+						}
+						fieldRow("remote-addr", a.tr("远端地址", "Remote Addr"), &rc.RemoteAddr, "127.0.0.1:2345")
+						fieldRow("remote-subpaths", a.tr("路径映射", "Path Map"), &a.runConfigSubPathsInput, a.tr("local=remote，多条用 ; 分隔", "local=remote, separated by ;"))
+						rc.SubstitutePath = config.ParseSubstitutePaths(a.runConfigSubPathsInput)
+						ui.Column(c).FillWidth().Padding(6, 10).Gap(2).Radius(theme.RadiusRow).
+							Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+							ui.Text(c, a.tr("远端地址 (Remote Addr) 与路径映射 (local=remote) 用于连接无头 Delve：", "Remote Addr & SubstitutePath (local=remote) connect to headless Delve:")).
+								FontSize(10.5).TextColor(p.TextMuted)
+							ui.Text(c, "dlv debug --headless --listen=:2345 --api-version=2 --accept-multiclient").
+								FontSize(10.5).TextColor(p.Accent).Selectable()
+						})
 					} else {
-						fieldRow("目标包路径", &rc.Package, "./cmd/web 或 .")
-						fieldRow("程序参数 Args", &rc.Args, "--port=8080 --config=dev.yaml")
-						fieldRow("Build Flags", &rc.BuildFlags, "-tags=integration -mod=readonly")
+						fieldRow("pkg", a.tr("目标包路径", "Package"), &rc.Package, a.tr("./cmd/web 或 .", "./cmd/web or ."))
+						fieldRow("args", a.tr("程序参数 Args", "Args"), &rc.Args, "--port=8080 --config=dev.yaml")
+						fieldRow("bflags", "Build Flags", &rc.BuildFlags, "-tags=integration -mod=readonly")
 					}
-					fieldRow("环境变量 Env", &rc.Env, "APP_ENV=local;DEBUG=1")
-					fieldRow("工作目录 Cwd", &rc.WorkDir, "留空默认当前工作区根目录")
+					fieldRow("env", a.tr("环境变量 Env", "Env"), &rc.Env, "APP_ENV=local;DEBUG=1")
+					fieldRow("cwd", a.tr("工作目录 Cwd", "WorkDir"), &rc.WorkDir, a.tr("留空默认当前工作区根目录", "Defaults to workspace root"))
 				})
 			})
 
@@ -386,6 +478,7 @@ func (a *App) runConfigModal(c *ui.Context, p theme.Palette) {
 						} else {
 							a.runConfigs.Active = ""
 						}
+						a.runConfigSubPathsKey = ""
 						a.persistRunConfigs()
 					}
 				}

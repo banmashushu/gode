@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/ai"
+	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/keymap"
@@ -37,6 +39,12 @@ var iconSortOrder = theme.IconSpec{
 	SFName:   "arrow.up.arrow.down",
 	Weight:   sfsymbols.Regular,
 	Fallback: ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>`)),
+}
+
+var iconExtLibLock = theme.IconSpec{
+	SFName:   "lock.fill",
+	Weight:   sfsymbols.Regular,
+	Fallback: ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="11" x="4" y="11" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`)),
 }
 
 type cachedModEntry struct {
@@ -552,7 +560,11 @@ func flattenVisibleTree(nodes []*treeNode, expanded map[string]bool, filterActiv
 
 // expandAncestors ensures every parent directory of relPath is expanded in the tree.
 func (a *App) expandAncestors(relPath string) {
-	dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(relPath)))
+	rel := filepath.ToSlash(strings.TrimSpace(relPath))
+	if rel == "" || strings.HasPrefix(rel, "..") || strings.Contains(rel, "!/") {
+		return
+	}
+	dir := filepath.ToSlash(filepath.Dir(rel))
 	if dir == "." || dir == "" {
 		return
 	}
@@ -575,7 +587,7 @@ func (a *App) expandAncestors(relPath string) {
 // scroll of the sidebar file tree directly to that file ("跳转到别的文件会跟着过去").
 func (a *App) revealFileInTree(relPath string) {
 	rel := filepath.ToSlash(strings.TrimSpace(relPath))
-	if rel == "" || strings.HasPrefix(rel, "..") {
+	if rel == "" || strings.HasPrefix(rel, "..") || strings.Contains(rel, "!/") {
 		return
 	}
 	a.expandAncestors(rel)
@@ -596,7 +608,7 @@ func (a *App) treeTargetDir() string {
 	if a.treeSelectedDir != "" {
 		return a.treeSelectedDir
 	}
-	if rel := a.activeRelPath(); rel != "" && !strings.HasPrefix(rel, "..") {
+	if rel := a.activeRelPath(); rel != "" && !strings.HasPrefix(rel, "..") && !strings.Contains(rel, "!/") {
 		dir := filepath.ToSlash(filepath.Dir(rel))
 		if dir != "." {
 			return dir
@@ -1437,11 +1449,17 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 					})
 					if btn.Clicked() {
 						a.sidebarTab = idx
+						if idx == 3 && len(a.depsGraphs) == 0 {
+							a.refreshDepsModules(true)
+						}
 					}
 				}
 				segBtn(0, "sb-seg-files", theme.IconFolder, "文件资源管理器")
 				segBtn(1, "sb-seg-search", theme.IconSearch, "项目全文搜索")
 				segBtn(2, "sb-seg-git", theme.IconGit, "变更与版本控制")
+				if len(a.depsModules) > 0 || a.sidebarTab == 3 {
+					segBtn(3, "sb-seg-deps", theme.IconCode, a.tr("依赖与构建 (Dependencies)", "Dependencies & Build"))
+				}
 			})
 		})
 
@@ -1580,6 +1598,8 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 			a.searchSidebarBody(c, p)
 		case 2:
 			a.changesSidebarBody(c, p)
+		case 3:
+			a.depsSidebarBody(c, p)
 		}
 	})
 }
@@ -1960,6 +1980,9 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 			a.moveTreeItemToDir(dropped, "")
 		}
 	}
+
+	// Pinned collapsible External Libraries section directly above Outline
+	a.externalLibrariesTreeSection(c, p)
 
 	// Collapsible Winc Outline section at bottom of Explorer Island
 	a.outlineSectionView(c, p)
@@ -2468,6 +2491,420 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 			a.openFilePreview(n.entry.AbsPath)
 			a.suppressAutoFocusAbs = filepath.Clean(n.entry.AbsPath)
 		}
+	}
+}
+
+const (
+	extLibsMaxDepth    = 16
+	extLibsMaxChildren = 400
+)
+
+// refreshExternalLibrariesAsync resolves external SDK and library roots off the UI thread
+// and commits results + clears the lazy directory cache via a.postUI.
+func (a *App) refreshExternalLibrariesAsync() {
+	if a.eng == nil {
+		a.extLibsSeq++
+		a.extLibsLoading = false
+		a.extLibsLoaded = true
+		return
+	}
+	if a.extLibsLoading {
+		return
+	}
+	a.extLibsSeq++
+	seq := a.extLibsSeq
+	a.extLibsLoading = true
+	eng := a.eng
+	rootDir := eng.RootDir()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		roots, _ := eng.DepsExternalLibraries(ctx)
+		a.postUI(func() {
+			if seq != a.extLibsSeq {
+				return
+			}
+			a.extLibsLoading = false
+			if a.eng != eng || eng.RootDir() != rootDir {
+				return
+			}
+			a.extLibsRoots = roots
+			a.extLibsLoaded = true
+			a.extLibsDirCache = make(map[string][]engine.ExternalDirEntry)
+		})
+	}()
+}
+
+// invalidateExternalLibraries invalidates cached external libraries + lazy directory
+// listings, bumps extLibsSeq so stale in-flight refreshes cannot overwrite or wedge
+// extLibsLoading, and optionally kicks off a fresh async load if currently expanded.
+func (a *App) invalidateExternalLibraries(refreshIfExpanded bool) {
+	a.extLibsSeq++
+	a.extLibsLoaded = false
+	a.extLibsLoading = false
+	a.extLibsDirCache = make(map[string][]engine.ExternalDirEntry)
+	if refreshIfExpanded && a.extLibsExpanded {
+		a.refreshExternalLibrariesAsync()
+	}
+}
+
+func (a *App) toggleExtLibNode(nodeKey string) {
+	if a.extLibsNodeOpen == nil {
+		a.extLibsNodeOpen = make(map[string]bool)
+	}
+	a.extLibsNodeOpen[nodeKey] = !a.extLibsNodeOpen[nodeKey]
+}
+
+func effectiveExtLibKind(lib deps.ExternalLibRoot) string {
+	if k := strings.ToLower(strings.TrimSpace(lib.Kind)); k != "" {
+		return k
+	}
+	lower := strings.ToLower(strings.TrimSpace(lib.Path))
+	if strings.HasSuffix(lower, ".jar") || strings.HasSuffix(lower, ".zip") {
+		return "zip"
+	}
+	return "dir"
+}
+
+func extLibDirCacheKey(kind, rootPath, subPath string) string {
+	return strings.ToLower(strings.TrimSpace(kind)) + "\x00" + filepath.Clean(strings.TrimSpace(rootPath)) + "\x00" + subPath
+}
+
+func (a *App) listExternalDirCached(kind, rootPath, subPath string) []engine.ExternalDirEntry {
+	if a.eng == nil || strings.TrimSpace(rootPath) == "" {
+		return nil
+	}
+	cacheKey := extLibDirCacheKey(kind, rootPath, subPath)
+	if a.extLibsDirCache != nil {
+		if entries, ok := a.extLibsDirCache[cacheKey]; ok {
+			return entries
+		}
+	}
+	entries, err := a.eng.ListExternalDir(kind, rootPath, subPath)
+	if a.extLibsDirCache == nil {
+		a.extLibsDirCache = make(map[string][]engine.ExternalDirEntry)
+	}
+	if err != nil || entries == nil {
+		entries = []engine.ExternalDirEntry{}
+	}
+	a.extLibsDirCache[cacheKey] = entries
+	return entries
+}
+
+func countExternalLibEntries(roots []deps.ExternalLibRoot) int {
+	total := 0
+	for _, r := range roots {
+		if len(r.SubItems) > 0 {
+			total += countExternalLibEntries(r.SubItems)
+		} else {
+			total++
+		}
+	}
+	return total
+}
+
+func (a *App) externalLibrariesTreeSection(c *ui.Context, p theme.Palette) {
+	ui.Column(c.Key("extlibs-section")).FillWidth().Shrink(0).
+		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Gap(0).Children(func() {
+		rootRow := ui.Row(c.Key("extlibs-root")).Height(28).Shrink(0).Padding(0, 10).Gap(5).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).
+			Tooltip("外部依赖库（只读）").Transition(theme.HoverTransition())
+		if rootRow.Hovered() {
+			rootRow.Background(p.Hover)
+		}
+		rootRow.Children(func() {
+			chev := theme.IconChevR
+			if a.extLibsExpanded {
+				chev = theme.IconChevD
+			}
+			theme.DrawIcon(c, chev, 9, p.TextDim)
+			theme.DrawIcon(c, theme.IconCube, 13, p.TextMuted)
+			ui.Text(c, "External Libraries").FontSize(11.5).TextColor(p.TextMuted).
+				Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if a.extLibsLoading {
+				wincSpinner(c, 10, p.TextDim)
+			} else if a.extLibsLoaded || len(a.extLibsRoots) > 0 {
+				if count := countExternalLibEntries(a.extLibsRoots); count > 0 {
+					ui.Row(c).Height(15).Padding(0, 5).Shrink(0).Center().Radius(7.5).
+						Background(p.Hover).Children(func() {
+						ui.Textf(c, "%d", count).FontSize(9.5).TextColor(p.TextDim).SingleLine()
+					})
+				}
+			}
+			theme.DrawIcon(c, iconExtLibLock, 10, p.TextDim)
+		})
+		rootRow.ContextMenu(func(m *ui.Menu) {
+			if m.Item("刷新外部库").Chosen() {
+				a.invalidateExternalLibraries(false)
+				a.refreshExternalLibrariesAsync()
+			}
+			if m.Item("折叠全部外部库").Chosen() {
+				a.extLibsNodeOpen = make(map[string]bool)
+			}
+		})
+		if rootRow.Clicked() {
+			a.extLibsExpanded = !a.extLibsExpanded
+			if a.extLibsExpanded && !a.extLibsLoaded && !a.extLibsLoading {
+				a.refreshExternalLibrariesAsync()
+			}
+		}
+
+		if !a.extLibsExpanded {
+			return
+		}
+
+		ui.Scroll(c.Key("extlibs-body")).MaxHeight(260).FillWidth().Shrink(0).
+			TrackScroll(&a.extLibsScroll).Children(func() {
+			ui.Column(c.Key("extlibs-body-inner")).FillWidth().Padding(2, 6, 8, 6).Gap(0).Children(func() {
+				if a.extLibsLoading && len(a.extLibsRoots) == 0 {
+					ui.Row(c.Key("extlibs-loading")).Height(24).Padding(0, 10, 0, float32(8+16)).Gap(6).
+						AlignItems(ui.Center).Children(func() {
+						a.renderTreeIndentGuides(c, p, 1)
+						wincSpinner(c, 10, p.TextDim)
+						ui.Text(c, "正在加载外部依赖库...").FontSize(11.5).TextColor(p.TextDim).SingleLine()
+					})
+					return
+				}
+
+				if len(a.extLibsRoots) == 0 {
+					ui.Row(c.Key("extlibs-empty")).Height(24).Padding(0, 10, 0, float32(8+16)).Gap(6).
+						AlignItems(ui.Center).Children(func() {
+						a.renderTreeIndentGuides(c, p, 1)
+						ui.Text(c, "未检测到外部依赖库").FontSize(11.5).TextColor(p.TextDim).SingleLine()
+					})
+					return
+				}
+
+				for i, lib := range a.extLibsRoots {
+					a.renderExternalLibRoot(c, p, lib, 1, "extlib", i)
+				}
+			})
+		})
+	})
+}
+
+func (a *App) renderExternalLibRoot(c *ui.Context, p theme.Palette, lib deps.ExternalLibRoot, depth int, keyPrefix string, idx int) {
+	if depth > extLibsMaxDepth {
+		return
+	}
+	kind := effectiveExtLibKind(lib)
+	label := strings.TrimSpace(lib.Label)
+	if label == "" && lib.Path != "" {
+		label = filepath.Base(lib.Path)
+	}
+	if label == "" {
+		label = "Library"
+	}
+	nodeKey := fmt.Sprintf("%s/%d|%s|%s|%s", keyPrefix, idx, kind, label, lib.Path)
+	hasSubItems := len(lib.SubItems) > 0
+	expandable := hasSubItems || strings.TrimSpace(lib.Path) != ""
+	open := expandable && a.extLibsNodeOpen[nodeKey]
+
+	indent := float32(8 + depth*16)
+	tip := label + "（只读）"
+	if lib.Path != "" {
+		tip = lib.Path + "（只读）"
+	}
+
+	row := ui.Row(c.Key("extroot:"+nodeKey)).Height(24).Padding(0, 10, 0, indent).Gap(5).
+		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+		Tooltip(tip).Transition(theme.HoverTransition())
+	if row.Hovered() {
+		row.Background(p.Hover)
+	}
+	row.Children(func() {
+		a.renderTreeIndentGuides(c, p, depth)
+		if expandable {
+			chev := theme.IconChevR
+			if open {
+				chev = theme.IconChevD
+			}
+			theme.DrawIcon(c, chev, 12, p.TextMuted.Alpha(0.78))
+		}
+		switch {
+		case hasSubItems:
+			theme.DrawIcon(c, theme.IconCube, 13.5, p.TextMuted)
+		case kind == "zip":
+			theme.DrawIcon(c, theme.IconStash, 13.5, p.TextMuted)
+		default:
+			theme.DrawIcon(c, theme.IconFolder, 13.5, p.TextMuted)
+		}
+		ui.Text(c, label).FontSize(12).TextColor(p.TextMuted).
+			Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+	})
+	if lib.Path != "" {
+		row.ContextMenu(func(m *ui.Menu) {
+			if kind == "dir" {
+				if m.Item("在访达中显示").Chosen() {
+					revealInOSFileManager(lib.Path)
+				}
+			}
+			if m.Item("复制路径").Chosen() {
+				c.WriteClipboard(lib.Path)
+				a.statusMsg = "已复制路径"
+			}
+		})
+	}
+	if row.Clicked() && expandable {
+		a.toggleExtLibNode(nodeKey)
+	}
+
+	if !open || depth >= extLibsMaxDepth {
+		return
+	}
+
+	if hasSubItems {
+		shown := lib.SubItems
+		overflow := 0
+		if len(shown) > extLibsMaxChildren {
+			overflow = len(shown) - extLibsMaxChildren
+			shown = shown[:extLibsMaxChildren]
+		}
+		for i, sub := range shown {
+			a.renderExternalLibRoot(c, p, sub, depth+1, nodeKey, i)
+		}
+		if overflow > 0 {
+			a.renderExternalOverflowRow(c, p, nodeKey, depth+1, overflow)
+		}
+		return
+	}
+
+	if strings.TrimSpace(lib.Path) != "" {
+		a.renderExternalDirChildren(c, p, kind, lib.Path, "", depth+1, nodeKey)
+	}
+}
+
+func (a *App) renderExternalOverflowRow(c *ui.Context, p theme.Palette, parentKey string, depth, overflow int) {
+	indent := float32(8 + depth*16 + 14)
+	ui.Row(c.Key("extmore:"+parentKey)).Height(22).Padding(0, 10, 0, indent).
+		AlignItems(ui.Center).Children(func() {
+		a.renderTreeIndentGuides(c, p, depth)
+		ui.Textf(c, "... 还有 %d 项", overflow).FontSize(11).TextColor(p.TextDim).SingleLine()
+	})
+}
+
+func (a *App) renderExternalDirChildren(c *ui.Context, p theme.Palette, kind, rootPath, subPath string, depth int, parentKey string) {
+	if depth > extLibsMaxDepth {
+		return
+	}
+	entries := a.listExternalDirCached(kind, rootPath, subPath)
+	if len(entries) == 0 {
+		indent := float32(8 + depth*16 + 14)
+		ui.Row(c.Key("extempty:"+parentKey)).Height(22).Padding(0, 10, 0, indent).
+			AlignItems(ui.Center).Children(func() {
+			a.renderTreeIndentGuides(c, p, depth)
+			ui.Text(c, "空目录").FontSize(11).TextColor(p.TextDim).SingleLine()
+		})
+		return
+	}
+
+	shown := entries
+	overflow := 0
+	if len(shown) > extLibsMaxChildren {
+		overflow = len(shown) - extLibsMaxChildren
+		shown = shown[:extLibsMaxChildren]
+	}
+
+	isDisk := strings.EqualFold(kind, "dir")
+	for _, ent := range shown {
+		entry := ent
+		if entry.IsDir {
+			dirKey := parentKey + "/d:" + entry.SubPath
+			open := a.extLibsNodeOpen[dirKey]
+			indent := float32(8 + depth*16)
+			row := ui.Row(c.Key("extdir:"+dirKey)).Height(24).Padding(0, 10, 0, indent).Gap(5).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Tooltip(entry.Path).Transition(theme.HoverTransition())
+			if row.Hovered() {
+				row.Background(p.Hover)
+			}
+			row.Children(func() {
+				a.renderTreeIndentGuides(c, p, depth)
+				chev := theme.IconChevR
+				if open {
+					chev = theme.IconChevD
+				}
+				theme.DrawIcon(c, chev, 12, p.TextMuted.Alpha(0.78))
+				theme.DrawIcon(c, theme.IconFolder, 13.5, p.TextMuted)
+				ui.Text(c, entry.Name).FontSize(12).TextColor(p.TextMuted).
+					Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			})
+			if isDisk {
+				row.ContextMenu(func(m *ui.Menu) {
+					if m.Item("在访达中显示").Chosen() {
+						revealInOSFileManager(entry.Path)
+					}
+					if m.Item("复制路径").Chosen() {
+						c.WriteClipboard(entry.Path)
+						a.statusMsg = "已复制路径"
+					}
+				})
+			} else {
+				row.ContextMenu(func(m *ui.Menu) {
+					if m.Item("复制路径").Chosen() {
+						c.WriteClipboard(entry.Path)
+						a.statusMsg = "已复制路径"
+					}
+				})
+			}
+			if row.Clicked() {
+				a.toggleExtLibNode(dirKey)
+			}
+			if open && depth < extLibsMaxDepth {
+				a.renderExternalDirChildren(c, p, kind, rootPath, entry.SubPath, depth+1, dirKey)
+			}
+			continue
+		}
+
+		active := a.activeAbs != "" && a.activeAbs == entry.Path
+		indent := float32(8 + depth*16 + 14)
+		row := ui.Row(c.Key("extfile:"+parentKey+"/f:"+entry.SubPath)).Height(24).Padding(0, 10, 0, indent).Gap(6).
+			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+			Tooltip(entry.Path).Transition(theme.HoverTransition())
+		if active {
+			if p.Dark {
+				row.Background(p.Accent.Alpha(0.24))
+			} else {
+				row.Background(p.Accent.Alpha(0.14))
+			}
+		} else if row.Hovered() {
+			row.Background(p.Hover)
+		}
+		row.Children(func() {
+			a.renderTreeIndentGuides(c, p, depth)
+			theme.DrawFileIcon(c, entry.Name, p)
+			nameCol := p.TextMuted
+			if active {
+				nameCol = p.Text
+			}
+			ui.Text(c, entry.Name).FontSize(12).TextColor(nameCol).
+				Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		})
+		if isDisk {
+			row.ContextMenu(func(m *ui.Menu) {
+				if m.Item("在访达中显示").Chosen() {
+					revealInOSFileManager(entry.Path)
+				}
+				if m.Item("复制路径").Chosen() {
+					c.WriteClipboard(entry.Path)
+					a.statusMsg = "已复制路径"
+				}
+			})
+		} else {
+			row.ContextMenu(func(m *ui.Menu) {
+				if m.Item("复制路径").Chosen() {
+					c.WriteClipboard(entry.Path)
+					a.statusMsg = "已复制路径"
+				}
+			})
+		}
+		if row.Clicked() {
+			a.openFileTab(entry.Path)
+		}
+	}
+
+	if overflow > 0 {
+		a.renderExternalOverflowRow(c, p, parentKey, depth, overflow)
 	}
 }
 

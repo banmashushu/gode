@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/plugins/terminal"
@@ -20,21 +21,23 @@ import (
 
 	"gode/internal/config"
 	"gode/internal/dap"
+	"gode/internal/engine"
 	"gode/internal/gotools"
 	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
 const (
-	bottomGitLog   = 0
-	bottomTerminal = 1
-	bottomDebug    = 2
-	bottomProblems = 3
-	bottomTests    = 4
-	bottomProfiler = 5
-	bottomMCP      = 6
-	bottomUsages   = 7
-	bottomLogs     = 8
+	bottomGitLog    = 0
+	bottomTerminal  = 1
+	bottomDebug     = 2
+	bottomProblems  = 3
+	bottomTests     = 4
+	bottomProfiler  = 5
+	bottomMCP       = 6
+	bottomUsages    = 7
+	bottomLogs      = 8
+	bottomHierarchy = 9
 )
 
 type evalHistoryItem struct {
@@ -812,6 +815,8 @@ func (a *App) bottomDrawerView(c *ui.Context, p theme.Palette) {
 			a.usagesPanelView(c, p)
 		case bottomLogs:
 			a.logsPanelView(c, p)
+		case bottomHierarchy:
+			a.hierarchyPanelView(c, p)
 		}
 	})
 }
@@ -1341,6 +1346,19 @@ func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engin
 			if len(a.usagesItems) > 0 || a.bottomTab == bottomUsages {
 				tabBtn(bottomUsages, "usages", theme.IconSearch, a.tr("用法", "Usages"), fmt.Sprintf("%d", len(a.usagesItems)), p.Accent, false)
 			}
+			if len(a.hierRoots) > 0 || a.hierLoading || a.bottomTab == bottomHierarchy {
+				hierLbl := a.tr("层级", "Hierarchy")
+				if a.hierMode == "call" {
+					hierLbl = a.tr("调用层级", "Call Hierarchy")
+				} else if a.hierMode == "type" {
+					hierLbl = a.tr("类型层级", "Type Hierarchy")
+				}
+				hierBadge := ""
+				if len(a.hierRoots) > 0 {
+					hierBadge = fmt.Sprintf("%d", len(a.hierRoots))
+				}
+				tabBtn(bottomHierarchy, "hierarchy", theme.IconSymbol, hierLbl, hierBadge, p.AIViolet, false)
+			}
 
 			totalLogErrs, unreadLogErrs := a.eng.ErrorLogCount()
 			logsBadge := ""
@@ -1575,6 +1593,7 @@ func (a *App) debugPanelView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot) 
 		state = dbg.State
 	}
 	a.syncDebugSubTabState(dbg, state)
+	a.syncDebugVarState(dbg, state)
 
 	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
 		// Persistent top Debug Control Bar — always visible so users can switch
@@ -1621,6 +1640,12 @@ func (a *App) debugPanelView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot) 
 // debugDebuggerView renders IDEA's Debugger sub-tab: Goroutines + Call Stack on
 // the left, and a spacious Variables & Evaluate pane on the right.
 func (a *App) debugDebuggerView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot, compact bool) {
+	dbgState := "idle"
+	if dbg != nil && dbg.State != "" {
+		dbgState = dbg.State
+	}
+	a.syncDebugVarState(dbg, dbgState)
+
 	stackColW := float32(288)
 	if compact {
 		stackColW = 210
@@ -1628,67 +1653,75 @@ func (a *App) debugDebuggerView(c *ui.Context, p theme.Palette, dbg *dap.Snapsho
 	ui.Row(c).Grow(1).FillWidth().MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 		// Left Column: Goroutines + Call Stack
 		ui.Column(c).Width(stackColW).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Children(func() {
-			// Goroutines selector chips (when present)
+			// Goroutines filter, grouping & selector chips (when present)
 			if len(dbg.Goroutines) > 0 {
-				ui.Column(c).FillWidth().Padding(6, 8).Gap(4).Background(p.GroupBg).
+				filteredGors, hiddenSys := filterGoroutines(dbg.Goroutines, a.dbgShowSystemGoroutines, a.dbgGoroutineSearch)
+				ui.Column(c.Key("dbg-goroutines-sec")).FillWidth().Padding(6, 8).Gap(5).Background(p.GroupBg).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Textf(c, "Goroutines (%d)", len(dbg.Goroutines)).FontSize(10.5).Bold().TextColor(p.TextDim)
-					ui.Row(c).Gap(4).Wrap().Children(func() {
-						limit := len(dbg.Goroutines)
-						if limit > 8 {
-							limit = 8
+					ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+						hdr := fmt.Sprintf("Goroutines (%d)", len(filteredGors))
+						if len(filteredGors) != len(dbg.Goroutines) {
+							hdr = fmt.Sprintf("Goroutines (%d/%d)", len(filteredGors), len(dbg.Goroutines))
 						}
-						for i := 0; i < limit; i++ {
-							g := dbg.Goroutines[i]
-							active := g.ID == dbg.StoppedThreadID || (a.selectedGoroutineID != 0 && g.ID == a.selectedGoroutineID)
-							chip := ui.Row(c.Key(fmt.Sprintf("gor-%d", g.ID))).Height(20).Padding(0, 6).
-								AlignItems(ui.Center).Radius(4)
-							if active {
-								chip.Background(p.Selected)
-							} else if chip.Hovered() {
-								chip.Background(p.Hover)
-							} else {
-								chip.Background(p.CardBg)
-							}
-							chip.Children(func() {
-								lbl := fmt.Sprintf("G%d", g.ID)
-								if g.Name != "" {
-									short := g.Name
-									if len(short) > 18 {
-										short = short[:18] + "…"
-									}
-									lbl = fmt.Sprintf("G%d · %s", g.ID, short)
-								}
-								txt := ui.Text(c, lbl).FontSize(10)
-								if active {
-									txt.Bold().TextColor(p.Accent)
-								} else {
-									txt.TextColor(p.TextMuted)
-								}
-							})
-							if chip.Clicked() {
-								gid := g.ID
-								gname := g.Name
-								a.selectedGoroutineID = gid
-								a.selectedFrameID = 0
-								a.expandedVars = make(map[int]bool)
-								a.varChildren = make(map[int][]dap.Variable)
-								a.statusMsg = fmt.Sprintf("正在切换至 Goroutine #%d (%s)...", gid, gname)
-								go func() {
-									ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-									defer cancel()
-									_, err := a.eng.DebugSelectThread(ctx, gid)
-									a.postUI(func() {
-										if err != nil {
-											a.statusMsg = "切换 Goroutine 失败: " + err.Error()
-										} else {
-											a.statusMsg = fmt.Sprintf("已聚焦 Goroutine #%d (%s)", gid, gname)
-										}
-									})
-								}()
-							}
+						ui.Text(c, hdr).FontSize(10.5).Bold().TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						if searchOptChip(c, p, "dbg-gor-group", a.tr("分组", "Group"), a.dbgGoroutineGrouped, a.tr("按函数/位置分组显示 Goroutines", "Group goroutines by function/location")) {
+							a.dbgGoroutineGrouped = !a.dbgGoroutineGrouped
 						}
 					})
+
+					ui.TextInput(c.Key("dbg-gor-search"), &a.dbgGoroutineSearch).
+						FillWidth().Height(22).
+						Placeholder(a.tr("筛选 Goroutines (G# / 名称 / 位置)...", "Filter goroutines (G# / name / loc)..."))
+
+					if len(filteredGors) == 0 {
+						emptyMsg := a.tr("无匹配的 Goroutine", "No matching goroutines")
+						if hiddenSys > 0 && strings.TrimSpace(a.dbgGoroutineSearch) == "" {
+							emptyMsg = fmt.Sprintf(a.tr("已隐藏 %d 个运行时协程（点击「运行时协程」显示）", "%d runtime goroutines hidden"), hiddenSys)
+						}
+						ui.Text(c, emptyMsg).FontSize(10.5).TextColor(p.TextDim).Padding(2, 2)
+					} else if a.dbgGoroutineGrouped {
+						groups := groupGoroutines(filteredGors)
+						ui.Scroll(c.Key("dbg-gor-grouped-scroll")).MaxHeight(168).FillWidth().Children(func() {
+							ui.Column(c).FillWidth().Gap(4).Children(func() {
+								for gi, grp := range groups {
+									gItem := grp
+									ui.Column(c.Key(fmt.Sprintf("dbg-gor-grp-%d-%s", gi, gItem.Key))).
+										FillWidth().Padding(4, 6).Gap(3).Radius(theme.RadiusRow).
+										Background(p.CardBg).BorderWidth(1).BorderColor(p.Border.Alpha(0.7)).Children(func() {
+										ui.Textf(c, "%s (%d)", gItem.Key, len(gItem.Items)).
+											FontSize(10.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+										ui.Row(c).Gap(4).Wrap().Children(func() {
+											limit := len(gItem.Items)
+											if limit > 24 {
+												limit = 24
+											}
+											for i := 0; i < limit; i++ {
+												a.renderGoroutineChip(c, p, dbg, gItem.Items[i], true)
+											}
+											if len(gItem.Items) > limit {
+												ui.Textf(c, "+%d", len(gItem.Items)-limit).FontSize(9.5).TextColor(p.TextDim).Padding(2, 4)
+											}
+										})
+									})
+								}
+							})
+						})
+					} else {
+						ui.Scroll(c.Key("dbg-gor-flat-scroll")).MaxHeight(156).FillWidth().Children(func() {
+							ui.Row(c).Gap(4).Wrap().Children(func() {
+								limit := len(filteredGors)
+								if limit > 48 {
+									limit = 48
+								}
+								for i := 0; i < limit; i++ {
+									a.renderGoroutineChip(c, p, dbg, filteredGors[i], false)
+								}
+								if len(filteredGors) > limit {
+									ui.Textf(c, "+%d", len(filteredGors)-limit).FontSize(9.5).TextColor(p.TextDim).Padding(2, 4)
+								}
+							})
+						})
+					}
 				})
 			}
 
@@ -1736,8 +1769,8 @@ func (a *App) debugDebuggerView(c *ui.Context, p theme.Palette, dbg *dap.Snapsho
 							fr := f
 							frameID := fr.ID
 							a.selectedFrameID = frameID
-							a.expandedVars = make(map[int]bool)
-							a.varChildren = make(map[int][]dap.Variable)
+							a.resetDebugVarCache(false)
+							a.clearDebugVarEdit()
 							if fr.Path != "" && fr.Line > 0 {
 								a.pushHistory()
 								a.navigateTo(fr.Path, fr.Line, 1)
@@ -1815,6 +1848,340 @@ func (a *App) debugDebuggerView(c *ui.Context, p theme.Palette, dbg *dap.Snapsho
 				})
 			}
 
+			// Shared recursive variable tree renderer used by both Variables and expanded Watch children.
+			var drawVar func(v dap.Variable, depth int, keyPrefix, varPath string)
+			drawVar = func(v dap.Variable, depth int, keyPrefix, varPath string) {
+				curVar := v
+				isRet := strings.HasPrefix(curVar.Name, "~r")
+				canSetVal := curVar.ParentRef > 0 && !isRet
+				editingVar := a.dbgEditVarKey == keyPrefix
+				expandable := curVar.Ref > 0
+				expanded := expandable && a.isDebugVarExpanded(varPath, curVar.Ref)
+				indent := float32(4 + depth*14)
+				row := ui.Row(c.Key(keyPrefix)).Padding(2, 4, 2, indent).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow)
+				if row.Hovered() {
+					row.Background(p.Hover)
+				}
+				actionClicked := false
+				row.Children(func() {
+					if expandable {
+						chev := theme.IconChevR
+						if expanded {
+							chev = theme.IconChevD
+						}
+						theme.DrawIcon(c, chev, 9, p.TextDim)
+					} else {
+						ui.Box(c).Width(9)
+					}
+					nameCol := p.Accent
+					if isRet {
+						nameCol = p.Success
+						ui.Text(c, "↩").FontSize(10.5).Bold().TextColor(p.Success)
+					}
+					ui.Text(c, curVar.Name).FontSize(11).Bold().TextColor(nameCol).Shrink(0)
+					if editingVar {
+						editInp := ui.TextInput(c.Key(keyPrefix+"-edit-val"), &a.dbgEditVarInput).
+							Grow(1).MinWidth(70).Height(22).
+							Placeholder(a.tr("输入新值 (Enter)...", "New value (Enter)...")).
+							OnTextKey(func(k ui.TextKey) bool {
+								if k.Key == ui.KeyEscape && k.Mods == 0 {
+									a.clearDebugVarEdit()
+									return true
+								}
+								return false
+							})
+						if a.dbgEditVarFocusPending {
+							editInp.Focus()
+							a.dbgEditVarFocusPending = false
+						}
+						okClicked := wincIconBtn(c, p, keyPrefix+"-edit-ok", theme.IconCheck, 18, false, false, a.tr("确认修改值", "Confirm Set Value"))
+						cancelClicked := wincIconBtn(c, p, keyPrefix+"-edit-cancel", theme.IconClose, 18, false, false, a.tr("取消修改值", "Cancel Set Value"))
+						if cancelClicked || editInp.Shortcut(0, ui.KeyEscape) {
+							actionClicked = true
+							a.clearDebugVarEdit()
+						} else if okClicked || editInp.Submitted() {
+							actionClicked = true
+							parentRef := a.dbgEditVarParentRef
+							varName := a.dbgEditVarName
+							newVal := a.dbgEditVarInput
+							a.clearDebugVarEdit()
+							a.submitDebugSetVariable(parentRef, varName, newVal)
+						}
+					} else {
+						ui.Text(c, curVar.Value).FontSize(11).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						if row.Hovered() {
+							if wincIconBtn(c, p, keyPrefix+"-view", theme.IconMax, 18, false, false, a.tr("查看完整值", "View Full Value")) {
+								actionClicked = true
+								a.openDebugVarInspector(curVar)
+							}
+							if wincIconBtn(c, p, keyPrefix+"-copy", theme.IconCopy, 18, false, false, a.tr("复制值", "Copy Value")) {
+								actionClicked = true
+								a.copyDebugVarValue(c, curVar, false)
+							}
+						}
+					}
+					if curVar.Type != "" {
+						ui.Text(c, curVar.Type).FontSize(10).TextColor(p.TextDim).Shrink(0)
+					}
+				})
+				row.ContextMenu(func(m *ui.Menu) {
+					if m.Item(a.tr("查看完整值", "View Full Value")).Chosen() {
+						a.openDebugVarInspector(curVar)
+					}
+					if m.Item(a.tr("复制值", "Copy Value")).Chosen() {
+						a.copyDebugVarValue(c, curVar, false)
+					}
+					if _, uErr := strconv.Unquote(curVar.Value); uErr == nil || strings.HasPrefix(strings.TrimSpace(curVar.Value), `"`) {
+						if m.Item(a.tr("复制纯文本值", "Copy Unquoted Text")).Chosen() {
+							a.copyDebugVarValue(c, curVar, true)
+						}
+					}
+					m.Separator()
+					expr := strings.TrimSpace(curVar.EvaluateName)
+					if expr == "" {
+						expr = curVar.Name
+					}
+					if m.Item(a.tr("加入 Watch", "Add to Watch")).Disabled(strings.TrimSpace(expr) == "").Chosen() {
+						a.dbgWatchCollapsed = false
+						a.addDebugWatch(expr)
+						a.notifyToast(a.tr("已加入 Watch", "Added to Watch"), expr, "info")
+					}
+					if m.Item(a.tr("修改值 (Set Value)", "Set Value")).Disabled(!canSetVal).Chosen() {
+						a.dbgEditVarKey = keyPrefix
+						a.dbgEditVarParentRef = curVar.ParentRef
+						a.dbgEditVarName = curVar.Name
+						a.dbgEditVarInput = curVar.Value
+						a.dbgEditVarFocusPending = true
+					}
+					m.Separator()
+					if m.Item(a.tr("复制表达式", "Copy Expression")).Chosen() {
+						c.WriteClipboard(expr)
+						a.notifyToast(a.tr("已复制表达式", "Copied Expression"), expr, "info")
+					}
+					if m.Item(a.tr("复制 Name = Value", "Copy Name = Value")).Chosen() {
+						c.WriteClipboard(curVar.Name + " = " + curVar.Value)
+						a.notifyToast(a.tr("已复制", "Copied"), curVar.Name, "info")
+					}
+				})
+				if !editingVar && !actionClicked && row.Clicked() {
+					if expandable {
+						a.toggleExpandDebugVar(varPath, curVar.Ref)
+					} else {
+						a.openDebugVarInspector(curVar)
+					}
+				}
+				if expanded && depth < 10 {
+					children, loaded := a.varChildren[curVar.Ref]
+					if !loaded {
+						ui.Text(c, "…").FontSize(10.5).TextColor(p.TextDim).Padding(1, 4, 1, indent+16)
+					} else if len(children) == 0 {
+						ui.Text(c, a.tr("(空)", "(empty)")).FontSize(10.5).TextColor(p.TextDim).Padding(1, 4, 1, indent+16)
+					} else {
+						childPaths := siblingVarPaths(varPath, children)
+						for ci, ch := range children {
+							drawVar(ch, depth+1, fmt.Sprintf("%s.%d", keyPrefix, ci), childPaths[ci])
+						}
+					}
+				}
+			}
+
+			// Collapsible Watch section (directly above Variables & Return Values)
+			var watchExprs []string
+			if a.eng != nil {
+				watchExprs, _ = a.eng.DebugWatches(context.Background())
+			}
+			if a.dbgWatchEditActive && (a.dbgWatchEditIdx < 0 || a.dbgWatchEditIdx >= len(watchExprs)) {
+				a.dbgWatchEditActive = false
+				a.dbgWatchEditInput = ""
+			}
+			watchByName := make(map[string]dap.Variable, len(dbg.Watches))
+			for _, wv := range dbg.Watches {
+				if _, exists := watchByName[wv.Name]; !exists {
+					watchByName[wv.Name] = wv
+				}
+			}
+			resolveWatchVar := func(idx int, expr string) dap.Variable {
+				if idx >= 0 && idx < len(dbg.Watches) && dbg.Watches[idx].Name == expr {
+					v := dbg.Watches[idx]
+					if v.EvaluateName == "" {
+						v.EvaluateName = expr
+					}
+					return v
+				}
+				if v, ok := watchByName[expr]; ok {
+					if v.EvaluateName == "" {
+						v.EvaluateName = expr
+					}
+					return v
+				}
+				return dap.Variable{
+					Name:         expr,
+					EvaluateName: expr,
+				}
+			}
+
+			ui.Row(c.Key("dbg-watch-header")).Height(28).Padding(0, 8).Gap(6).AlignItems(ui.Center).
+				Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				toggle := ui.Row(c.Key("dbg-watch-toggle")).Gap(4).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0)
+				toggle.Children(func() {
+					chev := theme.IconChevD
+					if a.dbgWatchCollapsed {
+						chev = theme.IconChevR
+					}
+					theme.DrawIcon(c, chev, 9.5, p.TextDim)
+					ui.Textf(c, "Watch (%d)", len(watchExprs)).FontSize(11).Bold().TextColor(p.TextMuted)
+				})
+				if toggle.Clicked() {
+					a.dbgWatchCollapsed = !a.dbgWatchCollapsed
+				}
+				watchInp := ui.TextInput(c.Key("dbg-watch-add-input"), &a.dbgWatchAddInput).
+					Grow(1).MinWidth(80).Height(22).
+					Placeholder(a.tr("添加 Watch 表达式 (Enter)...", "Add Watch expression (Enter)..."))
+				addClicked := wincIconBtn(c, p, "dbg-watch-add-btn", theme.IconPlus, 20, false, strings.TrimSpace(a.dbgWatchAddInput) == "", a.tr("添加 Watch 表达式", "Add Watch Expression"))
+				if (addClicked || watchInp.Submitted()) && strings.TrimSpace(a.dbgWatchAddInput) != "" {
+					expr := strings.TrimSpace(a.dbgWatchAddInput)
+					a.dbgWatchAddInput = ""
+					a.dbgWatchCollapsed = false
+					a.addDebugWatch(expr)
+				}
+			})
+
+			if !a.dbgWatchCollapsed && len(watchExprs) > 0 {
+				ui.Scroll(c.Key("dbg-watch-scroll")).MaxHeight(140).FillWidth().
+					Background(p.CardBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+					ui.Column(c).Padding(4, 8).Gap(2).FillWidth().Children(func() {
+						for wi, rawExpr := range watchExprs {
+							wIdx := wi
+							wExpr := rawExpr
+							wKey := fmt.Sprintf("watch-%d-%s", wIdx, wExpr)
+							if a.dbgWatchEditActive && a.dbgWatchEditIdx == wIdx {
+								ui.Row(c.Key(wKey+"-edit-row")).Padding(2, 4).Gap(4).AlignItems(ui.Center).FillWidth().Children(func() {
+									editInp := ui.TextInput(c.Key(fmt.Sprintf("dbg-watch-edit-input-%d", wIdx)), &a.dbgWatchEditInput).
+										AutoFocus().Grow(1).MinWidth(80).Height(22).
+										Placeholder(a.tr("编辑 Watch 表达式...", "Edit Watch expression...")).
+										OnTextKey(func(k ui.TextKey) bool {
+											if k.Key == ui.KeyEscape && k.Mods == 0 {
+												a.dbgWatchEditActive = false
+												a.dbgWatchEditInput = ""
+												return true
+											}
+											return false
+										})
+									okClicked := wincIconBtn(c, p, wKey+"-edit-ok", theme.IconCheck, 18, false, strings.TrimSpace(a.dbgWatchEditInput) == "", a.tr("保存 Watch 表达式", "Save Watch Expression"))
+									cancelClicked := wincIconBtn(c, p, wKey+"-edit-cancel", theme.IconClose, 18, false, false, a.tr("取消编辑 Watch", "Cancel Watch Edit"))
+									if cancelClicked || editInp.Shortcut(0, ui.KeyEscape) {
+										a.dbgWatchEditActive = false
+										a.dbgWatchEditInput = ""
+									} else if (okClicked || editInp.Submitted()) && strings.TrimSpace(a.dbgWatchEditInput) != "" {
+										nextExpr := strings.TrimSpace(a.dbgWatchEditInput)
+										a.dbgWatchEditActive = false
+										a.dbgWatchEditInput = ""
+										a.updateDebugWatch(wIdx, nextExpr)
+									}
+								})
+								continue
+							}
+
+							wVar := resolveWatchVar(wIdx, wExpr)
+							wVarPath := "watch:" + escapeVarPathSeg(wExpr)
+							expandable := wVar.Ref > 0
+							expanded := expandable && a.isDebugVarExpanded(wVarPath, wVar.Ref)
+							row := ui.Row(c.Key(wKey)).Padding(2, 4, 2, 4).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow)
+							if row.Hovered() {
+								row.Background(p.Hover)
+							}
+							actionClicked := false
+							row.Children(func() {
+								if expandable {
+									chev := theme.IconChevR
+									if expanded {
+										chev = theme.IconChevD
+									}
+									theme.DrawIcon(c, chev, 9, p.TextDim)
+								} else {
+									ui.Box(c).Width(9)
+								}
+								ui.Text(c, wExpr).FontSize(11).Bold().TextColor(p.Accent).Shrink(0)
+								valText := wVar.Value
+								valCol := p.Text
+								if wVar.Type == "error" || strings.HasPrefix(valText, "<error:") {
+									valCol = p.Error
+								} else if valText == "" {
+									valText = a.tr("(暂停时求值)", "(not evaluated)")
+									valCol = p.TextDim
+								}
+								ui.Text(c, valText).FontSize(11).TextColor(valCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+								if row.Hovered() {
+									if wincIconBtn(c, p, wKey+"-edit", theme.IconCode, 18, false, false, a.tr("编辑表达式 (Edit)", "Edit Expression")) {
+										actionClicked = true
+										a.dbgWatchEditActive = true
+										a.dbgWatchEditIdx = wIdx
+										a.dbgWatchEditInput = wExpr
+									}
+									if wincIconBtn(c, p, wKey+"-view", theme.IconMax, 18, false, false, a.tr("查看完整值", "View Full Value")) {
+										actionClicked = true
+										a.openDebugVarInspector(wVar)
+									}
+									if wincIconBtn(c, p, wKey+"-copy", theme.IconCopy, 18, false, false, a.tr("复制值", "Copy Value")) {
+										actionClicked = true
+										a.copyDebugVarValue(c, wVar, false)
+									}
+									if wincIconBtn(c, p, wKey+"-rm", theme.IconClose, 18, false, false, a.tr("移除 Watch", "Remove Watch")) {
+										actionClicked = true
+										a.dbgWatchEditActive = false
+										a.dbgWatchEditInput = ""
+										a.removeDebugWatch(wIdx)
+									}
+								}
+								if wVar.Type != "" && wVar.Type != "error" {
+									ui.Text(c, wVar.Type).FontSize(10).TextColor(p.TextDim).Shrink(0)
+								}
+							})
+							row.ContextMenu(func(m *ui.Menu) {
+								if m.Item(a.tr("编辑表达式 (Edit)", "Edit Expression")).Chosen() {
+									a.dbgWatchEditActive = true
+									a.dbgWatchEditIdx = wIdx
+									a.dbgWatchEditInput = wExpr
+								}
+								if m.Item(a.tr("查看完整值", "View Full Value")).Chosen() {
+									a.openDebugVarInspector(wVar)
+								}
+								if m.Item(a.tr("复制值", "Copy Value")).Chosen() {
+									a.copyDebugVarValue(c, wVar, false)
+								}
+								m.Separator()
+								if m.Item(a.tr("移除 Watch", "Remove Watch")).Chosen() {
+									a.dbgWatchEditActive = false
+									a.dbgWatchEditInput = ""
+									a.removeDebugWatch(wIdx)
+								}
+							})
+							if !actionClicked && row.DoubleClicked() {
+								a.openDebugVarInspector(wVar)
+							} else if !actionClicked && row.Clicked() {
+								if expandable {
+									a.toggleExpandDebugVar(wVarPath, wVar.Ref)
+								}
+							}
+							if expanded {
+								children, loaded := a.varChildren[wVar.Ref]
+								if !loaded {
+									ui.Text(c, "…").FontSize(10.5).TextColor(p.TextDim).Padding(1, 4, 1, 20)
+								} else if len(children) == 0 {
+									ui.Text(c, a.tr("(空)", "(empty)")).FontSize(10.5).TextColor(p.TextDim).Padding(1, 4, 1, 20)
+								} else {
+									childPaths := siblingVarPaths(wVarPath, children)
+									for ci, ch := range children {
+										drawVar(ch, 1, fmt.Sprintf("%s.%d", wKey, ci), childPaths[ci])
+									}
+								}
+							}
+						}
+					})
+				})
+			}
+
 			ui.Row(c).Height(26).Padding(0, 10).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.Textf(c, "Variables & Return Values (%d)", len(dbg.Variables)).FontSize(11).Bold().TextColor(p.TextMuted)
@@ -1826,112 +2193,10 @@ func (a *App) debugDebuggerView(c *ui.Context, p theme.Palette, dbg *dap.Snapsho
 							FontSize(11).TextColor(p.TextDim).Padding(8, 6)
 						return
 					}
-					var drawVar func(v dap.Variable, depth int, keyPrefix string)
-					drawVar = func(v dap.Variable, depth int, keyPrefix string) {
-						curVar := v
-						isRet := strings.HasPrefix(curVar.Name, "~r")
-						expandable := curVar.Ref > 0
-						expanded := expandable && a.expandedVars[curVar.Ref]
-						indent := float32(4 + depth*14)
-						row := ui.Row(c.Key(keyPrefix)).Padding(2, 4, 2, indent).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow)
-						if row.Hovered() {
-							row.Background(p.Hover)
-						}
-						actionClicked := false
-						row.Children(func() {
-							if expandable {
-								chev := theme.IconChevR
-								if expanded {
-									chev = theme.IconChevD
-								}
-								theme.DrawIcon(c, chev, 9, p.TextDim)
-							} else {
-								ui.Box(c).Width(9)
-							}
-							nameCol := p.Accent
-							if isRet {
-								nameCol = p.Success
-								ui.Text(c, "↩").FontSize(10.5).Bold().TextColor(p.Success)
-							}
-							ui.Text(c, curVar.Name).FontSize(11).Bold().TextColor(nameCol).Shrink(0)
-							ui.Text(c, curVar.Value).FontSize(11).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-							if row.Hovered() {
-								if wincIconBtn(c, p, keyPrefix+"-view", theme.IconMax, 18, false, false, a.tr("查看完整值", "View Full Value")) {
-									actionClicked = true
-									a.openDebugVarInspector(curVar)
-								}
-								if wincIconBtn(c, p, keyPrefix+"-copy", theme.IconCopy, 18, false, false, a.tr("复制值", "Copy Value")) {
-									actionClicked = true
-									a.copyDebugVarValue(c, curVar, false)
-								}
-							}
-							if curVar.Type != "" {
-								ui.Text(c, curVar.Type).FontSize(10).TextColor(p.TextDim).Shrink(0)
-							}
-						})
-						row.ContextMenu(func(m *ui.Menu) {
-							if m.Item(a.tr("查看完整值", "View Full Value")).Chosen() {
-								a.openDebugVarInspector(curVar)
-							}
-							if m.Item(a.tr("复制值", "Copy Value")).Chosen() {
-								a.copyDebugVarValue(c, curVar, false)
-							}
-							if _, uErr := strconv.Unquote(curVar.Value); uErr == nil || strings.HasPrefix(strings.TrimSpace(curVar.Value), `"`) {
-								if m.Item(a.tr("复制纯文本值", "Copy Unquoted Text")).Chosen() {
-									a.copyDebugVarValue(c, curVar, true)
-								}
-							}
-							m.Separator()
-							expr := strings.TrimSpace(curVar.EvaluateName)
-							if expr == "" {
-								expr = curVar.Name
-							}
-							if m.Item(a.tr("复制表达式", "Copy Expression")).Chosen() {
-								c.WriteClipboard(expr)
-								a.notifyToast(a.tr("已复制表达式", "Copied Expression"), expr, "info")
-							}
-							if m.Item(a.tr("复制 Name = Value", "Copy Name = Value")).Chosen() {
-								c.WriteClipboard(curVar.Name + " = " + curVar.Value)
-								a.notifyToast(a.tr("已复制", "Copied"), curVar.Name, "info")
-							}
-						})
-						if !actionClicked && row.Clicked() {
-							if expandable {
-								ref := curVar.Ref
-								if a.expandedVars[ref] {
-									delete(a.expandedVars, ref)
-								} else {
-									a.expandedVars[ref] = true
-									if _, loaded := a.varChildren[ref]; !loaded {
-										go func() {
-											ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-											defer cancel()
-											children, err := a.eng.DebugExpandVariable(ctx, ref)
-											a.postUI(func() {
-												if err == nil {
-													a.varChildren[ref] = children
-												}
-											})
-										}()
-									}
-								}
-							} else {
-								a.openDebugVarInspector(curVar)
-							}
-						}
-						if expanded && depth < 10 {
-							children := a.varChildren[curVar.Ref]
-							if len(children) == 0 {
-								ui.Text(c, "…").FontSize(10.5).TextColor(p.TextDim).Padding(1, 4, 1, indent+16)
-							} else {
-								for ci, ch := range children {
-									drawVar(ch, depth+1, fmt.Sprintf("%s.%d", keyPrefix, ci))
-								}
-							}
-						}
-					}
+					varScopePrefix := "var:" + escapeVarPathSeg(activeDebugFrameName(dbg, a.selectedFrameID))
+					rootPaths := siblingVarPaths(varScopePrefix, dbg.Variables)
 					for i, v := range dbg.Variables {
-						drawVar(v, 0, fmt.Sprintf("var-%d-%s", i, v.Name))
+						drawVar(v, 0, fmt.Sprintf("var-%d-%s", i, v.Name), rootPaths[i])
 					}
 				})
 			})
@@ -1977,7 +2242,7 @@ func (a *App) debugToolbarView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot
 					target = dbg.Mode
 				}
 			}
-			ui.Text(c, target).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+			ui.Text(c, target).FontSize(11).TextColor(p.TextMuted).MaxWidth(160).SingleLine().Ellipsis("…")
 		}
 
 		// IDEA/GoLand-style sub-tabs: Debugger | Console + Split toggle (active/paused/exited)
@@ -2023,6 +2288,80 @@ func (a *App) debugToolbarView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot
 		}
 		if wincPillBtn(c, p, "dbg-tb-bps", bpLbl, false) {
 			a.openBreakpointsModal()
+		}
+
+		// Quick Mute All Breakpoints toggle pill
+		muted := a.eng != nil && a.eng.BreakpointsMuted()
+		muteTip := a.tr("静音全部断点（调试时临时跳过所有断点）", "Mute all breakpoints temporarily")
+		if muted {
+			muteTip = a.tr("断点已全局静音（点击取消静音）", "All breakpoints are muted (click to unmute)")
+		}
+		muteBtn := ui.Row(c.Key("dbg-tb-mute-bps")).Height(24).Padding(0, 8).Gap(5).Center().
+			Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
+			Label(a.tr("静音断点", "Mute BPs")).Tooltip(muteTip)
+		if muted {
+			muteBtn.Background(p.Warning.Alpha(0.20)).BorderWidth(1).BorderColor(p.Warning.Alpha(0.75))
+			if muteBtn.Hovered() {
+				muteBtn.Background(p.Warning.Alpha(0.28))
+			}
+		} else {
+			muteBtn.Background(p.Hover).BorderWidth(1).BorderColor(p.Border)
+			if muteBtn.Hovered() {
+				muteBtn.Background(p.CurrentFile)
+			}
+		}
+		muteBtn.Children(func() {
+			if muted {
+				ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(p.Warning)
+				ui.Text(c, a.tr("静音断点", "Mute BPs")).FontSize(11).Bold().TextColor(p.Warning)
+			} else {
+				ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(ui.Transparent).
+					BorderWidth(1.2).BorderColor(p.TextMuted)
+				ui.Text(c, a.tr("静音断点", "Mute BPs")).FontSize(11).TextColor(p.TextMuted)
+			}
+		})
+		if muteBtn.Clicked() {
+			a.toggleBreakpointsMuted()
+		}
+
+		// Compact "运行时协程" (Show/Hide Go runtime/system goroutines) toggle pill
+		sysTip := a.tr("默认隐藏 Go 运行时协程（点击显示并用于下次启动）", "Runtime goroutines hidden by default (click to show)")
+		if a.dbgShowSystemGoroutines {
+			sysTip = a.tr("正在显示 Go 运行时协程（点击隐藏并用于下次启动）", "Showing runtime goroutines (click to hide)")
+		}
+		sysBtn := ui.Row(c.Key("dbg-tb-sys-gor")).Height(24).Padding(0, 8).Gap(5).Center().
+			Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
+			Label(a.tr("运行时协程", "Runtime Gs")).Tooltip(sysTip)
+		if a.dbgShowSystemGoroutines {
+			sysBtn.Background(p.Accent.Alpha(0.18)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.75))
+			if sysBtn.Hovered() {
+				sysBtn.Background(p.Accent.Alpha(0.26))
+			}
+		} else {
+			sysBtn.Background(p.Hover).BorderWidth(1).BorderColor(p.Border)
+			if sysBtn.Hovered() {
+				sysBtn.Background(p.CurrentFile)
+			}
+		}
+		sysBtn.Children(func() {
+			if a.dbgShowSystemGoroutines {
+				ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(p.Accent)
+				ui.Text(c, a.tr("运行时协程", "Runtime Gs")).FontSize(11).Bold().TextColor(p.Accent)
+			} else {
+				ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(ui.Transparent).
+					BorderWidth(1.2).BorderColor(p.TextMuted)
+				ui.Text(c, a.tr("运行时协程", "Runtime Gs")).FontSize(11).TextColor(p.TextMuted)
+			}
+		})
+		if sysBtn.Clicked() {
+			a.dbgShowSystemGoroutines = !a.dbgShowSystemGoroutines
+		}
+
+		// Active debug session Goroutine Dump export button
+		if state == "paused" || state == "running" {
+			if wincPillBtn(c, p, "dbg-tb-dump", a.tr("导出 Dump", "Goroutine Dump"), false) {
+				a.openGoroutineDump()
+			}
 		}
 
 		switch state {
@@ -2075,6 +2414,12 @@ func (a *App) debugToolbarView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot
 					a.launchDebugConfig(a.lastDebugLabel, cfgCopy)
 				}
 			}
+			if wincPillBtn(c, p, "dbg-tb-proc-ex", a.tr("选择进程", "Attach Process"), false) {
+				a.openProcessPickerModal()
+			}
+			if wincPillBtn(c, p, "dbg-tb-remote-ex", a.tr("远端 Delve", "Remote Delve"), false) {
+				a.openRemoteAttachModal()
+			}
 			if wincPillBtn(c, p, "dbg-tb-cfg", a.tr("运行配置…", "Run Configs…"), false) {
 				a.openRunConfigModal(nil)
 			}
@@ -2082,6 +2427,12 @@ func (a *App) debugToolbarView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot
 				a.eng.DebugClear()
 			}
 		default:
+			if wincPillBtn(c, p, "dbg-tb-proc-idle", a.tr("选择进程", "Attach Process"), false) {
+				a.openProcessPickerModal()
+			}
+			if wincPillBtn(c, p, "dbg-tb-remote-idle", a.tr("远端 Delve", "Remote Delve"), false) {
+				a.openRemoteAttachModal()
+			}
 			if wincPillBtn(c, p, "dbg-tb-cfg-idle", a.tr("运行与调试配置…", "Run / Debug Configs…"), false) {
 				a.openRunConfigModal(nil)
 			}
@@ -2143,8 +2494,15 @@ func (a *App) debugIdleView(c *ui.Context, p theme.Palette) {
 				}
 			})
 
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Padding(2, 0, 0, 0).Children(func() {
-				pidInp := ui.TextInput(c, &a.attachPIDInput).Width(140).Placeholder("Attach PID...")
+			ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Padding(2, 0, 0, 0).Children(func() {
+				if wincPillBtn(c, p, "dbg-idle-pick-proc", a.tr("选择进程", "Attach Process"), false) {
+					a.openProcessPickerModal()
+				}
+				if wincPillBtn(c, p, "dbg-idle-remote", a.tr("远端 Delve", "Remote Delve"), false) {
+					a.openRemoteAttachModal()
+				}
+				wincSep(c, p)
+				pidInp := ui.TextInput(c.Key("dbg-idle-pid-input"), &a.attachPIDInput).Width(130).Placeholder("Attach PID...")
 				if (wincPillBtn(c, p, "dbg-attach-pid", a.tr("Attach 进程", "Attach PID"), false) || pidInp.Submitted()) && strings.TrimSpace(a.attachPIDInput) != "" {
 					if pid, err := strconv.Atoi(strings.TrimSpace(a.attachPIDInput)); err == nil && pid > 0 {
 						a.attachDebugPID(pid)
@@ -2164,7 +2522,11 @@ func (a *App) debugStartingView(c *ui.Context, p theme.Palette, dbg *dap.Snapsho
 			loading.Arc(c, loading.Options{Size: 16, Color: p.Accent})
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
 				title := a.tr("正在编译并启动 Delve 调试器...", "Building & launching Delve debugger...")
-				if dbg != nil && dbg.Program != "" {
+				if dbg != nil && dbg.Mode == "remote" {
+					title = a.tr("正在连接远端 Delve 调试器...", "Connecting to remote Delve...")
+				} else if dbg != nil && dbg.Mode == "attach" {
+					title = a.tr("正在附加 Delve 到本地进程...", "Attaching Delve to local process...")
+				} else if dbg != nil && dbg.Program != "" {
 					title = fmt.Sprintf(a.tr("正在编译并启动 %s (%s)...", "Building & launching %s (%s)..."), dbg.Program, dbg.Mode)
 				}
 				ui.Text(c, title).FontSize(12).Bold().TextColor(p.Text)
@@ -2591,17 +2953,27 @@ func (a *App) launchDebugPackage(mode, pkg string) {
 	if pkg == "" {
 		pkg = "."
 	}
+	hideSys := !a.dbgShowSystemGoroutines
 	a.launchDebugConfig(pkg, dap.LaunchConfig{
-		Mode:    mode,
-		Program: pkg,
+		Mode:                 mode,
+		Program:              pkg,
+		HideSystemGoroutines: &hideSys,
 	})
 }
 
 func (a *App) attachDebugPID(pid int) {
+	hideSys := !a.dbgShowSystemGoroutines
 	a.launchDebugConfig(fmt.Sprintf("PID %d", pid), dap.LaunchConfig{
-		Mode:      "attach",
-		ProcessID: pid,
+		Mode:                 "attach",
+		ProcessID:            pid,
+		HideSystemGoroutines: &hideSys,
 	})
+}
+
+func (a *App) attachLocalProcess(pid int) {
+	a.attachPIDInput = fmt.Sprintf("%d", pid)
+	a.procPickerOpen = false
+	a.attachDebugPID(pid)
 }
 
 // launchDebugConfig is the unified debug launcher used by the Debug panel,
@@ -2610,23 +2982,37 @@ func (a *App) launchDebugConfig(label string, cfg dap.LaunchConfig) {
 	if cfg.Mode == "" {
 		cfg.Mode = "debug"
 	}
-	if cfg.Mode != "attach" && cfg.ProcessID <= 0 && strings.TrimSpace(cfg.Program) == "" {
+	if cfg.Mode != "attach" && cfg.Mode != "remote" && cfg.ProcessID <= 0 && strings.TrimSpace(cfg.Program) == "" {
 		cfg.Program = "."
 	}
+	if cfg.HideSystemGoroutines == nil {
+		hideSys := !a.dbgShowSystemGoroutines
+		cfg.HideSystemGoroutines = &hideSys
+	}
 	if label == "" {
-		label = cfg.Program
+		if cfg.Mode == "remote" && strings.TrimSpace(cfg.RemoteAddr) != "" {
+			label = strings.TrimSpace(cfg.RemoteAddr)
+		} else {
+			label = cfg.Program
+		}
 	}
 	cfgCopy := cfg
 	a.lastDebugCfg = &cfgCopy
 	a.lastDebugLabel = label
 	a.selectedFrameID = 0
 	a.selectedGoroutineID = 0
-	a.expandedVars = make(map[int]bool)
-	a.varChildren = make(map[int][]dap.Variable)
+	a.resetDebugVarCache(true)
 	a.evalOutput = ""
 	a.showBottom = true
 	a.bottomTab = bottomDebug
-	a.statusMsg = fmt.Sprintf(a.tr("正在编译并启动 Delve (%s)...", "Launching Delve (%s)..."), label)
+	switch cfg.Mode {
+	case "remote":
+		a.statusMsg = fmt.Sprintf(a.tr("正在连接远端 Delve (%s)...", "Connecting to remote Delve (%s)..."), label)
+	case "attach":
+		a.statusMsg = fmt.Sprintf(a.tr("正在附加 Delve 到 %s...", "Attaching Delve to %s..."), label)
+	default:
+		a.statusMsg = fmt.Sprintf(a.tr("正在编译并启动 Delve (%s)...", "Launching Delve (%s)..."), label)
+	}
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -2659,8 +3045,8 @@ func (a *App) launchDebugConfig(label string, cfg dap.LaunchConfig) {
 
 func (a *App) controlDebug(action string) {
 	a.selectedFrameID = 0
-	a.expandedVars = make(map[int]bool)
-	a.varChildren = make(map[int][]dap.Variable)
+	a.resetDebugVarCache(action == "stop")
+	a.clearDebugVarEdit()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -2726,8 +3112,7 @@ func (a *App) smartStepModal(c *ui.Context, p theme.Palette) {
 				if row.Clicked() {
 					a.smartStepOpen = false
 					a.selectedFrameID = 0
-					a.expandedVars = make(map[int]bool)
-					a.varChildren = make(map[int][]dap.Variable)
+					a.resetDebugVarCache(false)
 					go func() {
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer cancel()
@@ -2737,6 +3122,1032 @@ func (a *App) smartStepModal(c *ui.Context, p theme.Palette) {
 			}
 		})
 	})
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
+}
+
+func isSystemGoroutine(g dap.Goroutine) bool {
+	return g.IsSystem || dap.IsRuntimeGoroutine(g.Name)
+}
+
+func filterGoroutines(all []dap.Goroutine, showSystem bool, query string) ([]dap.Goroutine, int) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	out := make([]dap.Goroutine, 0, len(all))
+	hiddenSys := 0
+	for _, g := range all {
+		if !showSystem && isSystemGoroutine(g) {
+			hiddenSys++
+			continue
+		}
+		if q != "" {
+			idTag := fmt.Sprintf("g%d", g.ID)
+			idNum := strconv.Itoa(g.ID)
+			if !strings.Contains(idTag, q) &&
+				!strings.Contains(idNum, q) &&
+				!strings.Contains(strings.ToLower(g.Name), q) &&
+				!strings.Contains(strings.ToLower(g.Location), q) {
+				continue
+			}
+		}
+		out = append(out, g)
+	}
+	return out, hiddenSys
+}
+
+func normalizeGoroutineFuncName(name string) string {
+	s := strings.TrimSpace(name)
+	s = strings.TrimPrefix(s, "* ")
+	s = strings.TrimSpace(s)
+	for _, pref := range []string{"Goroutine ", "Thread "} {
+		if strings.HasPrefix(s, pref) {
+			rest := strings.TrimSpace(s[len(pref):])
+			if idx := strings.IndexAny(rest, " \t:-"); idx > 0 {
+				if _, err := strconv.Atoi(rest[:idx]); err == nil {
+					s = strings.TrimSpace(strings.TrimLeft(rest[idx:], " \t:-"))
+				}
+			} else if _, err := strconv.Atoi(rest); err == nil {
+				s = ""
+			}
+		}
+	}
+	// Strip trailing parenthesized source location like "(at file.go:42)" or "(file.go:42)".
+	if open := strings.LastIndexByte(s, '('); open > 0 && strings.HasSuffix(s, ")") {
+		inside := strings.TrimSpace(s[open+1 : len(s)-1])
+		inside = strings.TrimPrefix(inside, "at ")
+		if colon := strings.LastIndexByte(inside, ':'); colon > 0 && colon < len(inside)-1 {
+			if _, err := strconv.Atoi(inside[colon+1:]); err == nil {
+				s = strings.TrimSpace(s[:open])
+			}
+		}
+	}
+	return s
+}
+
+func goroutineGroupKey(g dap.Goroutine) string {
+	if fn := normalizeGoroutineFuncName(g.Name); fn != "" {
+		return fn
+	}
+	if loc := strings.TrimSpace(g.Location); loc != "" {
+		return loc
+	}
+	return "<unknown>"
+}
+
+type goroutineGroup struct {
+	Key   string
+	Items []dap.Goroutine
+}
+
+func groupGoroutines(items []dap.Goroutine) []goroutineGroup {
+	if len(items) == 0 {
+		return nil
+	}
+	indexByKey := make(map[string]int, len(items))
+	groups := make([]goroutineGroup, 0, len(items))
+	for _, g := range items {
+		k := goroutineGroupKey(g)
+		if idx, ok := indexByKey[k]; ok {
+			groups[idx].Items = append(groups[idx].Items, g)
+		} else {
+			indexByKey[k] = len(groups)
+			groups = append(groups, goroutineGroup{Key: k, Items: []dap.Goroutine{g}})
+		}
+	}
+	sort.SliceStable(groups, func(i, j int) bool {
+		return len(groups[i].Items) > len(groups[j].Items)
+	})
+	return groups
+}
+
+func (a *App) selectDebugGoroutine(g dap.Goroutine) {
+	gid := g.ID
+	gname := g.Name
+	a.selectedGoroutineID = gid
+	a.selectedFrameID = 0
+	a.resetDebugVarCache(false)
+	a.clearDebugVarEdit()
+	a.statusMsg = fmt.Sprintf(a.tr("正在切换至 Goroutine #%d (%s)...", "Switching to Goroutine #%d (%s)..."), gid, gname)
+	if a.eng == nil {
+		return
+	}
+	eng := a.eng
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := eng.DebugSelectThread(ctx, gid)
+		a.postUI(func() {
+			if err != nil {
+				a.statusMsg = a.tr("切换 Goroutine 失败: ", "Switch Goroutine failed: ") + err.Error()
+			} else {
+				a.statusMsg = fmt.Sprintf(a.tr("已聚焦 Goroutine #%d (%s)", "Focused Goroutine #%d (%s)"), gid, gname)
+			}
+		})
+	}()
+}
+
+func (a *App) renderGoroutineChip(c *ui.Context, p theme.Palette, dbg *dap.Snapshot, g dap.Goroutine, compactLabel bool) {
+	active := g.ID == dbg.StoppedThreadID || (a.selectedGoroutineID != 0 && g.ID == a.selectedGoroutineID)
+	sys := isSystemGoroutine(g)
+	chip := ui.Row(c.Key(fmt.Sprintf("gor-%d", g.ID))).Height(20).Padding(0, 6).
+		AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer)
+	tip := fmt.Sprintf("G%d", g.ID)
+	if g.Name != "" {
+		tip += " · " + g.Name
+	}
+	if g.Location != "" && !strings.Contains(g.Name, g.Location) {
+		tip += " (" + g.Location + ")"
+	}
+	chip.Tooltip(tip)
+	if active {
+		chip.Background(p.Selected)
+	} else if chip.Hovered() {
+		chip.Background(p.Hover)
+	} else if compactLabel {
+		chip.Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border.Alpha(0.75))
+	} else {
+		chip.Background(p.CardBg)
+	}
+	chip.Children(func() {
+		lbl := fmt.Sprintf("G%d", g.ID)
+		if !compactLabel && g.Name != "" {
+			lbl = fmt.Sprintf("G%d · %s", g.ID, truncateRunes(g.Name, 20))
+		}
+		txt := ui.Text(c, lbl).FontSize(10).SingleLine()
+		if active {
+			txt.Bold().TextColor(p.Accent)
+		} else if sys {
+			txt.TextColor(p.TextDim)
+		} else {
+			txt.TextColor(p.TextMuted)
+		}
+	})
+	if chip.Clicked() {
+		a.selectDebugGoroutine(g)
+	}
+}
+
+func filterDebugProcesses(items []dap.ProcessInfo, query string) []dap.ProcessInfo {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return items
+	}
+	out := make([]dap.ProcessInfo, 0, len(items))
+	for _, proc := range items {
+		if strings.Contains(strconv.Itoa(proc.PID), q) ||
+			strings.Contains(strings.ToLower(proc.Name), q) ||
+			strings.Contains(strings.ToLower(proc.Cmdline), q) {
+			out = append(out, proc)
+		}
+	}
+	return out
+}
+
+func (a *App) openProcessPickerModal() {
+	a.procPickerOpen = true
+	a.procPickerQuery = ""
+	a.procPickerErr = ""
+	a.procPickerSelIdx = 0
+	a.refreshProcessPicker()
+}
+
+func (a *App) refreshProcessPicker() {
+	if a.eng == nil {
+		a.procPickerLoading = false
+		return
+	}
+	a.procPickerLoading = true
+	a.procPickerErr = ""
+	eng := a.eng
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		items, err := eng.DiscoverDebugProcesses(ctx)
+		a.postUI(func() {
+			a.procPickerLoading = false
+			if err != nil {
+				a.procPickerErr = err.Error()
+				return
+			}
+			a.procPickerItems = items
+			a.procPickerErr = ""
+			if a.procPickerSelIdx >= len(items) {
+				a.procPickerSelIdx = 0
+			}
+		})
+	}()
+}
+
+func (a *App) processPickerModal(c *ui.Context, p theme.Palette) {
+	if !a.procPickerOpen {
+		return
+	}
+	filtered := filterDebugProcesses(a.procPickerItems, a.procPickerQuery)
+	if len(filtered) == 0 {
+		a.procPickerSelIdx = 0
+	} else if a.procPickerSelIdx < 0 || a.procPickerSelIdx >= len(filtered) {
+		a.procPickerSelIdx = 0
+	}
+
+	wincDialog(c, p, &a.procPickerOpen, 640, 460, true, func() {
+		ui.Column(c).Fill().Children(func() {
+			// Header
+			ui.Row(c).Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				theme.DrawIcon(c, theme.IconDebug, 13, p.Accent)
+				ui.Text(c, a.tr("选择本地进程附加调试 (Attach Process)", "Attach to Local Process")).
+					FontSize(13).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				ui.Row(c).Height(18).Padding(0, 6).Center().Radius(9).Background(p.GroupBg).
+					BorderWidth(1).BorderColor(p.Border).Shrink(0).Children(func() {
+					ui.Textf(c, "%d", len(filtered)).FontSize(10.5).Bold().TextColor(p.TextMuted).FontFeatures("tnum")
+				})
+				if wincIconBtn(c, p, "proc-picker-close", theme.IconClose, 22, false, false, a.tr("关闭", "Close")) {
+					a.procPickerOpen = false
+				}
+			})
+
+			// Search bar + Refresh
+			ui.Row(c).Height(40).Padding(0, 12).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				sf := ui.SearchField(c.Key("proc-picker-search"), &a.procPickerQuery).Grow(1).AutoFocus().
+					Placeholder(a.tr("按 PID、进程名或命令行筛选...", "Filter by PID, process name, or cmdline..."))
+				if sf.Submitted() && len(filtered) > 0 {
+					a.attachLocalProcess(filtered[a.procPickerSelIdx].PID)
+					return
+				}
+				if a.procPickerLoading {
+					loading.Arc(c, loading.Options{Size: 12, Color: p.Accent})
+				}
+				if wincPillBtn(c, p, "proc-picker-refresh", a.tr("刷新", "Refresh"), false) {
+					a.refreshProcessPicker()
+				}
+			})
+
+			// Process list
+			ui.Scroll(c.Key("proc-picker-scroll")).Grow(1).FillWidth().Background(p.CardBg).Children(func() {
+				ui.Column(c).FillWidth().Padding(8, 10).Gap(4).Children(func() {
+					if a.procPickerLoading && len(a.procPickerItems) == 0 {
+						ui.Column(c).FillWidth().Center().Padding(36, 12).Gap(8).Children(func() {
+							loading.Arc(c, loading.Options{Size: 18, Color: p.Accent})
+							ui.Text(c, a.tr("正在扫描本地进程…", "Discovering local processes…")).FontSize(12).TextColor(p.TextMuted)
+						})
+						return
+					}
+					if a.procPickerErr != "" && len(filtered) == 0 {
+						ui.Column(c).FillWidth().Center().Padding(28, 12).Gap(8).Children(func() {
+							theme.DrawIcon(c, theme.IconAlert, 16, p.Error)
+							ui.Text(c, a.procPickerErr).FontSize(11.5).TextColor(p.Error)
+							if wincPillBtn(c, p, "proc-picker-retry", a.tr("重试", "Retry"), false) {
+								a.refreshProcessPicker()
+							}
+						})
+						return
+					}
+					if len(filtered) == 0 {
+						ui.Column(c).FillWidth().Center().Padding(32, 12).Gap(6).Children(func() {
+							ui.Text(c, a.tr("未找到匹配的运行中进程", "No matching running processes")).FontSize(12).TextColor(p.TextMuted)
+						})
+						return
+					}
+
+					for i, item := range filtered {
+						idx := i
+						proc := item
+						sel := idx == a.procPickerSelIdx
+						row := ui.Row(c.Key(fmt.Sprintf("proc-row-%d", proc.PID))).FillWidth().
+							Padding(6, 10).Gap(10).AlignItems(ui.Center).Radius(theme.RadiusRow).
+							Cursor(ui.CursorPointer)
+						if sel {
+							row.Background(p.Selected)
+						} else if row.Hovered() {
+							row.Background(p.Hover)
+						} else {
+							row.Background(p.GroupBg.Alpha(0.55))
+						}
+						attachBtnClicked := false
+						row.Children(func() {
+							ui.Textf(c, "%d", proc.PID).Width(56).Shrink(0).FontSize(11.5).Bold().
+								FontFeatures("tnum").TextColor(p.Accent).SingleLine()
+
+							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+									ui.Text(c, proc.Name).FontSize(12).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+									if proc.InWorkspace {
+										ui.Row(c).Height(16).Padding(0, 5).Center().Radius(4).Shrink(0).
+											Background(p.Accent.Alpha(0.16)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.45)).Children(func() {
+											ui.Text(c, "Workspace").FontSize(9.5).Bold().TextColor(p.Accent).SingleLine()
+										})
+									}
+									if proc.IsGo {
+										ui.Row(c).Height(16).Padding(0, 5).Center().Radius(4).Shrink(0).
+											Background(p.Success.Alpha(0.16)).BorderWidth(1).BorderColor(p.Success.Alpha(0.45)).Children(func() {
+											ui.Text(c, "Go").FontSize(9.5).Bold().TextColor(p.Success).SingleLine()
+										})
+									}
+								})
+								if cmd := strings.TrimSpace(proc.Cmdline); cmd != "" {
+									ui.Text(c, truncateRunes(cmd, 140)).FontSize(10.5).TextColor(p.TextDim).
+										SingleLine().Ellipsis("…")
+								}
+							})
+
+							if wincPillBtn(c, p, fmt.Sprintf("proc-attach-%d", proc.PID), "Attach PID", sel) {
+								attachBtnClicked = true
+							}
+						})
+						if attachBtnClicked || row.Clicked() {
+							a.procPickerSelIdx = idx
+							a.attachLocalProcess(proc.PID)
+							return
+						}
+					}
+				})
+			})
+
+			// Footer: manual PID fallback + cancel
+			ui.Row(c).Height(48).Padding(0, 12).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+				ui.Text(c, a.tr("手动 PID:", "Manual PID:")).FontSize(11).TextColor(p.TextMuted).Shrink(0)
+				pidInp := ui.TextInput(c.Key("proc-picker-manual-pid"), &a.attachPIDInput).
+					Width(120).Height(26).Placeholder("PID...")
+				manualAttach := wincPillBtn(c, p, "proc-picker-manual-btn", a.tr("手动 Attach", "Manual Attach"), false)
+				if (manualAttach || pidInp.Submitted()) && strings.TrimSpace(a.attachPIDInput) != "" {
+					if pid, err := strconv.Atoi(strings.TrimSpace(a.attachPIDInput)); err == nil && pid > 0 {
+						a.attachLocalProcess(pid)
+						return
+					}
+					a.notifyToast(a.tr("无效 PID", "Invalid PID"), a.tr("请输入有效的数字进程 ID", "Please enter a valid numeric process ID"), "warning")
+				}
+				ui.Box(c).Grow(1)
+				if wincPillBtn(c, p, "proc-picker-cancel", a.tr("取消", "Cancel"), false) {
+					a.procPickerOpen = false
+				}
+			})
+		})
+	})
+}
+
+func canonicalRemoteAttachRootDir(rootDir string) string {
+	rootDir = strings.TrimSpace(rootDir)
+	if rootDir == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(rootDir); err == nil && strings.TrimSpace(resolved) != "" {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(rootDir)
+}
+
+func (a *App) openRemoteAttachModal() {
+	a.remoteAttachOpen = true
+	if strings.TrimSpace(a.remoteAttachAddr) == "" {
+		a.remoteAttachAddr = "127.0.0.1:2345"
+	}
+	if strings.TrimSpace(a.remoteAttachSubPaths) == "" && a.eng != nil {
+		if root := canonicalRemoteAttachRootDir(a.eng.RootDir()); root != "" {
+			a.remoteAttachSubPaths = root + "=/app"
+		}
+	}
+}
+
+func (a *App) saveRemoteAttachAsRunConfig() (config.RunConfig, bool) {
+	addr := strings.TrimSpace(a.remoteAttachAddr)
+	if addr == "" {
+		a.notifyToast(a.tr("缺少远端地址", "Missing Remote Addr"), a.tr("请输入 host:port（如 127.0.0.1:2345）", "Please enter host:port (e.g. 127.0.0.1:2345)"), "warning")
+		return config.RunConfig{}, false
+	}
+	taken := make(map[string]bool, len(a.runConfigs.Configs))
+	for _, rc := range a.runConfigs.Configs {
+		taken[rc.Name] = true
+	}
+	baseName := fmt.Sprintf("Remote Delve (%s)", addr)
+	name := baseName
+	for n := 2; taken[name]; n++ {
+		name = fmt.Sprintf("%s #%d", baseName, n)
+	}
+	hideSys := !a.dbgShowSystemGoroutines
+	rc := config.RunConfig{
+		Name:                 name,
+		Kind:                 "go-remote",
+		Mode:                 "remote",
+		RemoteAddr:           addr,
+		SubstitutePath:       config.ParseSubstitutePaths(a.remoteAttachSubPaths),
+		HideSystemGoroutines: &hideSys,
+	}
+	a.runConfigs.Configs = append(a.runConfigs.Configs, rc)
+	a.runConfigSelIdx = len(a.runConfigs.Configs) - 1
+	a.runConfigs.Active = rc.Name
+	a.runConfigSubPathsKey = ""
+	a.persistRunConfigs()
+	a.notifyToast(a.tr("已保存远端调试配置", "Saved Remote Debug Config"), rc.Name, "success")
+	return rc, true
+}
+
+func (a *App) remoteAttachModal(c *ui.Context, p theme.Palette) {
+	if !a.remoteAttachOpen {
+		return
+	}
+	wincDialog(c, p, &a.remoteAttachOpen, 540, 340, true, func() {
+		ui.Column(c).Fill().Children(func() {
+			// Header
+			ui.Row(c).Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				theme.DrawIcon(c, theme.IconGlobe, 13, p.Accent)
+				ui.Text(c, a.tr("连接远端 Delve 调试器 (Remote Attach)", "Attach to Remote Delve")).
+					FontSize(13).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if wincIconBtn(c, p, "remote-attach-close", theme.IconClose, 22, false, false, a.tr("关闭", "Close")) {
+					a.remoteAttachOpen = false
+				}
+			})
+
+			// Form body
+			var submitted bool
+			ui.Column(c).Grow(1).FillWidth().Padding(14, 16).Gap(10).Children(func() {
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Text(c, a.tr("远端地址 (Remote Addr)", "Remote Addr")).
+						FontSize(11.5).Bold().TextColor(p.TextMuted)
+					addrInp := ui.TextInput(c.Key("remote-attach-addr"), &a.remoteAttachAddr).
+						FillWidth().Height(28).AutoFocus().Placeholder("127.0.0.1:2345")
+					if addrInp.Submitted() {
+						submitted = true
+					}
+				})
+
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Text(c, a.tr("路径映射 (SubstitutePath · local=remote，多条用 ; 分隔)", "SubstitutePath (local=remote, separated by ;)")).
+						FontSize(11.5).Bold().TextColor(p.TextMuted)
+					subInp := ui.TextInput(c.Key("remote-attach-subpaths"), &a.remoteAttachSubPaths).
+						FillWidth().Height(28).Placeholder(a.tr("/本地目录=/app; /本地依赖=/go/pkg/mod", "/local/path=/app; /local/vendor=/go/pkg/mod"))
+					if subInp.Submitted() {
+						submitted = true
+					}
+				})
+
+				ui.Column(c).FillWidth().Padding(8, 10).Gap(3).Radius(theme.RadiusRow).
+					Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+					ui.Text(c, a.tr("在远端主机或容器内使用以下 headless 命令启动 Delve：", "Start headless Delve on the remote host or container:")).
+						FontSize(10.5).TextColor(p.TextMuted)
+					cmdTxt := ui.Text(c, "dlv debug --headless --listen=:2345 --api-version=2 --accept-multiclient").
+						FontSize(10.5).TextColor(p.Accent).Selectable()
+					if a.cfg.FontFamily != "" {
+						cmdTxt.Font(a.cfg.FontFamily)
+					}
+				})
+			})
+
+			// Footer
+			ui.Row(c).Height(48).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+				if wincPillBtn(c, p, "remote-attach-save", a.tr("保存为运行配置", "Save as Run Config"), false) {
+					a.saveRemoteAttachAsRunConfig()
+				}
+				ui.Box(c).Grow(1)
+				if wincPillBtn(c, p, "remote-attach-cancel", a.tr("取消", "Cancel"), false) {
+					a.remoteAttachOpen = false
+				}
+				connectClicked := wincPillBtn(c, p, "remote-attach-connect", a.tr("连接远端 Delve (Attach)", "Attach Remote Delve"), true)
+				if connectClicked || submitted {
+					addr := strings.TrimSpace(a.remoteAttachAddr)
+					if addr == "" {
+						a.notifyToast(a.tr("缺少远端地址", "Missing Remote Addr"), a.tr("请输入 host:port（如 127.0.0.1:2345）", "Please enter host:port (e.g. 127.0.0.1:2345)"), "warning")
+						return
+					}
+					hideSys := !a.dbgShowSystemGoroutines
+					subPaths := toDAPPathMappings(config.ParseSubstitutePaths(a.remoteAttachSubPaths))
+					a.remoteAttachOpen = false
+					a.launchDebugConfig("remote "+addr, dap.LaunchConfig{
+						Mode:                 "remote",
+						RemoteAddr:           addr,
+						SubstitutePath:       subPaths,
+						HideSystemGoroutines: &hideSys,
+					})
+				}
+			})
+		})
+	})
+}
+
+func (a *App) openGoroutineDump() {
+	a.dbgDumpOpen = true
+	a.dbgDumpTitle = fmt.Sprintf(a.tr("Goroutine 堆栈快照 (%s)", "Goroutine Dump (%s)"), time.Now().Format("15:04:05"))
+	a.dbgDumpContent = ""
+	if a.eng == nil {
+		a.dbgDumpLoading = false
+		a.dbgDumpContent = a.tr("当前无可用调试引擎。", "No active debug engine.")
+		return
+	}
+	a.dbgDumpLoading = true
+	eng := a.eng
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		dump, err := eng.DebugDumpGoroutines(ctx)
+		a.postUI(func() {
+			a.dbgDumpLoading = false
+			if err != nil {
+				a.dbgDumpContent = a.tr("导出 Goroutine Dump 失败：\n", "Failed to capture goroutine dump:\n") + err.Error()
+				a.notifyToast(a.tr("导出 Dump 失败", "Goroutine Dump Failed"), err.Error(), "error")
+				return
+			}
+			a.dbgDumpContent = dump
+		})
+	}()
+}
+
+func (a *App) saveGoroutineDumpFile(openInTab bool) {
+	if strings.TrimSpace(a.dbgDumpContent) == "" {
+		return
+	}
+	ts := time.Now().Format("20060102-150405")
+	var targetPath string
+	if openInTab {
+		targetPath = filepath.Join(os.TempDir(), fmt.Sprintf("gode-goroutines-%s.txt", ts))
+	} else if a.eng != nil && strings.TrimSpace(a.eng.RootDir()) != "" {
+		targetPath = filepath.Join(a.eng.RootDir(), fmt.Sprintf("goroutines-%s.txt", ts))
+	} else {
+		targetPath = filepath.Join(os.TempDir(), fmt.Sprintf("goroutines-%s.txt", ts))
+	}
+	if err := os.WriteFile(targetPath, []byte(a.dbgDumpContent), 0o644); err != nil {
+		a.notifyToast(a.tr("保存 Dump 文件失败", "Failed to Save Dump File"), err.Error(), "error")
+		return
+	}
+	if openInTab {
+		a.dbgDumpOpen = false
+		a.openFileTab(targetPath)
+		a.notifyToast(a.tr("已在新标签页打开 Dump", "Opened Dump in Tab"), filepath.Base(targetPath), "info")
+		return
+	}
+	a.requestFilesRefresh()
+	a.notifyToast(a.tr("已保存 Dump 文件", "Saved Dump File"), filepath.Base(targetPath), "success")
+}
+
+func (a *App) goroutineDumpModal(c *ui.Context, p theme.Palette) {
+	if !a.dbgDumpOpen {
+		return
+	}
+	title := strings.TrimSpace(a.dbgDumpTitle)
+	if title == "" {
+		title = a.tr("Goroutine 堆栈快照", "Goroutine Dump")
+	}
+	hasContent := !a.dbgDumpLoading && strings.TrimSpace(a.dbgDumpContent) != ""
+	lineCount := 0
+	if hasContent {
+		lineCount = strings.Count(a.dbgDumpContent, "\n") + 1
+	}
+
+	wincDialog(c, p, &a.dbgDumpOpen, 760, 540, true, func() {
+		ui.Column(c).Fill().Children(func() {
+			// Header
+			ui.Row(c).Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				theme.DrawIcon(c, theme.IconCode, 13, p.Accent)
+				ui.Text(c, title).FontSize(13).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if wincIconBtn(c, p, "dbg-dump-close", theme.IconClose, 22, false, false, a.tr("关闭", "Close")) {
+					a.dbgDumpOpen = false
+				}
+			})
+
+			// Toolbar
+			ui.Row(c).Height(36).Padding(0, 12).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				if a.dbgDumpLoading {
+					loading.Arc(c, loading.Options{Size: 11, Color: p.Accent})
+					ui.Text(c, a.tr("正在抓取全部 Goroutine 调用栈…", "Capturing goroutine stacks…")).
+						FontSize(10.5).TextColor(p.Accent).SingleLine()
+				} else if hasContent {
+					ui.Textf(c, a.tr("%d 行 · %d B", "%d lines · %d B"), lineCount, len(a.dbgDumpContent)).
+						FontSize(10.5).TextColor(p.TextDim).FontFeatures("tnum").SingleLine()
+				} else {
+					ui.Text(c, a.tr("暂无快照内容", "No dump content")).FontSize(10.5).TextColor(p.TextDim).SingleLine()
+				}
+				ui.Box(c).Grow(1)
+				if wincPillBtn(c, p, "dbg-dump-copy", a.tr("复制全部", "Copy All"), false) && hasContent {
+					c.WriteClipboard(a.dbgDumpContent)
+					a.notifyToast(a.tr("已复制全部 Goroutine Dump", "Copied Goroutine Dump"), fmt.Sprintf("%d lines", lineCount), "info")
+				}
+				if wincPillBtn(c, p, "dbg-dump-save", a.tr("保存 Dump 文件", "Save Dump File"), false) && hasContent {
+					a.saveGoroutineDumpFile(false)
+				}
+				if wincPillBtn(c, p, "dbg-dump-open-tab", a.tr("在新标签页打开", "Open in New Tab"), true) && hasContent {
+					a.saveGoroutineDumpFile(true)
+				}
+			})
+
+			// Read-only monospace scroll view
+			fontSize := float32(11.5)
+			if a.cfg.FontSize > 0 {
+				fontSize = max(float32(10.5), min(float32(13.5), a.cfg.FontSize-1))
+			}
+			ui.Scroll(c.Key("dbg-dump-scroll")).Grow(1).FillWidth().Background(p.CardBg).Children(func() {
+				ui.Column(c).FillWidth().Padding(12, 14).Children(func() {
+					if a.dbgDumpLoading {
+						ui.Column(c).FillWidth().Center().Padding(40, 12).Gap(8).Children(func() {
+							loading.Arc(c, loading.Options{Size: 18, Color: p.Accent})
+							ui.Text(c, a.tr("正在从 Delve 获取 Goroutine 堆栈快照…", "Fetching goroutine dump from Delve…")).
+								FontSize(12).TextColor(p.TextMuted)
+						})
+						return
+					}
+					body := a.dbgDumpContent
+					if strings.TrimSpace(body) == "" {
+						ui.Text(c, a.tr("暂无 Goroutine Dump 内容。", "No goroutine dump content.")).
+							FontSize(11.5).TextColor(p.TextDim)
+						return
+					}
+					txt := ui.Text(c.Key("dbg-dump-body"), body).
+						FontSize(fontSize).TextColor(p.Text).Selectable().FillWidth()
+					if a.cfg.FontFamily != "" {
+						txt.Font(a.cfg.FontFamily)
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *App) clearDebugVarEdit() {
+	a.dbgEditVarKey = ""
+	a.dbgEditVarParentRef = 0
+	a.dbgEditVarName = ""
+	a.dbgEditVarInput = ""
+	a.dbgEditVarFocusPending = false
+}
+
+type debugVarTreeState struct {
+	stopKey           string
+	lastRootVarSig    string
+	varGen            uint64
+	expandedPaths     map[string]bool
+	fetchingRefs      map[int]uint64
+	failedRefs        map[int]uint64
+	lastWatchValByRef map[int]string
+}
+
+var (
+	debugVarStateMu sync.Mutex
+	debugVarStates  = make(map[weak.Pointer[App]]*debugVarTreeState)
+
+	debugExpandVariableFunc = func(ctx context.Context, eng *engine.Engine, ref int) ([]dap.Variable, error) {
+		if eng == nil {
+			return nil, nil
+		}
+		return eng.DebugExpandVariable(ctx, ref)
+	}
+	debugPostUIFunc = func(a *App, fn func()) {
+		a.postUI(fn)
+	}
+)
+
+func (a *App) debugVarState() *debugVarTreeState {
+	wp := weak.Make(a)
+	debugVarStateMu.Lock()
+	st, ok := debugVarStates[wp]
+	if !ok {
+		st = &debugVarTreeState{
+			varGen:            1,
+			expandedPaths:     make(map[string]bool),
+			fetchingRefs:      make(map[int]uint64),
+			failedRefs:        make(map[int]uint64),
+			lastWatchValByRef: make(map[int]string),
+		}
+		debugVarStates[wp] = st
+		debugVarStateMu.Unlock()
+		runtime.AddCleanup(a, func(k weak.Pointer[App]) {
+			debugVarStateMu.Lock()
+			delete(debugVarStates, k)
+			debugVarStateMu.Unlock()
+		}, wp)
+		return st
+	}
+	debugVarStateMu.Unlock()
+	return st
+}
+
+func escapeVarPathSeg(seg string) string {
+	seg = strings.ReplaceAll(seg, "%", "%25")
+	seg = strings.ReplaceAll(seg, "/", "%2F")
+	seg = strings.ReplaceAll(seg, "#", "%23")
+	return seg
+}
+
+func siblingVarPaths(parentPath string, vars []dap.Variable) []string {
+	out := make([]string, len(vars))
+	counts := make(map[string]int, len(vars))
+	for i, v := range vars {
+		counts[v.Name]++
+		n := counts[v.Name]
+		seg := escapeVarPathSeg(v.Name)
+		if n > 1 {
+			out[i] = fmt.Sprintf("%s/%s#%d", parentPath, seg, n)
+		} else {
+			out[i] = parentPath + "/" + seg
+		}
+	}
+	return out
+}
+
+func activeDebugFrameName(dbg *dap.Snapshot, selectedFrameID int) string {
+	if dbg == nil || len(dbg.Stack) == 0 {
+		return ""
+	}
+	targetID := dbg.ActiveFrameID
+	if targetID == 0 {
+		targetID = selectedFrameID
+	}
+	if targetID != 0 {
+		for _, f := range dbg.Stack {
+			if f.ID == targetID {
+				return f.Name
+			}
+		}
+	}
+	if dbg.CurrentPath != "" && dbg.CurrentLine > 0 {
+		for _, f := range dbg.Stack {
+			if f.Path == dbg.CurrentPath && f.Line == dbg.CurrentLine {
+				return f.Name
+			}
+		}
+	}
+	return dbg.Stack[0].Name
+}
+
+func debugVarStopKey(dbg *dap.Snapshot, state string) string {
+	if dbg == nil || state != "paused" {
+		return "state:" + state
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "paused|t=%d|f=%d|p=%s|l=%d|r=%s|sn=%d",
+		dbg.StoppedThreadID, dbg.ActiveFrameID, dbg.CurrentPath, dbg.CurrentLine, dbg.StopReason, len(dbg.Stack))
+	if len(dbg.Stack) > 0 {
+		top := dbg.Stack[0]
+		fmt.Fprintf(&b, "|s0=%d:%s:%s:%d", top.ID, top.Name, top.Path, top.Line)
+	}
+	if len(dbg.Stack) > 1 {
+		bot := dbg.Stack[len(dbg.Stack)-1]
+		fmt.Fprintf(&b, "|sl=%d:%s:%d", bot.ID, bot.Name, bot.Line)
+	}
+	return b.String()
+}
+
+func debugRootVariablesSignature(vars []dap.Variable) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d", len(vars))
+	for _, v := range vars {
+		fmt.Fprintf(&b, "|%s\x00%s\x00%s\x00%d\x00%d", v.Name, v.Type, v.Value, v.Ref, v.ParentRef)
+	}
+	return b.String()
+}
+
+func (a *App) resetDebugVarCache(clearExpandedPaths bool) {
+	st := a.debugVarState()
+	st.varGen++
+	a.expandedVars = make(map[int]bool)
+	a.varChildren = make(map[int][]dap.Variable)
+	clear(st.fetchingRefs)
+	clear(st.failedRefs)
+	clear(st.lastWatchValByRef)
+	if clearExpandedPaths {
+		clear(st.expandedPaths)
+		st.stopKey = ""
+		st.lastRootVarSig = ""
+	}
+}
+
+// syncDebugVarState invalidates cached DAP variable children and ephemeral ref-keyed
+// expansion entries whenever the debuggee stops at a new location/frame/thread (including
+// async breakpoint hits or MCP steps) or refreshes root variable handles after SetVariable,
+// while preserving path-keyed expanded state so matching trees stay open and refetch fresh data.
+func (a *App) syncDebugVarState(dbg *dap.Snapshot, state string) {
+	st := a.debugVarState()
+	stopKey := debugVarStopKey(dbg, state)
+	if state != "paused" {
+		if st.stopKey != stopKey {
+			clearPaths := state == "idle" || state == "exited" || state == "error"
+			a.resetDebugVarCache(clearPaths)
+			a.clearDebugVarEdit()
+			st.stopKey = stopKey
+			st.lastRootVarSig = ""
+		}
+		return
+	}
+
+	rootSig := debugRootVariablesSignature(dbg.Variables)
+	switch {
+	case st.stopKey == "":
+		st.stopKey = stopKey
+		st.lastRootVarSig = rootSig
+	case st.stopKey != stopKey:
+		a.resetDebugVarCache(false)
+		a.clearDebugVarEdit()
+		st.stopKey = stopKey
+		st.lastRootVarSig = rootSig
+	case st.lastRootVarSig != rootSig:
+		a.resetDebugVarCache(false)
+		st.lastRootVarSig = rootSig
+	}
+
+	for _, w := range dbg.Watches {
+		if w.Ref <= 0 {
+			continue
+		}
+		wSig := w.Name + "\x00" + w.Type + "\x00" + w.Value
+		if prev, existed := st.lastWatchValByRef[w.Ref]; existed && prev != wSig {
+			delete(a.varChildren, w.Ref)
+			delete(st.fetchingRefs, w.Ref)
+			delete(st.failedRefs, w.Ref)
+		}
+		st.lastWatchValByRef[w.Ref] = wSig
+	}
+}
+
+func (a *App) isDebugVarExpanded(varPath string, ref int) bool {
+	if ref <= 0 {
+		return false
+	}
+	st := a.debugVarState()
+	if !st.expandedPaths[varPath] {
+		return false
+	}
+	if a.expandedVars == nil {
+		a.expandedVars = make(map[int]bool)
+	}
+	a.expandedVars[ref] = true
+	a.ensureDebugVarChildren(ref)
+	return true
+}
+
+func (a *App) ensureDebugVarChildren(ref int) {
+	if ref <= 0 || a.eng == nil {
+		return
+	}
+	if _, loaded := a.varChildren[ref]; loaded {
+		return
+	}
+	st := a.debugVarState()
+	gen := st.varGen
+	if g, ok := st.fetchingRefs[ref]; ok && g == gen {
+		return
+	}
+	if g, ok := st.failedRefs[ref]; ok && g == gen {
+		return
+	}
+	st.fetchingRefs[ref] = gen
+	eng := a.eng
+	expandFn := debugExpandVariableFunc
+	postUI := debugPostUIFunc
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		children, err := expandFn(ctx, eng, ref)
+		postUI(a, func() {
+			a.applyDebugVarChildren(ref, gen, children, err)
+		})
+	}()
+}
+
+func (a *App) applyDebugVarChildren(ref int, gen uint64, children []dap.Variable, err error) {
+	st := a.debugVarState()
+	if st.fetchingRefs[ref] == gen {
+		delete(st.fetchingRefs, ref)
+	}
+	if st.varGen != gen {
+		return
+	}
+	if err != nil {
+		st.failedRefs[ref] = gen
+		return
+	}
+	if a.varChildren == nil {
+		a.varChildren = make(map[int][]dap.Variable)
+	}
+	if children == nil {
+		children = []dap.Variable{}
+	}
+	a.varChildren[ref] = children
+}
+
+func (a *App) toggleExpandDebugVar(varPath string, ref int) {
+	if ref <= 0 {
+		return
+	}
+	st := a.debugVarState()
+	if st.expandedPaths[varPath] {
+		delete(st.expandedPaths, varPath)
+		delete(a.expandedVars, ref)
+		delete(st.failedRefs, ref)
+		return
+	}
+	st.expandedPaths[varPath] = true
+	if a.expandedVars == nil {
+		a.expandedVars = make(map[int]bool)
+	}
+	a.expandedVars[ref] = true
+	delete(st.failedRefs, ref)
+	a.ensureDebugVarChildren(ref)
+}
+
+func (a *App) addDebugWatch(expr string) {
+	expr = strings.TrimSpace(expr)
+	if a.eng == nil || expr == "" {
+		return
+	}
+	eng := a.eng
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := eng.AddDebugWatch(ctx, expr)
+		a.postUI(func() {
+			if err != nil {
+				a.notifyToast(a.tr("添加 Watch 失败", "Failed to Add Watch"), err.Error(), "error")
+			}
+		})
+	}()
+}
+
+func (a *App) updateDebugWatch(idx int, expr string) {
+	expr = strings.TrimSpace(expr)
+	if a.eng == nil || expr == "" {
+		return
+	}
+	eng := a.eng
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := eng.UpdateDebugWatch(ctx, idx, expr)
+		a.postUI(func() {
+			if err != nil {
+				a.notifyToast(a.tr("更新 Watch 失败", "Failed to Update Watch"), err.Error(), "error")
+			}
+		})
+	}()
+}
+
+func (a *App) removeDebugWatch(idx int) {
+	if a.eng == nil {
+		return
+	}
+	eng := a.eng
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := eng.RemoveDebugWatch(ctx, idx)
+		a.postUI(func() {
+			if err != nil {
+				a.notifyToast(a.tr("移除 Watch 失败", "Failed to Remove Watch"), err.Error(), "error")
+			}
+		})
+	}()
+}
+
+func (a *App) submitDebugSetVariable(parentRef int, name, value string) {
+	if a.eng == nil || parentRef <= 0 || strings.TrimSpace(name) == "" {
+		return
+	}
+	eng := a.eng
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		updated, err := eng.DebugSetVariable(ctx, parentRef, name, value)
+		a.postUI(func() {
+			if err != nil {
+				a.statusMsg = a.tr("修改变量值失败: ", "Set variable failed: ") + err.Error()
+				a.notifyToast(a.tr("修改变量值失败", "Failed to Set Variable"), err.Error(), "error")
+				return
+			}
+			if children, ok := a.varChildren[parentRef]; ok {
+				for i := range children {
+					if children[i].Name == name {
+						oldRef := children[i].Ref
+						children[i].Value = updated.Value
+						if updated.Type != "" {
+							children[i].Type = updated.Type
+						}
+						if updated.Ref != 0 {
+							children[i].Ref = updated.Ref
+						}
+						if oldRef != 0 && oldRef != children[i].Ref {
+							delete(a.varChildren, oldRef)
+							delete(a.expandedVars, oldRef)
+						} else if children[i].Ref != 0 {
+							delete(a.varChildren, children[i].Ref)
+						}
+						break
+					}
+				}
+				a.varChildren[parentRef] = children
+			}
+			a.statusMsg = fmt.Sprintf("%s = %s", name, updated.Value)
+			a.notifyToast(a.tr("已修改变量值", "Variable Updated"), fmt.Sprintf("%s = %s", name, updated.Value), "success")
+		})
+	}()
 }
 
 func (a *App) runDebugEval(expr string) {
@@ -2808,6 +4219,7 @@ func (a *App) runCurrentPkgProfile(kind string) {
 	}
 	a.showBottom = true
 	a.bottomTab = bottomProfiler
+	a.resetProfileDiffState()
 	a.statusMsg = fmt.Sprintf(a.tr("正在采集 %s (%s)...", "Profiling %s (%s)..."), pkg, kind)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -2820,6 +4232,7 @@ func (a *App) runCurrentPkgProfile(kind string) {
 			if err != nil {
 				a.statusMsg = "Profile: " + err.Error()
 			} else {
+				a.resetProfileDiffState()
 				a.statusMsg = a.tr("性能采样完成: ", "Profile complete: ") + pkg
 			}
 		})

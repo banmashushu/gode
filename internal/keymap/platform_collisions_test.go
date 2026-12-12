@@ -62,37 +62,39 @@ type fixedShortcut struct {
 	stroke   string
 	intent   string
 	ideaOnly bool
+	macOnly  bool
 }
 
 var fixedAppShortcuts = []fixedShortcut{
-	{"⌘P", string(ActionSearchEverywhere), false},
-	{"⌘O", "app:OpenFolder", false},
-	{"⇧⌘N", "app:OpenFolderInNewWindow", false},
-	{"⇧⌘P", string(ActionCommandPalette), false},
-	{"⇧⌘A", string(ActionCommandPalette), false},
-	{"⌘E", "app:RecentFiles", false},
-	{"⇧⌘E", "app:RecentFiles", false},
-	{"⌥Space", string(ActionQuickDefinition), false},
-	{"⌘2", string(ActionShowBookmarks), true},
-	{"⌘[", string(ActionBack), true},
-	{"⌘]", string(ActionForward), true},
-	{"⌥⌘F", string(ActionReplace), false},
-	{"⇧⌘R", string(ActionReplaceInPath), false},
-	{"⌘Z", edIntent(editor.Undo), false}, // Diff view undo
-	{"⇧⌘Z", edIntent(editor.Redo), false},
-	{"⇧⌘[", "app:MoveTabLeft", false},
-	{"⇧⌘]", "app:MoveTabRight", false},
-	{"⌘\\", "app:SplitEditor", false},
-	{"⌘W", "app:CloseTab", false},
-	{"⌘S", "app:Save", false},
-	{"⇧⌘S", "app:SaveAll", false},
-	{"⌥⇧⌘T", "app:ReopenClosedTab", false},
-	{"⌥⌘F7", string(ActionFindUsages), false},
-	{"⌘-", "app:Fold", false},
-	{"⌘=", "app:Unfold", false},
-	{"⌥⌘↑", edIntent(editor.AddCursorAbove), false},
-	{"⌥⌘↓", edIntent(editor.AddCursorBelow), false},
-	{"Esc", "app:DismissPopup", false},
+	{"⌘P", string(ActionSearchEverywhere), false, false},
+	{"⌘O", "app:OpenFolder", false, false},
+	{"⇧⌘N", "app:OpenFolderInNewWindow", false, false},
+	{"⇧⌘P", string(ActionCommandPalette), false, false},
+	{"⇧⌘A", string(ActionCommandPalette), false, false},
+	{"⌘E", "app:RecentFiles", false, false},
+	{"⇧⌘E", "app:RecentFiles", false, false},
+	{"⌥Space", string(ActionQuickDefinition), false, false},
+	{"⌘2", string(ActionShowBookmarks), true, false},
+	{"⌘[", string(ActionBack), true, false},
+	{"⌘]", string(ActionForward), true, false},
+	{"⌥⌘F", string(ActionReplace), false, false},
+	{"⇧⌘R", string(ActionReplaceInPath), false, false},
+	{"⌘Z", edIntent(editor.Undo), false, false}, // Diff view undo
+	{"⇧⌘Z", edIntent(editor.Redo), false, false},
+	{"⇧⌘[", "app:MoveTabLeft", false, false},
+	{"⇧⌘]", "app:MoveTabRight", false, false},
+	{"⌘\\", "app:SplitEditor", false, false},
+	{"⌘W", "app:CloseTab", false, false},
+	{"⌘S", "app:Save", false, false},
+	{"⇧⌘S", "app:SaveAll", false, false},
+	{"⌥⇧⌘T", "app:ReopenClosedTab", false, false},
+	{"⌥⌘F7", string(ActionFindUsages), false, false},
+	{"⌃⌘H", string(ActionTypeHierarchy), false, true},
+	{"⌘-", "app:Fold", false, false},
+	{"⌘=", "app:Unfold", false, false},
+	{"⌥⌘↑", edIntent(editor.AddCursorAbove), false, false},
+	{"⌥⌘↓", edIntent(editor.AddCursorBelow), false, false},
+	{"Esc", "app:DismissPopup", false, false},
 }
 
 // protectedEditingCommands are the platform-standard editing keys of Linux and
@@ -153,6 +155,9 @@ func shortcutClaims(t *testing.T, preset string, ctrlIsCmd bool) (map[combo][]sh
 	}
 	for _, f := range fixedAppShortcuts {
 		if f.ideaOnly && preset != "idea" {
+			continue
+		}
+		if f.macOnly && ctrlIsCmd {
 			continue
 		}
 		add(f.stroke, f.intent, fmt.Sprintf("hard-coded %s[%s]", f.intent, f.stroke))

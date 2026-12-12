@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/git"
 	"gode/internal/keymap"
@@ -35,6 +36,10 @@ type ideaMergeUIState struct {
 	editSaved         bool
 	redoStack         [][]git.MergeHunk
 	needsAutoScroll   bool
+	tokMF             *git.MergeFile
+	tokRelPath        string
+	leftTokens        [][]editor.Token
+	rightTokens       [][]editor.Token
 }
 
 func (st *ideaMergeUIState) clearInlineEdit() {
@@ -1005,6 +1010,36 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 	})
 }
 
+func buildMergePaneSource(mf *git.MergeFile, side string) string {
+	if mf == nil {
+		return ""
+	}
+	var b strings.Builder
+	first := true
+	writeLines := func(lines []string) {
+		for _, s := range lines {
+			if !first {
+				b.WriteByte('\n')
+			}
+			first = false
+			b.WriteString(s)
+		}
+	}
+	for _, h := range mf.Hunks {
+		writeLines(h.CtxBefore)
+		switch side {
+		case "left":
+			writeLines(h.Left)
+		case "right":
+			writeLines(h.Right)
+		default:
+			writeLines(h.ResultLines)
+		}
+	}
+	writeLines(mf.CtxAfter)
+	return b.String()
+}
+
 func (a *App) renderIdeaMergeBody(
 	c *ui.Context,
 	p theme.Palette,
@@ -1016,6 +1051,22 @@ func (a *App) renderIdeaMergeBody(
 ) {
 	const lh = theme.MergeLineHeight
 	langName, tok := tokenizerForPath(mf.RelPath)
+	if st.tokMF != mf || st.tokRelPath != mf.RelPath {
+		st.tokMF = mf
+		st.tokRelPath = mf.RelPath
+		st.leftTokens = tokenizeSourceLinesCached(mf.RelPath, buildMergePaneSource(mf, "left"))
+		st.rightTokens = tokenizeSourceLinesCached(mf.RelPath, buildMergePaneSource(mf, "right"))
+	}
+	leftTokens := st.leftTokens
+	rightTokens := st.rightTokens
+	midTokens := tokenizeSourceLinesCached(mf.RelPath, buildMergePaneSource(mf, "mid"))
+
+	tokensAt := func(paneToks [][]editor.Token, idx int) []editor.Token {
+		if idx >= 0 && idx < len(paneToks) {
+			return paneToks[idx]
+		}
+		return nil
+	}
 
 	renderFoldBar := func(key string, seg mergeCtxSegment, minW float32) {
 		bar := ui.Row(c.Key(key)).Height(lh).MinWidth(minW).FillWidth().Padding(0, 10).Gap(6).
@@ -1056,7 +1107,7 @@ func (a *App) renderIdeaMergeBody(
 		})
 	}
 
-	renderCodeLine := func(key string, text string, spans []git.WordSpan, bg, wordBg ui.Color, minW float32, dimmed bool) {
+	renderCodeLine := func(key string, text string, lineToks []editor.Token, spans []git.WordSpan, bg, wordBg ui.Color, minW float32, dimmed bool) {
 		row := ui.Row(c.Key(key)).Height(lh).MinWidth(minW).FillWidth().Padding(0, 8).AlignItems(ui.Center).Clip().Tooltip(text)
 		if bg != ui.Transparent {
 			row.Background(bg)
@@ -1064,6 +1115,10 @@ func (a *App) renderIdeaMergeBody(
 		row.Children(func() {
 			if dimmed {
 				ui.Text(c, strings.ReplaceAll(text, "\t", "    ")).Font(font.Family).FontSize(font.Size).TextColor(p.TextDim).SingleLine()
+				return
+			}
+			if len(lineToks) > 0 {
+				renderSyntaxDiffLineTokens(c, p, lineToks, text, spans, wordBg, font)
 				return
 			}
 			renderSyntaxDiffLineNamed(c, p, langName, tok, text, spans, wordBg, font)
@@ -1087,16 +1142,21 @@ func (a *App) renderIdeaMergeBody(
 		return ln
 	}
 
-	renderCtxCode := func(prefix string, seg mergeCtxSegment, minW float32) {
+	renderCtxCode := func(prefix string, seg mergeCtxSegment, minW float32, paneToks [][]editor.Token, startIdx int) int {
+		idx := startIdx
 		for i, s := range seg.head {
-			renderCodeLine(fmt.Sprintf("%s-hc-%d", prefix, i), s, nil, ui.Transparent, ui.Transparent, minW, false)
+			renderCodeLine(fmt.Sprintf("%s-hc-%d", prefix, i), s, tokensAt(paneToks, idx), nil, ui.Transparent, ui.Transparent, minW, false)
+			idx++
 		}
 		if len(seg.folded) > 0 {
 			renderFoldBar(prefix+"-fc", seg, minW)
+			idx += len(seg.folded)
 		}
 		for i, s := range seg.tail {
-			renderCodeLine(fmt.Sprintf("%s-tc-%d", prefix, i), s, nil, ui.Transparent, ui.Transparent, minW, false)
+			renderCodeLine(fmt.Sprintf("%s-tc-%d", prefix, i), s, tokensAt(paneToks, idx), nil, ui.Transparent, ui.Transparent, minW, false)
+			idx++
 		}
+		return idx
 	}
 
 	ui.Row(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
@@ -1106,8 +1166,9 @@ func (a *App) renderIdeaMergeBody(
 				ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Children(func() {
 					ui.ScrollHorizontal(c.Key("im-hx-l")).TrackScroll(&st.hScrollL).Grow(1).MinWidth(0).Children(func() {
 						ui.Column(c).MinWidth(plan.lMinW).Children(func() {
+							lIdx := 0
 							for hi, h := range mf.Hunks {
-								renderCtxCode(fmt.Sprintf("mlc-%d", hi), plan.ctxBefore[hi], plan.lMinW)
+								lIdx = renderCtxCode(fmt.Sprintf("mlc-%d", hi), plan.ctxBefore[hi], plan.lMinW, leftTokens, lIdx)
 								bg, wbg := mergeSideColors(h, "left", p)
 								if len(h.Left) == 0 {
 									ui.Box(c).Height(4).MinWidth(plan.lMinW).FillWidth().Background(p.DiffAddEdge.Alpha(0.55))
@@ -1117,11 +1178,12 @@ func (a *App) renderIdeaMergeBody(
 										if li < len(h.LeftSpans) {
 											spans = h.LeftSpans[li]
 										}
-										renderCodeLine(fmt.Sprintf("ml-%d-%d", hi, li), s, spans, bg, wbg, plan.lMinW, h.LeftState == git.SideIgnored)
+										renderCodeLine(fmt.Sprintf("ml-%d-%d", hi, li), s, tokensAt(leftTokens, lIdx), spans, bg, wbg, plan.lMinW, h.LeftState == git.SideIgnored)
+										lIdx++
 									}
 								}
 							}
-							renderCtxCode("mla", plan.ctxAfter, plan.lMinW)
+							renderCtxCode("mla", plan.ctxAfter, plan.lMinW, leftTokens, lIdx)
 						})
 					})
 					ui.Column(c).Width(46).Shrink(0).BorderWidth(0, 0, 0, 1).BorderColor(p.Border.Alpha(0.5)).Children(func() {
@@ -1221,9 +1283,10 @@ func (a *App) renderIdeaMergeBody(
 					})
 					ui.ScrollHorizontal(c.Key("im-hx-m")).TrackScroll(&st.hScrollM).Grow(1).MinWidth(0).Children(func() {
 						ui.Column(c).MinWidth(plan.mMinW).Children(func() {
+							mIdx := 0
 							for hi := range mf.Hunks {
 								h := &mf.Hunks[hi]
-								renderCtxCode(fmt.Sprintf("mmc-%d", hi), plan.ctxBefore[hi], plan.mMinW)
+								mIdx = renderCtxCode(fmt.Sprintf("mmc-%d", hi), plan.ctxBefore[hi], plan.mMinW, midTokens, mIdx)
 								bg := mergeCenterBg(*h, p)
 								isFocused := hi == focusedHunk
 								focusCol := ui.Transparent
@@ -1264,6 +1327,8 @@ func (a *App) renderIdeaMergeBody(
 									for mi := range h.ResultLines {
 										hunkI, lineI := hi, mi
 										lineText := h.ResultLines[lineI]
+										lineToks := tokensAt(midTokens, mIdx)
+										mIdx++
 										editing := st.editHunk == hunkI && st.editLine == lineI
 										row := ui.Row(c.Key(fmt.Sprintf("mm-%d-%d", hunkI, lineI))).
 											Height(lh).MinWidth(plan.mMinW).FillWidth().Padding(0, 8).AlignItems(ui.Center).Clip()
@@ -1321,7 +1386,11 @@ func (a *App) renderIdeaMergeBody(
 												row.Background(p.Hover)
 											}
 											row.Children(func() {
-												renderSyntaxDiffLineNamed(c, p, langName, tok, lineText, nil, ui.Transparent, font)
+												if len(lineToks) > 0 {
+													renderSyntaxDiffLineTokens(c, p, lineToks, lineText, nil, ui.Transparent, font)
+												} else {
+													renderSyntaxDiffLineNamed(c, p, langName, tok, lineText, nil, ui.Transparent, font)
+												}
 											})
 											row.ContextMenu(func(m *ui.Menu) {
 												if m.Item(a.tr("编辑此行", "Edit This Line")).Chosen() {
@@ -1381,7 +1450,7 @@ func (a *App) renderIdeaMergeBody(
 									}
 								}
 							}
-							renderCtxCode("mma", plan.ctxAfter, plan.mMinW)
+							renderCtxCode("mma", plan.ctxAfter, plan.mMinW, midTokens, mIdx)
 						})
 					})
 				})
@@ -1457,8 +1526,9 @@ func (a *App) renderIdeaMergeBody(
 					})
 					ui.ScrollHorizontal(c.Key("im-hx-r")).TrackScroll(&st.hScrollR).Grow(1).MinWidth(0).Children(func() {
 						ui.Column(c).MinWidth(plan.rMinW).Children(func() {
+							rIdx := 0
 							for hi, h := range mf.Hunks {
-								renderCtxCode(fmt.Sprintf("mrc-%d", hi), plan.ctxBefore[hi], plan.rMinW)
+								rIdx = renderCtxCode(fmt.Sprintf("mrc-%d", hi), plan.ctxBefore[hi], plan.rMinW, rightTokens, rIdx)
 								bg, wbg := mergeSideColors(h, "right", p)
 								if len(h.Right) == 0 {
 									ui.Box(c).Height(4).MinWidth(plan.rMinW).FillWidth().Background(p.DiffAddEdge.Alpha(0.55))
@@ -1468,11 +1538,12 @@ func (a *App) renderIdeaMergeBody(
 										if ri < len(h.RightSpans) {
 											spans = h.RightSpans[ri]
 										}
-										renderCodeLine(fmt.Sprintf("mr-%d-%d", hi, ri), s, spans, bg, wbg, plan.rMinW, h.RightState == git.SideIgnored)
+										renderCodeLine(fmt.Sprintf("mr-%d-%d", hi, ri), s, tokensAt(rightTokens, rIdx), spans, bg, wbg, plan.rMinW, h.RightState == git.SideIgnored)
+										rIdx++
 									}
 								}
 							}
-							renderCtxCode("mra", plan.ctxAfter, plan.rMinW)
+							renderCtxCode("mra", plan.ctxAfter, plan.rMinW, rightTokens, rIdx)
 						})
 					})
 				})

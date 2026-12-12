@@ -63,6 +63,9 @@ func (a *App) openInlineAIEdit(c *ui.Context) {
 		a.statusMsg = a.tr("二进制文件不支持 AI 内联编辑", "Inline AI Edit is not available for binary files")
 		return
 	}
+	if a.warnExternalReadOnly(tab.doc) {
+		return
+	}
 	if a.inlineAI.cancel != nil {
 		a.inlineAI.cancel()
 		a.inlineAI.cancel = nil
@@ -152,6 +155,10 @@ func (a *App) submitInlineAIEdit() {
 		a.closeInlineAIEdit()
 		return
 	}
+	if a.warnExternalReadOnly(tab.doc) {
+		a.closeInlineAIEdit()
+		return
+	}
 	if a.ai.mgr == nil {
 		a.initAI()
 	}
@@ -222,6 +229,10 @@ func (a *App) submitInlineAIEdit() {
 		sOff, eOff := startOff, endOff
 		if sOff > len(curText) || eOff > len(curText) || eOff < sOff || curText[sOff:eOff] != selectedCode {
 			a.inlineAI.errMsg = a.tr("选区代码在生成期间已发生变动，请重新触发内联编辑", "Target range changed while generating; please retry")
+			return
+		}
+		if a.warnExternalReadOnly(doc) {
+			a.inlineAI.open = false
 			return
 		}
 		// Preserve Pre-Turn Checkpoint snapshot so the user can review hunks inline with ✓ / ✕!
@@ -451,6 +462,9 @@ func (a *App) acceptFIMGhostCompletion(tab *editorTab) bool {
 	a.clearFIMGhost()
 
 	doc := tab.doc
+	if a.warnExternalReadOnly(doc) {
+		return false
+	}
 	if off < 0 {
 		off = 0
 	}
@@ -473,7 +487,7 @@ func (a *App) scheduleAIFIM(tab *editorTab) {
 		return
 	}
 	inlineHere := a.inlineAI.open && a.inlineAI.absPath == tab.doc.AbsPath
-	if tab.doc.BinaryFile || tab.doc.LargeFile || inlineHere || tab.compOpen {
+	if tab.doc.BinaryFile || tab.doc.LargeFile || tab.doc.ExternalReadOnly || inlineHere || tab.compOpen {
 		return
 	}
 	if _, ok := a.fimPreset(); !ok {

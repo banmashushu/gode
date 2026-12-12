@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -11,14 +12,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/config"
+	"gode/internal/dap"
+	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/git"
+	"gode/internal/gogen"
 	"gode/internal/keymap"
+	"gode/internal/lsp"
 	"gode/internal/theme"
 )
 
@@ -143,7 +149,7 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 				ui.Row(c).Height(34).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 					Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Text(c, filepath.Base(tab.doc.RelPath)).FontSize(12.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+					ui.Text(c, tabDisplayTitle(tab.doc, tab.doc.AbsPath)).FontSize(12.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
 					ui.Row(c).Height(19).Padding(0, 6).Shrink(0).Center().Radius(4).Background(p.Accent.Alpha(0.14)).Children(func() {
 						ui.Text(c, "Markdown").FontSize(10).Bold().TextColor(p.Accent).SingleLine()
 					})
@@ -207,17 +213,27 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 // stickyScrollView renders Winc's Sticky Scroll header rows (view/editor/sticky.rs):
 // pins up to 2 enclosing func/type/interface declarations above the code editor
 // with click-to-jump navigation and a subtle floating drop shadow edge.
+// Any scope header whose start line is already visible at or below the top of
+// the viewport is excluded so Sticky Scroll never duplicates a visible line.
 func (a *App) stickyScrollView(c *ui.Context, p theme.Palette, tab *editorTab, curLine1 int) {
-	if !a.cfg.StickyScroll || curLine1 <= 1 {
+	if !a.cfg.StickyScroll || tab == nil || tab.editor == nil {
 		return
 	}
+	visFirst0, _ := tab.editor.VisibleLines()
+	if visFirst0 <= 0 {
+		return
+	}
+	firstVisibleLine1 := visFirst0 + 1
 	syms := a.ensureTabOutline(tab)
 	if len(syms) == 0 {
 		return
 	}
 	var enclosing []engine.SymbolEntry
 	for _, s := range syms {
-		if s.StartLine < curLine1 && s.EndLine >= curLine1 {
+		if s.StartLine < firstVisibleLine1 && s.EndLine >= firstVisibleLine1 {
+			if len(enclosing) > 0 && enclosing[len(enclosing)-1].StartLine == s.StartLine {
+				continue
+			}
 			enclosing = append(enclosing, s)
 		}
 	}
@@ -315,7 +331,7 @@ func (a *App) applyEditorSettings(st *editor.State, p theme.Palette, absPath str
 		tabSize = 4
 	}
 	insertSpaces := a.cfg.InsertSpaces
-	if a.eng != nil && absPath != "" {
+	if a.eng != nil && absPath != "" && !deps.IsZipURI(absPath) {
 		ec := a.eng.EditorConfigFor(absPath)
 		tabSize = ec.EffectiveTabSize(tabSize)
 		insertSpaces = ec.EffectiveInsertSpaces(insertSpaces)
@@ -333,8 +349,6 @@ var editorDirectCommands = map[keymap.ActionID]editor.Command{
 	keymap.ActionDeleteLine:         editor.DeleteLine,
 	keymap.ActionToggleLineComment:  editor.ToggleComment,
 	keymap.ActionToggleBlockComment: editor.ToggleBlockComment,
-	keymap.ActionExtendSelection:    editor.SelectLarger,
-	keymap.ActionShrinkSelection:    editor.SelectSmaller,
 	keymap.ActionMoveLineUp:         editor.MoveLinesUp,
 	keymap.ActionMoveLineDown:       editor.MoveLinesDown,
 	keymap.ActionMoveStatementUp:    editor.MoveLinesUp,
@@ -429,19 +443,21 @@ func (a *App) binaryFilePlaceholder(c *ui.Context, p theme.Palette, tab *editorT
 		ui.Column(c).Width(380).Padding(20, 22).Gap(10).Center().Radius(theme.RadiusBar).
 			Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
 			theme.DrawIcon(c, theme.IconFile, 26, p.TextMuted)
-			ui.Text(c, filepath.Base(tab.doc.RelPath)).FontSize(14).Bold().TextColor(p.Text)
+			ui.Text(c, tabDisplayTitle(tab.doc, tab.doc.AbsPath)).FontSize(14).Bold().TextColor(p.Text)
 			ui.Textf(c, "%s · %s", a.tr("二进制文件", "Binary file"), humanFileSize(tab.doc.SizeBytes)).
 				FontSize(12).TextColor(p.Accent).FontFeatures("tnum")
 			ui.Text(c, a.tr("该文件包含二进制内容，已跳过文本编辑器渲染以避免损坏文件。", "This file contains binary data and is not displayed in the text editor.")).
 				FontSize(11.5).TextColor(p.TextMuted).TextAlign(ui.Center)
-			ui.Row(c).Gap(8).Margin(4, 0, 0, 0).Center().Children(func() {
-				if wincPillBtn(c, p, "bin-open-ext", a.tr("外部打开", "Open Externally"), true) {
-					openFileExternally(tab.doc.AbsPath)
-				}
-				if wincPillBtn(c, p, "bin-reveal", a.tr("在访达中显示", "Reveal in Finder"), false) {
-					revealInOSFileManager(tab.doc.AbsPath)
-				}
-			})
+			if !deps.IsZipURI(tab.doc.AbsPath) {
+				ui.Row(c).Gap(8).Margin(4, 0, 0, 0).Center().Children(func() {
+					if wincPillBtn(c, p, "bin-open-ext", a.tr("外部打开", "Open Externally"), true) {
+						openFileExternally(tab.doc.AbsPath)
+					}
+					if wincPillBtn(c, p, "bin-reveal", a.tr("在访达中显示", "Reveal in Finder"), false) {
+						revealInOSFileManager(tab.doc.AbsPath)
+					}
+				})
+			}
 		})
 	})
 }
@@ -458,7 +474,270 @@ func (a *App) largeFileBanner(c *ui.Context, p theme.Palette, tab *editorTab) {
 	})
 }
 
+func (a *App) externalReadOnlyBanner(c *ui.Context, p theme.Palette, tab *editorTab) {
+	if tab == nil || tab.doc == nil {
+		return
+	}
+	isZip := deps.IsZipURI(tab.doc.AbsPath)
+	sourceDesc := tab.doc.AbsPath
+	if isZip {
+		if archivePath, innerPath, ok := deps.ParseZipURI(tab.doc.AbsPath); ok {
+			sourceDesc = filepath.Base(archivePath) + "!/" + innerPath
+		}
+	}
+
+	ui.Row(c.Key("ext-ro-banner:"+tab.doc.AbsPath)).Height(26).Shrink(0).FillWidth().Padding(0, 12).Gap(8).
+		AlignItems(ui.Center).
+		Background(p.Warning.Alpha(0.09)).
+		BorderWidth(0, 0, 1, 0).BorderColor(p.Warning.Alpha(0.24)).Children(func() {
+		ui.Row(c).Height(18).Shrink(0).Padding(0, 6).Center().Radius(4).
+			Background(p.Warning.Alpha(0.16)).Children(func() {
+			ui.Text(c, a.tr("🔒 外部依赖（只读）", "🔒 External Library (Read-Only)")).
+				FontSize(10.5).Bold().TextColor(p.Warning).SingleLine()
+		})
+		ui.Text(c, sourceDesc).FontSize(11).TextColor(p.TextMuted).
+			Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(sourceDesc)
+		if !isZip {
+			btn := ui.Row(c.Key("ext-ro-reveal:"+tab.doc.AbsPath)).Height(20).Shrink(0).Padding(0, 8).Center().
+				Radius(theme.RadiusRow).Background(p.Hover).BorderWidth(1).BorderColor(p.Border).
+				Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+			if btn.Hovered() {
+				btn.Background(p.CurrentFile)
+			}
+			btn.Children(func() {
+				ui.Text(c, a.tr("在访达中显示", "Reveal in Finder")).FontSize(10.5).TextColor(p.Text).SingleLine()
+			})
+			if btn.Clicked() {
+				revealInOSFileManager(tab.doc.AbsPath)
+			}
+		}
+	})
+}
+
+func (a *App) markManifestDirtyIfApplicable(absPath string) {
+	if a == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(absPath)
+	if trimmed == "" || deps.IsZipURI(trimmed) {
+		return
+	}
+	cleanPath := filepath.Clean(trimmed)
+	if _, ok := deps.IsManifestFile(cleanPath); !ok {
+		return
+	}
+	if a.manifestDirtyPaths == nil {
+		a.manifestDirtyPaths = make(map[string]bool)
+	}
+	a.manifestDirtyPaths[cleanPath] = true
+}
+
+func (a *App) triggerManifestSync(absPath string) {
+	if a == nil || a.eng == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(absPath)
+	if trimmed == "" || deps.IsZipURI(trimmed) {
+		return
+	}
+	cleanPath := filepath.Clean(trimmed)
+	provID, ok := deps.IsManifestFile(cleanPath)
+	if !ok {
+		return
+	}
+	delete(a.manifestDirtyPaths, cleanPath)
+	delete(a.manifestDirtyPaths, absPath)
+
+	baseName := filepath.Base(cleanPath)
+	a.statusMsg = a.tr("正在同步依赖...", "Syncing dependencies...")
+	a.notifyToast(a.tr("正在同步依赖...", "Syncing dependencies..."), baseName, "info")
+
+	a.syncDepsToolchainEnv()
+	eng := a.eng
+	modDir := filepath.Dir(cleanPath)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		_, err := eng.DepsSync(ctx, modDir, provID, "")
+
+		var diskText string
+		var diskLoaded bool
+		if err == nil {
+			if data, rErr := os.ReadFile(cleanPath); rErr == nil && !engine.IsBinaryBytes(data) {
+				diskText = string(data)
+				diskLoaded = true
+			}
+		}
+
+		a.postUI(func() {
+			a.finishManifestSyncOnUI(cleanPath, modDir, provID, baseName, diskText, diskLoaded, err)
+		})
+	}()
+}
+
+func canonicalManifestPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if eval, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = filepath.Clean(eval)
+	}
+	return filepath.ToSlash(clean)
+}
+
+func manifestSyncAffectsModule(mod deps.ModuleDescriptor, manifestSlash, dirSlash, provID string) bool {
+	if mod.ManifestPath != "" && canonicalManifestPath(mod.ManifestPath) == manifestSlash {
+		return true
+	}
+	if provID != "" && mod.ProviderID != "" && !strings.EqualFold(mod.ProviderID, provID) {
+		return false
+	}
+	modRoot := strings.TrimSpace(mod.RootDir)
+	if modRoot == "" && mod.ManifestPath != "" {
+		modRoot = filepath.Dir(mod.ManifestPath)
+	}
+	if modRoot == "" || dirSlash == "" {
+		return false
+	}
+	modRootSlash := canonicalManifestPath(modRoot)
+	return modRootSlash == dirSlash ||
+		strings.HasPrefix(modRootSlash, dirSlash+"/") ||
+		strings.HasPrefix(dirSlash, modRootSlash+"/")
+}
+
+func (a *App) refreshDepsAfterManifestSync(cleanPath, modDir, provID string) {
+	if a == nil || a.eng == nil {
+		return
+	}
+	a.ensureDepsState()
+	a.refreshDepsModules(false)
+
+	flat := flattenDepsModules(a.depsModules)
+	if len(flat) == 0 {
+		clear(a.depsGraphs)
+		clear(a.depsErrors)
+		return
+	}
+
+	validKeys := make(map[string]bool, len(flat))
+	for _, mod := range flat {
+		if key := depsModuleKey(mod); key != "" {
+			validKeys[key] = true
+		}
+	}
+	for key := range a.depsGraphs {
+		if !validKeys[key] {
+			delete(a.depsGraphs, key)
+			delete(a.depsErrors, key)
+		}
+	}
+
+	manifestSlash := canonicalManifestPath(cleanPath)
+	dirSlash := canonicalManifestPath(modDir)
+	reloaded := 0
+	for _, mod := range flat {
+		if manifestSyncAffectsModule(mod, manifestSlash, dirSlash, provID) {
+			a.loadDepsGraphAsync(mod)
+			reloaded++
+		}
+	}
+	if reloaded == 0 {
+		a.refreshDepsModules(true)
+	}
+}
+
+func (a *App) finishManifestSyncOnUI(cleanPath, modDir, provID, baseName, diskText string, diskLoaded bool, syncErr error) {
+	if a == nil {
+		return
+	}
+	a.extLibsLoaded = false
+	if syncErr != nil {
+		a.statusMsg = a.tr("依赖同步失败: ", "Dependency sync failed: ") + syncErr.Error()
+		a.notifyToast(
+			a.tr("依赖同步失败", "Dependency Sync Failed"),
+			fmt.Sprintf("%s: %v", baseName, syncErr),
+			"error",
+		)
+		return
+	}
+	if tab, exists := a.tabs[cleanPath]; exists && tab != nil && tab.doc != nil && tab.doc.Buffer != nil && !tab.doc.BinaryFile && !tab.doc.Buffer.Modified() {
+		if diskLoaded {
+			normDisk := strings.ReplaceAll(diskText, "\r\n", "\n")
+			if normDisk != tab.doc.Buffer.String() {
+				tab.doc.Buffer.EditRemote(editor.Edit{Start: 0, End: tab.doc.Buffer.Len(), Text: diskText})
+				tab.doc.Buffer.MarkSaved()
+				if tab.doc.Original != nil {
+					tab.doc.Original.Reset(diskText)
+				}
+				if a.eng != nil {
+					a.eng.SyncDocument(tab.doc)
+				}
+			}
+		}
+		tab.lastVersion = tab.doc.Buffer.Version()
+	}
+	a.refreshDepsAfterManifestSync(cleanPath, modDir, provID)
+	a.statusMsg = a.tr("依赖同步完成: ", "Dependencies synced: ") + baseName
+	a.notifyToast(
+		a.tr("依赖同步完成", "Dependencies Synced"),
+		baseName,
+		"success",
+	)
+}
+
+func (a *App) manifestSyncBanner(c *ui.Context, p theme.Palette, tab *editorTab) {
+	if tab == nil || tab.doc == nil {
+		return
+	}
+	absPath := tab.doc.AbsPath
+	msg := fmt.Sprintf("%s (%s)", a.tr("依赖清单已变更", "Dependency manifest changed"), filepath.Base(absPath))
+
+	ui.Row(c.Key("manifest-sync-banner:"+absPath)).Height(28).Shrink(0).FillWidth().Padding(0, 12).Gap(8).
+		AlignItems(ui.Center).
+		Background(p.Accent.Alpha(0.11)).
+		BorderWidth(0, 0, 1, 0).BorderColor(p.Accent.Alpha(0.28)).Children(func() {
+		theme.DrawIcon(c, theme.IconRefresh, 12.5, p.Accent)
+		ui.Text(c, msg).FontSize(11.5).Bold().TextColor(p.Accent).
+			Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+
+		syncBtn := ui.Row(c.Key("manifest-sync-run:"+absPath)).Height(22).Shrink(0).Padding(0, 10).Gap(4).Center().
+			Radius(theme.RadiusRow).Background(p.AccentFill).
+			Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+		if syncBtn.Hovered() {
+			syncBtn.Background(p.Accent)
+		}
+		syncBtn.Children(func() {
+			ui.Text(c, a.tr("同步 / Reload", "Sync / Reload")).FontSize(11).Bold().TextColor(p.OnAccent).SingleLine()
+		})
+		if syncBtn.Clicked() {
+			a.triggerManifestSync(absPath)
+		}
+
+		dismissBtn := ui.Row(c.Key("manifest-sync-dismiss:"+absPath)).Height(22).Shrink(0).Padding(0, 8).Center().
+			Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+		if dismissBtn.Hovered() {
+			dismissBtn.Background(p.Hover)
+		}
+		dismissBtn.Children(func() {
+			ui.Text(c, a.tr("忽略", "Dismiss")).FontSize(11).TextColor(p.TextMuted).SingleLine()
+		})
+		if dismissBtn.Clicked() {
+			delete(a.manifestDirtyPaths, absPath)
+		}
+	})
+}
+
 func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
+	var dbg *dap.Snapshot
+	if a.eng != nil {
+		dbg, _ = a.eng.DebugState(context.Background())
+	}
+	a.editorPaneWithDebug(c, p, tab, dbg)
+}
+
+func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab, dbg *dap.Snapshot) {
 	if tab.doc.BinaryFile {
 		a.binaryFilePlaceholder(c, p, tab)
 		return
@@ -466,24 +745,29 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 	st := tab.editor
 	a.applyEditorSettings(st, p, tab.doc.AbsPath)
+	st.ReadOnly = tab.doc.ExternalReadOnly
 
 	edDiags := a.eng.EditorDiagnostics(tab.doc)
 	st.SetDiagnostics(tab.doc.Buffer.Version(), edDiags)
 
-	// Render shared breakpoints using Delve's signature red circle; AI-placed breakpoints
-	// additionally receive a crisp violet AI corner badge in renderAIBreakpointBadges.
+	// Render enabled normal breakpoints using Delve's solid red gutter mark; disabled,
+	// globally muted, logpoints, AI badges, and breakpoint context menus are overlaid
+	// in renderBreakpointGutterOverlays.
 	bps := a.eng.BreakpointsForFile(tab.doc.AbsPath)
-	marks := make([]editor.GutterMark, 0, len(bps)+1)
+	bpMuted := a.eng.BreakpointsMuted()
+	marks := make([]editor.GutterMark, 0, len(bps)+2)
 	for _, bp := range bps {
-		marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: p.Error})
+		if !bpMuted && bp.IsEnabled() && bp.LogMessage == "" {
+			marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: p.Error})
+		}
 	}
 	for _, bmLn := range a.bookmarksForFile(tab.doc.AbsPath) {
 		marks = append(marks, editor.GutterMark{Line: bmLn - 1, Color: p.Accent})
 	}
 
 	var bgs []editor.LineBackground
-	var dbgInlay *editor.Inlay
-	if dbg, _ := a.eng.DebugState(context.Background()); dbg != nil && dbg.State == "paused" &&
+	var dbgInlays []editor.Inlay
+	if dbg != nil && dbg.State == "paused" &&
 		dbg.CurrentPath == tab.doc.AbsPath && dbg.CurrentLine > 0 {
 		line0 := dbg.CurrentLine - 1
 		marks = append(marks, editor.GutterMark{Line: line0, Color: p.Warning})
@@ -493,27 +777,14 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			Color: p.Warning.Alpha(0.18),
 		})
 		if a.cfg.InlineDebugVars && len(dbg.Variables) > 0 {
-			var parts []string
-			limit := len(dbg.Variables)
-			if limit > 4 {
-				limit = 4
-			}
-			for i := 0; i < limit; i++ {
-				v := dbg.Variables[i]
-				val := v.Value
-				if len(val) > 28 {
-					val = val[:28] + "…"
-				}
-				parts = append(parts, fmt.Sprintf("%s = %s", v.Name, val))
-			}
-			lineEnd := tab.doc.Buffer.Offset(editor.Pos{Line: line0, Col: 1 << 20})
-			dbgInlay = &editor.Inlay{
-				Offset:   lineEnd,
-				Text:     "   " + strings.Join(parts, ", "),
-				Trailing: true,
-				Ellipsis: "…",
-			}
+			dbgInlays = buildInlineDebugInlays(tab, dbg)
+		} else {
+			tab.inlineDbgCacheKey = ""
+			tab.inlineDbgLines = nil
 		}
+	} else {
+		tab.inlineDbgCacheKey = ""
+		tab.inlineDbgLines = nil
 	}
 	// Subtle lavender line highlights for unreviewed AI-edited lines
 	for _, span := range a.eng.AgentEditedLineRanges(tab.doc.AbsPath) {
@@ -547,7 +818,23 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	st.GutterMarks = marks
 	st.LineBackgrounds = bgs
 
+	// Drop stale document highlights immediately when the buffer version advances.
+	if tab.docHighlightKey != "" {
+		verPrefix := fmt.Sprintf("%s:%d:", tab.doc.AbsPath, tab.doc.Buffer.Version())
+		if !strings.HasPrefix(tab.docHighlightKey, verPrefix) {
+			tab.docHighlights = nil
+			tab.docHighlightKey = ""
+		}
+	}
+	st.TextBackgrounds = buildDocumentHighlightBackgrounds(tab.docHighlights, tab.doc.Buffer.Len(), p)
+
 	pos := st.CursorPos()
+	if tab.doc.ExternalReadOnly {
+		a.externalReadOnlyBanner(c, p, tab)
+	}
+	if !tab.doc.ExternalReadOnly && a.manifestDirtyPaths[tab.doc.AbsPath] {
+		a.manifestSyncBanner(c, p, tab)
+	}
 	if tab.doc.LargeFile {
 		a.largeFileBanner(c, p, tab)
 	}
@@ -557,21 +844,25 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	}
 	a.stickyScrollView(c, p, tab, pos.Line+1)
 
+	// On-demand LSP CodeLens action bar (go.mod, go.work, or files with //go:generate).
+	a.refreshCodeLenses(tab)
+	a.codeLensActionBar(c, p, tab)
+
 	// Keep code uninterrupted (GoLand renders green ▶ run buttons in the gutter, not above lines!)
 	tab.editor.SetBlocks(nil)
 
 	// Asynchronous LSP Inlay Hints (parameter names & inferred types) when enabled
 	a.refreshLSPInlayHints(tab)
 
-	// Inline Inlays: LSP parameter/type hints + paused Delve local values + Error Lens + InlineBlame
+	// Inline Inlays: LSP parameter/type hints + paused Delve AST multi-line values + Error Lens + InlineBlame
 	var inlays []editor.Inlay
 	if a.cfg.InlayHints && len(tab.lspInlays) > 0 {
 		inlays = append(inlays, tab.lspInlays...)
 	}
-	occupiedEndOffsets := make(map[int]bool)
-	if dbgInlay != nil {
-		inlays = append(inlays, *dbgInlay)
-		occupiedEndOffsets[dbgInlay.Offset] = true
+	occupiedEndOffsets := make(map[int]bool, len(dbgInlays))
+	for _, inl := range dbgInlays {
+		inlays = append(inlays, inl)
+		occupiedEndOffsets[inl.Offset] = true
 	}
 	// Inline Error Lens: render highest-severity diagnostic message at the end of affected lines!
 	if a.cfg.ErrorLens && len(edDiags) > 0 {
@@ -648,6 +939,7 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	a.signatureHelpBar(c, p, tab)
 
 	tab.compSeenThisTick = false
+	a.ensurePostfixInputHook(tab, st)
 	showGutterBlame := a.cfg.GutterBlame && a.gitStatus.IsRepo && len(blames) > 0
 	showMinimap := a.cfg.Minimap && tab.doc.Buffer.LineCount() <= 15000
 
@@ -677,7 +969,8 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 				edEl.AutoFocus()
 			}
 			a.renderGoLandGutterRunnersForState(c, p, tab, st, "main")
-			a.renderAIBreakpointBadges(c, p, tab, st, bps, "main")
+			a.renderInterfaceGutterMarksForState(c, p, tab, st, "main")
+			a.renderBreakpointGutterOverlays(c, p, tab, st, bps, "main")
 			if a.eng.IsAgentEdited(tab.doc.AbsPath) {
 				a.renderInlineAIHunkControls(c, p, tab, st, "main")
 			}
@@ -708,24 +1001,34 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		if a.fim.active {
 			a.clearFIMGhost()
 		}
+		if tab.docHighlightTimer != nil {
+			tab.docHighlightTimer.Stop()
+			tab.docHighlightTimer = nil
+		}
+		tab.docHighlights = nil
+		tab.docHighlightKey = ""
+		tab.docHighlightPendingKey = ""
 		a.scheduleLSPSync(tab.doc)
 		a.scheduleAIFIM(tab)
-		// If completion popup just closed due to an edit, resolve & apply auto-import edits!
-		if tab.compOpen && !tab.compSeenThisTick && tab.compSelLabel != "" {
-			lbl, det := tab.compSelLabel, tab.compSelDetail
+		// If completion popup just closed due to an edit (or was accepted via click in this tick),
+		// try atomic Go postfix expansion first; otherwise resolve & apply LSP auto-import edits!
+		if tab.compOpen && tab.compSelLabel != "" && (!tab.compSeenThisTick || ver != tab.compVer) {
+			lbl, det, compVer := tab.compSelLabel, tab.compSelDetail, tab.compVer
 			tab.compOpen = false
 			tab.compSelLabel = ""
 			tab.compSelDetail = ""
-			docRef := tab.doc
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				defer cancel()
-				if applied, _ := a.eng.ApplyCompletionAutoImport(ctx, docRef, lbl, det); applied && a.win != nil {
-					a.win.Update(func() {
-						a.statusMsg = "已自动导入补全依赖包"
-					})
-				}
-			}()
+			if !a.tryApplyPostfixCompletion(tab, st, compVer, lbl, det) {
+				docRef := tab.doc
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					if applied, _ := a.eng.ApplyCompletionAutoImport(ctx, docRef, lbl, det); applied && a.win != nil {
+						a.win.Update(func() {
+							a.statusMsg = "已自动导入补全依赖包"
+						})
+					}
+				}()
+			}
 		}
 		a.refreshSignatureHelp(tab)
 	} else if !tab.compSeenThisTick && tab.compOpen {
@@ -734,6 +1037,8 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 	pos = st.CursorPos()
 	a.eng.SetActiveCursor(tab.doc.AbsPath, pos.Line+1, pos.Col+1)
+	a.scheduleDocumentHighlight(tab, st)
+	a.scheduleInterfaceGutterMarksForPane(tab, st, "main")
 }
 
 // editorGutterBlameView renders a dedicated left-docked Git Blame annotation column
@@ -817,9 +1122,10 @@ type minimapSeg struct {
 }
 
 type minimapCacheEntry struct {
-	version uint64
-	lang    string
-	lines   map[int][]minimapSeg
+	version  uint64
+	langPath string
+	tokens   [][]editor.Token
+	lines    map[int][]minimapSeg
 }
 
 type minimapDiffCacheEntry struct {
@@ -834,25 +1140,56 @@ var (
 	minimapDiffMap  = make(map[string]*minimapDiffCacheEntry, 16)
 )
 
-func minimapTokenizeLine(buf *editor.Buffer, absPath, langName string, tok editor.Tokenizer, ver uint64, ln int) []minimapSeg {
+const minimapFullSourceMaxBytes = 2 * 1024 * 1024
+
+func minimapPrepareEntry(buf *editor.Buffer, absPath, langPath string, ver uint64) *minimapCacheEntry {
 	minimapCacheMu.Lock()
 	entry := minimapCacheMap[absPath]
-	if entry == nil || entry.version != ver || entry.lang != langName {
-		if len(minimapCacheMap) > 24 {
-			clear(minimapCacheMap)
-		}
-		entry = &minimapCacheEntry{
-			version: ver,
-			lang:    langName,
-			lines:   make(map[int][]minimapSeg, 256),
-		}
-		minimapCacheMap[absPath] = entry
-	}
-	if cached, ok := entry.lines[ln]; ok {
+	if entry != nil && entry.version == ver && entry.langPath == langPath {
 		minimapCacheMu.Unlock()
-		return cached
+		return entry
 	}
 	minimapCacheMu.Unlock()
+
+	var fullTokens [][]editor.Token
+	if buf != nil && buf.Len() <= minimapFullSourceMaxBytes {
+		fullTokens = tokenizeSourceLinesCached(langPath, buf.String())
+	}
+
+	entry = &minimapCacheEntry{
+		version:  ver,
+		langPath: langPath,
+		tokens:   fullTokens,
+		lines:    make(map[int][]minimapSeg, 256),
+	}
+
+	minimapCacheMu.Lock()
+	if cur := minimapCacheMap[absPath]; cur != nil && cur.version == ver && cur.langPath == langPath {
+		minimapCacheMu.Unlock()
+		return cur
+	}
+	if len(minimapCacheMap) > 24 {
+		clear(minimapCacheMap)
+	}
+	minimapCacheMap[absPath] = entry
+	minimapCacheMu.Unlock()
+	return entry
+}
+
+func minimapTokenizeLine(buf *editor.Buffer, absPath, langPath string, tok editor.Tokenizer, ver uint64, ln int) []minimapSeg {
+	entry := minimapPrepareEntry(buf, absPath, langPath, ver)
+	return minimapTokenizeLineWithEntry(buf, entry, tok, ln)
+}
+
+func minimapTokenizeLineWithEntry(buf *editor.Buffer, entry *minimapCacheEntry, tok editor.Tokenizer, ln int) []minimapSeg {
+	if entry != nil {
+		minimapCacheMu.Lock()
+		if cached, ok := entry.lines[ln]; ok {
+			minimapCacheMu.Unlock()
+			return cached
+		}
+		minimapCacheMu.Unlock()
+	}
 
 	raw := buf.Line(ln)
 	if len(raw) > 160 {
@@ -860,8 +1197,13 @@ func minimapTokenizeLine(buf *editor.Buffer, absPath, langName string, tok edito
 	}
 	var segs []minimapSeg
 	if strings.TrimSpace(raw) != "" {
-		if tok != nil {
-			toks, _ := tok.Tokenize(raw, 0, nil)
+		var toks []editor.Token
+		if entry != nil && ln >= 0 && ln < len(entry.tokens) {
+			toks = entry.tokens[ln]
+		} else if tok != nil {
+			toks, _ = tok.Tokenize(raw, 0, nil)
+		}
+		if len(toks) > 0 {
 			col := 0
 			prevByte := 0
 			flushRun := func(chunk string, kind editor.TokenKind) {
@@ -903,6 +1245,9 @@ func minimapTokenizeLine(buf *editor.Buffer, absPath, langName string, tok edito
 				}
 				flushRun(raw[prevByte:end], tk.Kind)
 				prevByte = end
+				if prevByte >= len(raw) {
+					break
+				}
 			}
 			if prevByte < len(raw) {
 				flushRun(raw[prevByte:], editor.TokenText)
@@ -937,11 +1282,11 @@ func minimapTokenizeLine(buf *editor.Buffer, absPath, langName string, tok edito
 		}
 	}
 
-	minimapCacheMu.Lock()
-	if cur := minimapCacheMap[absPath]; cur != nil && cur.version == ver && cur.lang == langName {
-		cur.lines[ln] = segs
+	if entry != nil {
+		minimapCacheMu.Lock()
+		entry.lines[ln] = segs
+		minimapCacheMu.Unlock()
 	}
-	minimapCacheMu.Unlock()
 	return segs
 }
 
@@ -1132,8 +1477,13 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 		col   ui.Color
 	}
 
-	langName, tok := tokenizerForPath(tab.doc.RelPath)
+	langPath := tab.doc.RelPath
+	if langPath == "" {
+		langPath = tab.doc.AbsPath
+	}
+	_, tok := tokenizerForPath(langPath)
 	ver := buf.Version()
+	mmEntry := minimapPrepareEntry(buf, tab.doc.AbsPath, langPath, ver)
 	maxRows := min(int(availH/pitch), 420)
 	if maxRows < 1 {
 		maxRows = 1
@@ -1143,7 +1493,7 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 	if !proportional {
 		rows = make([]drawRow, 0, totalLines)
 		for ln := 0; ln < totalLines; ln++ {
-			segs := minimapTokenizeLine(buf, tab.doc.AbsPath, langName, tok, ver, ln)
+			segs := minimapTokenizeLineWithEntry(buf, mmEntry, tok, ln)
 			if len(segs) == 0 {
 				continue
 			}
@@ -1171,7 +1521,7 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 			if ln >= totalLines {
 				ln = totalLines - 1
 			}
-			segs := minimapTokenizeLine(buf, tab.doc.AbsPath, langName, tok, ver, ln)
+			segs := minimapTokenizeLineWithEntry(buf, mmEntry, tok, ln)
 			if len(segs) == 0 {
 				continue
 			}
@@ -1281,12 +1631,17 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 
 	// Breakpoint & Bookmark ticks along left/inner edge
 	var bpTicks []drawTick
+	bpMuted := a.eng.BreakpointsMuted()
 	for _, bp := range a.eng.BreakpointsForFile(tab.doc.AbsPath) {
 		if bp.Line <= 0 || bp.Line > totalLines {
 			continue
 		}
 		col := p.Error
-		if bp.Source == "ai" {
+		if bpMuted || !bp.IsEnabled() {
+			col = p.TextDim.Alpha(0.6)
+		} else if bp.LogMessage != "" {
+			col = p.Warning
+		} else if bp.Source == "ai" {
 			col = p.AIViolet
 		}
 		bpTicks = append(bpTicks, drawTick{y: lineToY(bp.Line - 1), col: col})
@@ -1631,17 +1986,869 @@ func (a *App) renderGoLandGutterRunnersForState(c *ui.Context, p theme.Palette, 
 	}
 }
 
-// renderAIBreakpointBadges overlays a crisp violet AI corner badge onto the
-// red Delve breakpoint gutter marker so AI-placed breakpoints are visually
-// unmistakable from both user breakpoints and file-tree AI badges.
-func (a *App) renderAIBreakpointBadges(c *ui.Context, p theme.Palette, tab *editorTab, st *editor.State, bps []engine.Breakpoint, paneID string) {
-	if st == nil || len(bps) == 0 {
+type ifaceGutterPaneRange struct {
+	first    int
+	last     int
+	bucketLo int
+	bucketHi int
+}
+
+type ifaceGutterTabSched struct {
+	panes      map[string]ifaceGutterPaneRange
+	retryAfter time.Time
+	retryTimer *time.Timer
+}
+
+var (
+	ifaceGutterSchedMu       sync.Mutex
+	ifaceGutterSchedMap      = make(map[weak.Pointer[editorTab]]*ifaceGutterTabSched)
+	ifaceGutterDebounce      = 350 * time.Millisecond
+	ifaceGutterRetryCooldown = 2 * time.Second
+	ifaceGutterQueryFunc     = func(ctx context.Context, eng *engine.Engine, doc *engine.Document, firstLine0, lastLine0 int) (map[int]engine.IfaceGutterMark, error) {
+		return eng.QueryInterfaceGutterMarks(ctx, doc, firstLine0, lastLine0)
+	}
+	ifaceGutterReadyFunc = func(a *App, doc *engine.Document) bool {
+		return a.win != nil && a.eng != nil && a.eng.IsLSPReadyForDoc(doc)
+	}
+	ifaceGutterPostUIFunc = func(a *App, fn func()) {
+		a.postUI(fn)
+	}
+)
+
+func ifaceGutterSchedForTab(tab *editorTab) *ifaceGutterTabSched {
+	wp := weak.Make(tab)
+	ifaceGutterSchedMu.Lock()
+	sched := ifaceGutterSchedMap[wp]
+	if sched == nil {
+		sched = &ifaceGutterTabSched{
+			panes: make(map[string]ifaceGutterPaneRange, 2),
+		}
+		ifaceGutterSchedMap[wp] = sched
+		ifaceGutterSchedMu.Unlock()
+		runtime.AddCleanup(tab, func(k weak.Pointer[editorTab]) {
+			ifaceGutterSchedMu.Lock()
+			if s := ifaceGutterSchedMap[k]; s != nil {
+				if s.retryTimer != nil {
+					s.retryTimer.Stop()
+					s.retryTimer = nil
+				}
+				delete(ifaceGutterSchedMap, k)
+			}
+			ifaceGutterSchedMu.Unlock()
+		}, wp)
+		return sched
+	}
+	ifaceGutterSchedMu.Unlock()
+	return sched
+}
+
+type ifaceLineSpan struct {
+	first int
+	last  int
+}
+
+func buildMergedIfacePaneSpec(ver uint64, panes map[string]ifaceGutterPaneRange) (visKey string, spans []ifaceLineSpan) {
+	if len(panes) == 0 {
+		return "", nil
+	}
+	keys := make([]string, 0, len(panes))
+	for k := range panes {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d", ver)
+	raw := make([]ifaceLineSpan, 0, len(keys))
+	for _, k := range keys {
+		r := panes[k]
+		fmt.Fprintf(&b, "|%s:%d:%d", k, r.bucketLo, r.bucketHi)
+		raw = append(raw, ifaceLineSpan{first: r.first, last: r.last})
+	}
+
+	slices.SortFunc(raw, func(x, y ifaceLineSpan) int {
+		if x.first != y.first {
+			return x.first - y.first
+		}
+		return x.last - y.last
+	})
+	merged := make([]ifaceLineSpan, 0, len(raw))
+	for _, sp := range raw {
+		// Merge overlapping or nearby ranges (within 50 lines, matching the engine's
+		// +-25 line padding) so a single query covers adjacent pane viewports.
+		if len(merged) > 0 && sp.first <= merged[len(merged)-1].last+50 {
+			if sp.last > merged[len(merged)-1].last {
+				merged[len(merged)-1].last = sp.last
+			}
+			continue
+		}
+		merged = append(merged, sp)
+	}
+	return b.String(), merged
+}
+
+// scheduleInterfaceGutterMarks lazily schedules viewport-scoped GoLand-style ↑/↓
+// interface implementation gutter queries with a 350ms debounce and 25-line coarse
+// viewport buckets so 1-line scrolling never thrashes background LSP requests.
+func (a *App) scheduleInterfaceGutterMarks(tab *editorTab, st *editor.State) {
+	a.scheduleInterfaceGutterMarksForPane(tab, st, "main")
+}
+
+func (a *App) scheduleInterfaceGutterMarksForPane(tab *editorTab, st *editor.State, paneID string) {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || st == nil || a.eng == nil {
+		return
+	}
+	if paneID == "" {
+		paneID = "main"
+	}
+	sched := ifaceGutterSchedForTab(tab)
+	stopRetryTimer := func() {
+		ifaceGutterSchedMu.Lock()
+		if sched.retryTimer != nil {
+			sched.retryTimer.Stop()
+			sched.retryTimer = nil
+		}
+		ifaceGutterSchedMu.Unlock()
+	}
+
+	if tab.doc.LanguageID != "go" || tab.doc.LargeFile || tab.doc.BinaryFile || tab.doc.Buffer.LineCount() > engine.MaxIfaceGutterFileLines {
+		if tab.ifaceMarksTimer != nil {
+			tab.ifaceMarksTimer.Stop()
+			tab.ifaceMarksTimer = nil
+		}
+		if tab.ifaceMarksCancel != nil {
+			tab.ifaceMarksCancel()
+			tab.ifaceMarksCancel = nil
+		}
+		stopRetryTimer()
+		clear(sched.panes)
+		sched.retryAfter = time.Time{}
+		tab.ifaceMarks = nil
+		tab.ifaceMarksVisKey = ""
+		return
+	}
+
+	ver := tab.doc.Buffer.Version()
+	if tab.ifaceMarksVer != ver {
+		tab.ifaceMarks = nil
+		tab.ifaceMarksVisKey = ""
+		sched.retryAfter = time.Time{}
+		stopRetryTimer()
+		if tab.ifaceMarksTimer != nil {
+			tab.ifaceMarksTimer.Stop()
+			tab.ifaceMarksTimer = nil
+		}
+		if tab.ifaceMarksCancel != nil {
+			tab.ifaceMarksCancel()
+			tab.ifaceMarksCancel = nil
+		}
+		tab.ifaceMarksVer = ver
+	}
+
+	// Keep active pane map aligned with whether primary/split panes still show this tab.
+	if paneID == "main" && (!a.splitOpen || a.splitAbs != tab.doc.AbsPath) {
+		delete(sched.panes, "split")
+	} else if paneID == "split" && a.activeAbs != tab.doc.AbsPath {
+		delete(sched.panes, "main")
+	}
+
+	visFirst, visLast := st.VisibleLines()
+	if visFirst < 0 {
+		visFirst = 0
+	}
+	if visLast < visFirst {
+		visLast = visFirst
+	}
+	sched.panes[paneID] = ifaceGutterPaneRange{
+		first:    visFirst,
+		last:     visLast,
+		bucketLo: visFirst / 25,
+		bucketHi: visLast / 25,
+	}
+
+	visKey, querySpans := buildMergedIfacePaneSpec(ver, sched.panes)
+	if visKey == "" || visKey == tab.ifaceMarksVisKey {
+		return
+	}
+	if !ifaceGutterReadyFunc(a, tab.doc) {
+		return
+	}
+	if !sched.retryAfter.IsZero() && time.Now().Before(sched.retryAfter) {
+		return
+	}
+	sched.retryAfter = time.Time{}
+	stopRetryTimer()
+
+	tab.ifaceMarksVisKey = visKey
+	tab.ifaceMarksSeq++
+	seq := tab.ifaceMarksSeq
+	if tab.ifaceMarksTimer != nil {
+		tab.ifaceMarksTimer.Stop()
+		tab.ifaceMarksTimer = nil
+	}
+	if tab.ifaceMarksCancel != nil {
+		tab.ifaceMarksCancel()
+		tab.ifaceMarksCancel = nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	tab.ifaceMarksCancel = cancel
+	docRef := tab.doc
+	eng := a.eng
+	debounce := ifaceGutterDebounce
+	cooldown := ifaceGutterRetryCooldown
+	queryFn := ifaceGutterQueryFunc
+	postUI := ifaceGutterPostUIFunc
+
+	tab.ifaceMarksTimer = time.AfterFunc(debounce, func() {
+		defer cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		var (
+			merged   map[int]engine.IfaceGutterMark
+			firstErr error
+		)
+		for _, sp := range querySpans {
+			if ctx.Err() != nil {
+				return
+			}
+			qCtx, qCancel := context.WithTimeout(ctx, 5*time.Second)
+			marks, err := queryFn(qCtx, eng, docRef, sp.first, sp.last)
+			qCancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if len(marks) > 0 {
+				if merged == nil {
+					merged = make(map[int]engine.IfaceGutterMark, len(marks))
+				}
+				for ln, m := range marks {
+					merged[ln] = m
+				}
+			}
+		}
+		postUI(a, func() {
+			if tab.ifaceMarksSeq != seq {
+				return
+			}
+			tab.ifaceMarksTimer = nil
+			tab.ifaceMarksCancel = nil
+			if docRef.Buffer.Version() != ver {
+				return
+			}
+			if len(merged) > 0 {
+				if tab.ifaceMarks == nil {
+					tab.ifaceMarks = merged
+				} else {
+					for ln, m := range merged {
+						tab.ifaceMarks[ln] = m
+					}
+				}
+				tab.ifaceMarksVer = ver
+			}
+			if firstErr != nil {
+				// Transient error (e.g. gopls warming up or RPC timeout): clear visKey so
+				// we retry automatically after a short backoff instead of stalling forever.
+				tab.ifaceMarksVisKey = ""
+				sched.retryAfter = time.Now().Add(cooldown)
+				ifaceGutterSchedMu.Lock()
+				if sched.retryTimer != nil {
+					sched.retryTimer.Stop()
+				}
+				sched.retryTimer = time.AfterFunc(cooldown, func() {
+					postUI(a, func() {})
+				})
+				ifaceGutterSchedMu.Unlock()
+				return
+			}
+			tab.ifaceMarksVer = ver
+		})
+	})
+}
+
+func ifaceMarkNavChoices(mark engine.IfaceGutterMark) []engine.NavChoice {
+	if len(mark.Choices) > 0 {
+		return mark.Choices
+	}
+	if len(mark.Targets) == 0 {
+		return nil
+	}
+	out := make([]engine.NavChoice, len(mark.Targets))
+	for i, t := range mark.Targets {
+		kind := "impl"
+		if mark.Direction == "up" {
+			kind = "interface"
+		} else if strings.HasSuffix(t.RelPath, "_test.go") || strings.HasSuffix(t.Path, "_test.go") {
+			kind = "test"
+		}
+		out[i] = engine.NavChoice{
+			Location: t,
+			Kind:     kind,
+		}
+	}
+	return out
+}
+
+func ifaceMarkPrimaryTargetLabel(mark engine.IfaceGutterMark) string {
+	var loc engine.LocationInfo
+	switch {
+	case len(mark.Targets) > 0:
+		loc = mark.Targets[0]
+	case len(mark.Choices) > 0:
+		loc = mark.Choices[0].Location
+	default:
+		return ""
+	}
+	prev := strings.TrimSpace(loc.Preview)
+	if prev != "" {
+		if strings.HasPrefix(prev, "type ") {
+			fields := strings.Fields(prev)
+			if len(fields) >= 2 {
+				name := fields[1]
+				if idx := strings.IndexByte(name, '['); idx >= 0 {
+					name = name[:idx]
+				}
+				return name
+			}
+		}
+		if len(prev) <= 48 && !strings.ContainsAny(prev, "\r\n") {
+			return prev
+		}
+	}
+	if loc.RelPath != "" {
+		return filepath.Base(loc.RelPath)
+	}
+	if loc.Path != "" {
+		return filepath.Base(loc.Path)
+	}
+	return ""
+}
+
+func (a *App) ifaceGutterTooltip(mark engine.IfaceGutterMark) string {
+	n := mark.Count
+	if n <= 0 {
+		n = max(len(mark.Choices), len(mark.Targets))
+	}
+	if mark.Direction == "up" {
+		first := ifaceMarkPrimaryTargetLabel(mark)
+		if first != "" {
+			if n > 1 {
+				return fmt.Sprintf(a.tr("实现接口: %s (%d)", "Implements: %s (%d)"), first, n)
+			}
+			return fmt.Sprintf(a.tr("实现接口: %s", "Implements: %s"), first)
+		}
+		return fmt.Sprintf(a.tr("实现 %d 个接口", "Implements %d interfaces"), n)
+	}
+	if mark.Symbol != "" {
+		return fmt.Sprintf(a.tr("被实现: %d 个类型 (%s)", "Implemented by: %d types (%s)"), n, mark.Symbol)
+	}
+	return fmt.Sprintf(a.tr("被实现: %d 个类型", "Implemented by: %d types"), n)
+}
+
+func (a *App) handleIfaceGutterMarkClick(mark engine.IfaceGutterMark, paneID string, btnBounds ui.Rect, left, badgeSize float32, lineRect ui.Rect) {
+	choices := ifaceMarkNavChoices(mark)
+	if len(choices) == 0 {
+		return
+	}
+	if len(choices) == 1 {
+		t := choices[0].Location
+		a.closeNavChoices()
+		a.pushHistory()
+		a.navigateTo(t.Path, t.Line, t.Col)
+		if mark.Direction == "up" {
+			a.statusMsg = fmt.Sprintf("%s %s:%d", a.tr("直达父级接口", "Jumped to interface"), t.RelPath, t.Line)
+		} else {
+			a.statusMsg = fmt.Sprintf("%s %s:%d", a.tr("直达实现", "Jumped to implementation"), t.RelPath, t.Line)
+		}
+		return
+	}
+
+	var anchor popupAnchor
+	if btnBounds.W > 0 && btnBounds.H > 0 {
+		anchor = popupAnchor{
+			X:       btnBounds.X + btnBounds.W + 6,
+			TopY:    btnBounds.Y,
+			BottomY: btnBounds.Y + btnBounds.H,
+			Valid:   true,
+		}
+	} else {
+		edRect := a.lastEditorRect
+		if paneID == "split" {
+			edRect = a.lastSplitEditorRect
+		}
+		if edRect.W > 0 && edRect.H > 0 {
+			anchor = popupAnchor{
+				X:       edRect.X + left + badgeSize + 6,
+				TopY:    edRect.Y + lineRect.Y,
+				BottomY: edRect.Y + lineRect.Y + lineRect.H,
+				Valid:   true,
+			}
+		}
+	}
+	isParent := mark.Direction == "up"
+	a.openNavChoices(mark.Symbol, isParent, choices, anchor)
+	if isParent {
+		a.statusMsg = fmt.Sprintf(a.tr("发现 %d 个父级接口", "Found %d parent interfaces"), len(choices))
+	} else {
+		a.statusMsg = fmt.Sprintf(a.tr("发现 %d 个接口实现", "Found %d implementations"), len(choices))
+	}
+}
+
+// renderInterfaceGutterMarksForState paints visible GoLand-style ↑ (implements interface)
+// and ↓ (implemented by concrete types) 15×15 gutter badges in O(visible lines) time.
+func (a *App) renderInterfaceGutterMarksForState(c *ui.Context, p theme.Palette, tab *editorTab, st *editor.State, paneID string) {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || st == nil || len(tab.ifaceMarks) == 0 {
+		return
+	}
+	if tab.ifaceMarksVer != tab.doc.Buffer.Version() {
+		return
+	}
+	textX := st.TextX()
+	if textX <= 0 {
 		return
 	}
 	viewH := float32(st.ViewportHeight())
 	lineCount := tab.doc.Buffer.LineCount()
-	for _, bp := range bps {
-		if bp.Source != "ai" || bp.Line < 1 || bp.Line > lineCount {
+	if lineCount <= 0 {
+		return
+	}
+
+	type visibleIfaceMark struct {
+		mark engine.IfaceGutterMark
+		rect ui.Rect
+	}
+
+	isRenderable := func(m engine.IfaceGutterMark) bool {
+		if m.Direction != "up" && m.Direction != "down" {
+			return false
+		}
+		return m.Count > 0 || len(m.Targets) > 0 || len(m.Choices) > 0
+	}
+
+	var visible []visibleIfaceMark
+	visFirst, visLast := st.VisibleLines()
+	if visFirst < 0 {
+		visFirst = 0
+	}
+	if visLast >= lineCount {
+		visLast = lineCount - 1
+	}
+	if visLast < visFirst {
+		visLast = visFirst
+	}
+
+	// Fast O(visible lines) viewport scan when st.VisibleLines() is aligned with current scrollY.
+	useViewportScan := false
+	if r0, ok0 := st.Rect(tab.doc.Buffer.Offset(editor.Pos{Line: visFirst, Col: 0})); ok0 {
+		if viewH <= 0 || (r0.Y >= -viewH*2 && r0.Y <= viewH*2) {
+			useViewportScan = true
+		}
+	}
+
+	if useViewportScan {
+		lo := max(0, visFirst-2)
+		hi := min(lineCount-1, visLast+2)
+		for ln := lo; ln <= hi; ln++ {
+			m, ok := tab.ifaceMarks[ln]
+			if !ok || !isRenderable(m) {
+				continue
+			}
+			m.Line0 = ln
+			off := tab.doc.Buffer.Offset(editor.Pos{Line: ln, Col: 0})
+			rect, ok := st.Rect(off)
+			if !ok {
+				continue
+			}
+			if viewH > 0 && (rect.Y+rect.H < 0 || rect.Y > viewH) {
+				continue
+			}
+			visible = append(visible, visibleIfaceMark{mark: m, rect: rect})
+		}
+	} else {
+		for ln, m := range tab.ifaceMarks {
+			if ln < 0 || ln >= lineCount || !isRenderable(m) {
+				continue
+			}
+			m.Line0 = ln
+			off := tab.doc.Buffer.Offset(editor.Pos{Line: ln, Col: 0})
+			rect, ok := st.Rect(off)
+			if !ok {
+				continue
+			}
+			if viewH > 0 && (rect.Y+rect.H < 0 || rect.Y > viewH) {
+				continue
+			}
+			visible = append(visible, visibleIfaceMark{mark: m, rect: rect})
+		}
+		slices.SortFunc(visible, func(x, y visibleIfaceMark) int {
+			return x.mark.Line0 - y.mark.Line0
+		})
+	}
+
+	if len(visible) == 0 {
+		return
+	}
+
+	var runnableLines map[int]bool
+	if runnables := a.collectGutterRunnables(tab); len(runnables) > 0 {
+		runnableLines = make(map[int]bool, len(runnables))
+		for _, r := range runnables {
+			runnableLines[r.Line0] = true
+		}
+	}
+
+	const badgeSize float32 = 15
+	baseLeft := max(float32(2), textX-badgeSize-5)
+
+	for _, item := range visible {
+		mark := item.mark
+		rect := item.rect
+		left := baseLeft
+		if runnableLines[mark.Line0] {
+			left = max(float32(2), baseLeft-16)
+		}
+		top := rect.Y + (rect.H-badgeSize)/2
+
+		arrow := "↑"
+		col := p.Accent
+		if mark.Direction == "down" {
+			arrow = "↓"
+			col = p.AIViolet
+		}
+		tip := a.ifaceGutterTooltip(mark)
+
+		btn := ui.Row(c.Key(fmt.Sprintf("iface-mark:%s:%d:%s", paneID, mark.Line0, mark.Direction))).
+			Absolute().Left(left).Top(top).Width(badgeSize).Height(badgeSize).
+			Center().Radius(4).Cursor(ui.CursorPointer).KeepFocus().Label(tip).Tooltip(tip)
+		if btn.Hovered() {
+			btn.Background(col.Alpha(0.26)).BorderWidth(1).BorderColor(col.Alpha(0.45))
+		} else {
+			btn.Background(col.Alpha(0.14))
+		}
+		btn.Children(func() {
+			ui.Text(c, arrow).FontSize(10.5).Bold().TextColor(col)
+		})
+		if btn.Clicked() {
+			a.handleIfaceGutterMarkClick(mark, paneID, btn.Bounds(), left, badgeSize, rect)
+		}
+	}
+}
+
+var (
+	postfixInputHookMu sync.Mutex
+	postfixInputHooked = make(map[weak.Pointer[editor.State]]struct{})
+)
+
+// ensurePostfixInputHook installs a one-time OnInput wrapper on st so accepting a Go
+// postfix completion via Enter/Tab (including exact-suffix cases like `err.err` where
+// MyGo's built-in text replacement would be a buffer no-op) expands atomically in one step.
+func (a *App) ensurePostfixInputHook(tab *editorTab, st *editor.State) {
+	if tab == nil || tab.doc == nil || st == nil {
+		return
+	}
+	wp := weak.Make(st)
+	postfixInputHookMu.Lock()
+	if _, ok := postfixInputHooked[wp]; ok {
+		postfixInputHookMu.Unlock()
+		return
+	}
+	postfixInputHooked[wp] = struct{}{}
+	postfixInputHookMu.Unlock()
+	runtime.AddCleanup(st, func(k weak.Pointer[editor.State]) {
+		postfixInputHookMu.Lock()
+		delete(postfixInputHooked, k)
+		postfixInputHookMu.Unlock()
+	}, wp)
+
+	origOnInput := st.OnInput
+	st.OnInput = func(ev ui.InputEvent) bool {
+		if ev.Kind == ui.InputKeyDown && ev.Mods == 0 {
+			if ev.Key == ui.KeyEscape && tab.compOpen {
+				tab.compOpen = false
+				tab.compSelLabel = ""
+				tab.compSelDetail = ""
+			} else if (ev.Key == ui.KeyEnter || ev.Key == ui.KeyTab) &&
+				tab.compOpen && tab.compSelLabel != "" && strings.HasPrefix(tab.compSelDetail, "postfix ·") {
+				lbl, det, compVer := tab.compSelLabel, tab.compSelDetail, tab.compVer
+				if a.applyPostfixCompletion(tab, st, compVer, lbl, det, true) {
+					tab.compOpen = false
+					tab.compSelLabel = ""
+					tab.compSelDetail = ""
+					st.ShowCompletions(-1, nil)
+					return true
+				}
+			}
+		}
+		if origOnInput != nil {
+			return origOnInput(ev)
+		}
+		return false
+	}
+}
+
+func isASCIIWordLetters(s string) bool {
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesPostfixExprAtDot(buf *editor.Buffer, cand gogen.PostfixCandidate) bool {
+	if buf == nil || cand.ExprStart < 0 || cand.ExprStart > cand.DotOffset || cand.DotOffset >= buf.Len() {
+		return false
+	}
+	return buf.Slice(cand.ExprStart, cand.DotOffset) == cand.Expr &&
+		buf.Slice(cand.DotOffset, cand.DotOffset+1) == "."
+}
+
+func postfixSuffixEnd(buf *editor.Buffer, dotOffset int) int {
+	if buf == nil {
+		return -1
+	}
+	n := buf.Len()
+	if dotOffset < 0 || dotOffset >= n || buf.Slice(dotOffset, dotOffset+1) != "." {
+		return -1
+	}
+	line := buf.Pos(dotOffset).Line
+	lineEnd := buf.Offset(editor.Pos{Line: line, Col: 1 << 20})
+	if lineEnd > n {
+		lineEnd = n
+	}
+	rest := buf.Slice(dotOffset+1, lineEnd)
+	i := 0
+	for i < len(rest) && ((rest[i] >= 'a' && rest[i] <= 'z') || (rest[i] >= 'A' && rest[i] <= 'Z')) {
+		i++
+	}
+	return dotOffset + 1 + i
+}
+
+func diffSingleSpan(before, after string) (start, oldEnd, newEnd int) {
+	minLen := min(len(before), len(after))
+	for start < minLen && before[start] == after[start] {
+		start++
+	}
+	oldEnd = len(before)
+	newEnd = len(after)
+	for oldEnd > start && newEnd > start && before[oldEnd-1] == after[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+	return start, oldEnd, newEnd
+}
+
+// tryApplyPostfixCompletion atomically rewrites a Go postfix expression (e.g. `save().er` ->
+// `if err := save(); err != nil { ... }`), collapsing any intermediate suffix edit from MyGo's
+// completion popup and grouping any required auto-import (e.g. `"fmt"` for `.print`) inside a
+// single Buffer.Transact so one ⌘Z cleanly restores the pre-expansion buffer.
+func (a *App) tryApplyPostfixCompletion(tab *editorTab, st *editor.State, compVer uint64, label, detail string) bool {
+	return a.applyPostfixCompletion(tab, st, compVer, label, detail, false)
+}
+
+func (a *App) applyPostfixCompletion(tab *editorTab, st *editor.State, compVer uint64, label, detail string, fromInputHook bool) bool {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || st == nil || a.eng == nil {
+		return false
+	}
+	if tab.doc.LanguageID != "go" || tab.doc.BinaryFile {
+		return false
+	}
+	if !strings.HasPrefix(detail, "postfix ·") {
+		return false
+	}
+
+	buf := tab.doc.Buffer
+	curVer := buf.Version()
+	curOff := st.Cursor()
+
+	matchLive := func() (gogen.PostfixCandidate, bool) {
+		for _, c := range gogen.MatchPostfix([]byte(buf.String()), curOff) {
+			if c.Suffix == label && c.Detail == detail {
+				return c, true
+			}
+		}
+		return gogen.PostfixCandidate{}, false
+	}
+
+	var (
+		cand gogen.PostfixCandidate
+		ok   bool
+	)
+	if fromInputHook {
+		// Re-match live directly against the current buffer text and cursor offset first
+		// so typing 2+ suffix chars (e.g. `save().` -> `e` -> `r` -> `r`) always resolves
+		// accurate offsets without version-delta restrictions.
+		cand, ok = matchLive()
+		if !ok {
+			cand, ok = a.eng.LookupPostfixCandidate(tab.doc.AbsPath, compVer, label, detail)
+		}
+	} else {
+		cand, ok = a.eng.LookupPostfixCandidate(tab.doc.AbsPath, compVer, label, detail)
+		if !ok {
+			cand, ok = matchLive()
+		}
+	}
+	if !ok {
+		return false
+	}
+	if !matchesPostfixExprAtDot(buf, cand) {
+		return false
+	}
+	if curOff < cand.DotOffset+1 || curOff > buf.Len() {
+		return false
+	}
+	if buf.Pos(curOff).Line != buf.Pos(cand.DotOffset).Line {
+		return false
+	}
+
+	replaceEnd := curOff
+	if fromInputHook {
+		// On Enter/Tab in OnInput, MyGo has NOT accepted or inserted anything into buf:
+		// everything before curOff was typed by the user, so NEVER call buf.Undo()!
+		sel := st.Selection()
+		if sel.Anchor != sel.Head {
+			return false
+		}
+		typed := buf.Slice(cand.DotOffset+1, curOff)
+		if !isASCIIWordLetters(typed) || !strings.HasPrefix(strings.ToLower(cand.Suffix), strings.ToLower(typed)) {
+			return false
+		}
+		replaceEnd = curOff
+	} else {
+		switch {
+		case curVer > compVer:
+			// Verify MyGo actually inserted cand.Suffix at DotOffset+1 (so typing spaces or
+			// unrelated characters that dismiss the popup never triggers postfix expansion).
+			if curOff != cand.DotOffset+1+len(cand.Suffix) || buf.Slice(cand.DotOffset+1, curOff) != cand.Suffix {
+				return false
+			}
+			// Only collapse a single MyGo-committed auto-inserted suffix edit (curVer == compVer+1)
+			// when undoing restores a strictly shorter prefix of cand.Suffix at the same expression.
+			if curVer == compVer+1 && buf.CanUndo() && buf.Undo() {
+				origEnd := postfixSuffixEnd(buf, cand.DotOffset)
+				if matchesPostfixExprAtDot(buf, cand) && origEnd >= cand.DotOffset+1 && origEnd < curOff && origEnd <= buf.Len() {
+					typed := buf.Slice(cand.DotOffset+1, origEnd)
+					if strings.HasPrefix(strings.ToLower(cand.Suffix), strings.ToLower(typed)) {
+						replaceEnd = origEnd
+					} else {
+						buf.Redo()
+					}
+				} else {
+					buf.Redo()
+				}
+			}
+		case curVer == compVer:
+			sel := st.Selection()
+			if sel.Anchor != sel.Head {
+				return false
+			}
+			typed := buf.Slice(cand.DotOffset+1, curOff)
+			if !isASCIIWordLetters(typed) || !strings.HasPrefix(strings.ToLower(cand.Suffix), strings.ToLower(typed)) {
+				return false
+			}
+			replaceEnd = curOff
+		default:
+			return false
+		}
+	}
+
+	importDelta := 0
+	buf.Transact(func() {
+		buf.Edit(editor.Edit{
+			Start: cand.ExprStart,
+			End:   replaceEnd,
+			Text:  cand.RenderedText,
+		})
+		if cand.AutoImportPkg != "" {
+			beforeImp := buf.String()
+			if added, err := a.eng.EnsureImportForGoFile(context.Background(), tab.doc, cand.AutoImportPkg); err == nil && added {
+				afterImp := buf.String()
+				impStart, impOldEnd, impNewEnd := diffSingleSpan(beforeImp, afterImp)
+				if impOldEnd <= cand.ExprStart && (impStart < impOldEnd || impStart < impNewEnd) {
+					oldSlice := beforeImp[impStart:impOldEnd]
+					newSlice := afterImp[impStart:impNewEnd]
+					// Fold EnsureImportForGoFile's remote edit into this undo transaction so
+					// a single ⌘Z atomically reverts both the postfix rewrite and auto-import.
+					buf.EditRemote(editor.Edit{Start: impStart, End: impNewEnd, Text: oldSlice})
+					buf.Edit(editor.Edit{Start: impStart, End: impOldEnd, Text: newSlice})
+					importDelta = len(newSlice) - len(oldSlice)
+				} else if impOldEnd <= cand.ExprStart {
+					importDelta = len(afterImp) - len(beforeImp)
+				}
+			}
+		}
+	})
+
+	caretOff := max(0, min(cand.ExprStart+importDelta+cand.CaretDelta, buf.Len()))
+	st.Select(caretOff, caretOff)
+	tab.lastVersion = buf.Version()
+	a.scheduleLSPSync(tab.doc)
+	if cand.AutoImportPkg != "" && importDelta != 0 {
+		a.statusMsg = fmt.Sprintf(a.tr("已展开 .%s 并自动导入 %q", "Expanded .%s and imported %q"), cand.Suffix, cand.AutoImportPkg)
+	}
+	return true
+}
+
+// openBreakpointsModalFor opens the View Breakpoints modal pre-selected on bp,
+// loading its condition, hit condition, and logpoint message into the editors.
+func (a *App) openBreakpointsModalFor(bp engine.Breakpoint) {
+	a.breakpointsOpen = true
+	a.bpCondKey = breakpointKey(bp)
+	a.bpCondInput = bp.Condition
+	a.bpHitCondInput = bp.HitCondition
+	a.bpLogMsgInput = bp.LogMessage
+}
+
+func (a *App) breakpointTooltip(bp engine.Breakpoint, muted bool) string {
+	var parts []string
+	switch {
+	case bp.LogMessage != "":
+		parts = append(parts, fmt.Sprintf("Logpoint: %s", bp.LogMessage))
+	case bp.Source == "ai":
+		parts = append(parts, a.tr("AI 调试断点", "AI Breakpoint"))
+	default:
+		parts = append(parts, fmt.Sprintf(a.tr("断点 (第 %d 行)", "Breakpoint (Line %d)"), bp.Line))
+	}
+	if muted {
+		parts = append(parts, a.tr("所有断点已静音 (Muted)", "All breakpoints muted"))
+	}
+	if !bp.IsEnabled() {
+		parts = append(parts, a.tr("已禁用 (Disabled)", "Disabled"))
+	}
+	if bp.Condition != "" {
+		parts = append(parts, fmt.Sprintf(a.tr("条件: %s", "Condition: %s"), bp.Condition))
+	}
+	if bp.HitCondition != "" {
+		parts = append(parts, fmt.Sprintf(a.tr("命中次数: %s", "Hit count: %s"), bp.HitCondition))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// renderBreakpointGutterOverlays renders interactive 16×16 gutter overlays for all
+// breakpoints in the visible viewport:
+//   - Logpoints (enabled & unmuted): crisp amber diamond
+//   - Disabled / Muted breakpoints: hollow ring
+//   - Conditional / Hit-count breakpoints: subtle ? / # micro-indicator over the red dot
+//   - AI-placed breakpoints: crisp violet corner badge
+//   - Right-click context menu for Enable/Disable, Logpoint conversion, Condition editing, and Removal.
+func (a *App) renderBreakpointGutterOverlays(c *ui.Context, p theme.Palette, tab *editorTab, st *editor.State, bps []engine.Breakpoint, paneID string) {
+	if st == nil || len(bps) == 0 || tab == nil || tab.doc == nil {
+		return
+	}
+	viewH := float32(st.ViewportHeight())
+	lineCount := tab.doc.Buffer.LineCount()
+	muted := a.eng.BreakpointsMuted()
+
+	for _, item := range bps {
+		bp := item
+		if bp.Line < 1 || bp.Line > lineCount {
 			continue
 		}
 		off := tab.doc.Buffer.Offset(editor.Pos{Line: bp.Line - 1, Col: 0})
@@ -1652,11 +2859,548 @@ func (a *App) renderAIBreakpointBadges(c *ui.Context, p theme.Palette, tab *edit
 		if viewH > 0 && (rect.Y+rect.H < 0 || rect.Y > viewH) {
 			continue
 		}
-		ui.Box(c.Key(fmt.Sprintf("ai-bp-badge:%s:%d", paneID, bp.Line))).
-			Absolute().Left(11).Top(rect.Y + 2).Width(7).Height(7).Radius(3.5).
-			Background(p.AIViolet).BorderWidth(1).BorderColor(p.CardBg).
-			Tooltip(a.tr("AI 调试断点", "AI Breakpoint"))
+
+		hitTop := rect.Y + (rect.H-16)/2
+		hitKey := fmt.Sprintf("bp-gutter:%s:%d", paneID, bp.Line)
+		hit := ui.Box(c.Key(hitKey)).
+			Absolute().Left(2).Top(hitTop).Width(16).Height(16).
+			Cursor(ui.CursorPointer).KeepFocus().
+			Tooltip(a.breakpointTooltip(bp, muted))
+
+		baseName := filepath.Base(bp.RelPath)
+		if bp.RelPath == "" {
+			baseName = filepath.Base(bp.Path)
+		}
+
+		hit.ContextMenu(func(m *ui.Menu) {
+			toggleLbl := a.tr("禁用断点", "Disable Breakpoint")
+			if !bp.IsEnabled() {
+				toggleLbl = a.tr("启用断点", "Enable Breakpoint")
+			}
+			if m.Item(toggleLbl).Chosen() {
+				next, err := a.eng.ToggleBreakpointEnabled(bp.Path, bp.Line)
+				if err != nil {
+					a.statusMsg = err.Error()
+				} else if next {
+					a.statusMsg = fmt.Sprintf(a.tr("已启用断点 %s:%d", "Enabled breakpoint %s:%d"), baseName, bp.Line)
+				} else {
+					a.statusMsg = fmt.Sprintf(a.tr("已禁用断点 %s:%d", "Disabled breakpoint %s:%d"), baseName, bp.Line)
+				}
+			}
+			if m.Item(a.tr("转为日志断点 (Logpoint)...", "Convert to Logpoint...")).Chosen() {
+				bpForLog := bp
+				if strings.TrimSpace(bpForLog.LogMessage) == "" {
+					bpForLog.LogMessage = fmt.Sprintf("%s:%d hit", baseName, bp.Line)
+				}
+				a.openBreakpointsModalFor(bpForLog)
+			}
+			if m.Item(a.tr("编辑条件 / 命中次数...", "Edit Condition / Hit Count...")).Chosen() {
+				a.openBreakpointsModalFor(bp)
+			}
+			m.Separator()
+			if m.Item(a.tr("移除断点", "Remove Breakpoint")).Chosen() {
+				_, _ = a.eng.ToggleBreakpoint(context.Background(), bp.Path, bp.Line, "", bp.Source)
+				a.statusMsg = fmt.Sprintf(a.tr("移除断点 %s:%d", "Removed breakpoint %s:%d"), baseName, bp.Line)
+			}
+		})
+
+		enabled := bp.IsEnabled()
+		isLogpoint := bp.LogMessage != ""
+		hit.Children(func() {
+			switch {
+			case muted || !enabled:
+				ringCol := p.Error.Alpha(0.55)
+				if muted {
+					ringCol = p.TextDim
+				} else if isLogpoint {
+					ringCol = p.Warning.Alpha(0.55)
+				}
+				ui.Box(c).Absolute().Left(1).Top(3).Width(10).Height(10).Radius(5).
+					Background(ui.Transparent).BorderWidth(1.5).BorderColor(ringCol)
+			case isLogpoint:
+				warnCol := p.Warning
+				ui.Box(c.Key(hitKey + ":diamond")).Absolute().Left(0).Top(2).Width(12).Height(12).
+					Draw(func(pt *ui.Painter, r ui.Rect) {
+						cx := r.X + r.W/2
+						cy := r.Y + r.H/2
+						rad := float32(4.8)
+						var path ui.Path
+						path.MoveTo(cx, cy-rad).
+							LineTo(cx+rad, cy).
+							LineTo(cx, cy+rad).
+							LineTo(cx-rad, cy).
+							Close()
+						pt.FillPath(&path, warnCol)
+					})
+			default:
+				// Normal enabled breakpoint dot is drawn by MyGo st.GutterMarks;
+				// add subtle ? / # micro-indicator for conditional or hit-count breakpoints.
+				badge := ""
+				if bp.Condition != "" {
+					badge = "?"
+				} else if bp.HitCondition != "" {
+					badge = "#"
+				}
+				if badge != "" {
+					ui.Row(c).Absolute().Left(1).Top(3).Width(10).Height(10).Center().Children(func() {
+						ui.Text(c, badge).FontSize(7.5).Bold().TextColor(p.CardBg)
+					})
+				}
+			}
+
+			if bp.Source == "ai" {
+				ui.Box(c.Key(fmt.Sprintf("ai-bp-badge:%s:%d", paneID, bp.Line))).
+					Absolute().Left(9).Top(1).Width(7).Height(7).Radius(3.5).
+					Background(p.AIViolet).BorderWidth(1).BorderColor(p.CardBg)
+			}
+		})
+
+		if hit.Clicked() {
+			_, _ = a.eng.ToggleBreakpoint(context.Background(), bp.Path, bp.Line, "", bp.Source)
+			a.statusMsg = fmt.Sprintf(a.tr("移除断点 %s:%d", "Removed breakpoint %s:%d"), baseName, bp.Line)
+		}
 	}
+}
+
+func inlineDebugCacheKey(path string, line int, bufVer uint64, vars []dap.Variable) string {
+	n := len(vars)
+	if n == 0 {
+		return ""
+	}
+	h := fnv.New64a()
+	for _, v := range vars {
+		_, _ = h.Write([]byte(v.Name))
+		_, _ = h.Write([]byte{'='})
+		_, _ = h.Write([]byte(v.Value))
+		_, _ = h.Write([]byte{0})
+	}
+	first := vars[0]
+	last := vars[n-1]
+	return fmt.Sprintf("%s:%d:%d:%d:%s=%s:%s=%s:%x",
+		path, line, bufVer, n, first.Name, first.Value, last.Name, last.Value, h.Sum64())
+}
+
+// buildInlineDebugInlays maps paused Delve variables onto their enclosing Go AST
+// declaration/assignment lines (cached on tab so we avoid re-parsing on every frame).
+func buildInlineDebugInlays(tab *editorTab, dbg *dap.Snapshot) []editor.Inlay {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || dbg == nil ||
+		dbg.State != "paused" || dbg.CurrentPath != tab.doc.AbsPath ||
+		dbg.CurrentLine <= 0 || len(dbg.Variables) == 0 {
+		if tab != nil {
+			tab.inlineDbgCacheKey = ""
+			tab.inlineDbgLines = nil
+		}
+		return nil
+	}
+	key := inlineDebugCacheKey(dbg.CurrentPath, dbg.CurrentLine, tab.doc.Buffer.Version(), dbg.Variables)
+	if tab.inlineDbgCacheKey != key {
+		tab.inlineDbgLines = engine.MapDebugInlineVars([]byte(tab.doc.Buffer.String()), dbg.CurrentLine, dbg.Variables)
+		tab.inlineDbgCacheKey = key
+	}
+	if len(tab.inlineDbgLines) == 0 {
+		return nil
+	}
+	lineCount := tab.doc.Buffer.LineCount()
+	out := make([]editor.Inlay, 0, len(tab.inlineDbgLines))
+	for _, il := range tab.inlineDbgLines {
+		if il.Line < 1 || il.Line > lineCount {
+			continue
+		}
+		txt := engine.FormatInlineDebugLine(il.Vars)
+		if txt == "" {
+			continue
+		}
+		lineEnd := tab.doc.Buffer.Offset(editor.Pos{Line: il.Line - 1, Col: 1 << 20})
+		out = append(out, editor.Inlay{
+			Offset:   lineEnd,
+			Text:     txt,
+			Trailing: true,
+			Ellipsis: "…",
+		})
+	}
+	return out
+}
+
+func buildDocumentHighlightBackgrounds(spans []engine.HighlightSpan, bufLen int, p theme.Palette) []editor.TextBackground {
+	if len(spans) == 0 || bufLen <= 0 {
+		return nil
+	}
+	out := make([]editor.TextBackground, 0, len(spans))
+	for _, sp := range spans {
+		start := sp.StartOffset
+		end := sp.EndOffset
+		if start < 0 {
+			start = 0
+		}
+		if end > bufLen {
+			end = bufLen
+		}
+		if end <= start {
+			continue
+		}
+		col := p.Accent.Alpha(0.15)
+		if sp.Kind == lsp.HighlightWrite {
+			col = p.Warning.Alpha(0.24)
+		}
+		out = append(out, editor.TextBackground{
+			Start: start,
+			End:   end,
+			Color: col,
+		})
+	}
+	return out
+}
+
+// scheduleDocumentHighlight debounces cursor-dwell textDocument/documentHighlight
+// queries by 180ms off the UI thread and commits read/write spans via a.postUI.
+func (a *App) scheduleDocumentHighlight(tab *editorTab, st *editor.State) {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || st == nil {
+		return
+	}
+	if tab.doc.LargeFile || tab.doc.BinaryFile {
+		if tab.docHighlightTimer != nil {
+			tab.docHighlightTimer.Stop()
+			tab.docHighlightTimer = nil
+		}
+		tab.docHighlights = nil
+		tab.docHighlightKey = ""
+		tab.docHighlightPendingKey = ""
+		return
+	}
+	ver := tab.doc.Buffer.Version()
+	verPrefix := fmt.Sprintf("%s:%d:", tab.doc.AbsPath, ver)
+	if tab.docHighlightKey != "" && !strings.HasPrefix(tab.docHighlightKey, verPrefix) {
+		tab.docHighlights = nil
+		tab.docHighlightKey = ""
+	}
+	if !st.Focused() {
+		return
+	}
+	off := st.Cursor()
+	key := fmt.Sprintf("%s%d", verPrefix, off)
+	if key == tab.docHighlightKey || key == tab.docHighlightPendingKey {
+		return
+	}
+	if a.eng == nil || !a.eng.IsLSPReadyForDoc(tab.doc) {
+		return
+	}
+	if tab.docHighlightTimer != nil {
+		tab.docHighlightTimer.Stop()
+	}
+	tab.docHighlightSeq++
+	seq := tab.docHighlightSeq
+	tab.docHighlightPendingKey = key
+	docRef := tab.doc
+	tab.docHighlightTimer = time.AfterFunc(180*time.Millisecond, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		spans, err := a.eng.DocumentHighlightsAtOffset(ctx, docRef, off)
+		a.postUI(func() {
+			if tab.docHighlightSeq != seq {
+				return
+			}
+			tab.docHighlightTimer = nil
+			tab.docHighlightPendingKey = ""
+			if docRef.Buffer.Version() != ver {
+				tab.docHighlights = nil
+				tab.docHighlightKey = ""
+				return
+			}
+			if err == nil {
+				tab.docHighlights = spans
+				tab.docHighlightKey = key
+			}
+		})
+	})
+}
+
+func normalizedSelection(st *editor.State) (int, int) {
+	sel := st.Selection()
+	start, end := sel.Anchor, sel.Head
+	if start > end {
+		start, end = end, start
+	}
+	return start, end
+}
+
+func spanStrictlyEncloses(sp engine.SelectionSpan, start, end int) bool {
+	return sp.StartOffset <= start && sp.EndOffset >= end && (sp.StartOffset < start || sp.EndOffset > end)
+}
+
+func nextEnclosingSelectionSpan(spans []engine.SelectionSpan, start, end int) int {
+	for i, sp := range spans {
+		if spanStrictlyEncloses(sp, start, end) {
+			return i
+		}
+	}
+	return -1
+}
+
+// extendASTSelection expands the current editor selection along the LSP
+// textDocument/selectionRange AST hierarchy, falling back immediately to
+// MyGo's native editor.SelectLarger when no LSP server is available.
+func (a *App) extendASTSelection(tab *editorTab, st *editor.State) {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || st == nil {
+		return
+	}
+	ver := tab.doc.Buffer.Version()
+	selStart, selEnd := normalizedSelection(st)
+
+	// Fast synchronous cache hit on an active selection stack for this document version.
+	if len(a.selRangeStack) > 0 && a.selRangeDocAbs == tab.doc.AbsPath && a.selRangeDocVer == ver {
+		if a.selRangeIdx >= 0 && a.selRangeIdx < len(a.selRangeStack) {
+			cur := a.selRangeStack[a.selRangeIdx]
+			if selStart == cur.StartOffset && selEnd == cur.EndOffset {
+				if a.selRangeIdx+1 < len(a.selRangeStack) {
+					a.selRangeIdx++
+					next := a.selRangeStack[a.selRangeIdx]
+					st.Select(next.StartOffset, next.EndOffset)
+				}
+				return
+			}
+		} else if a.selRangeIdx == -1 && selStart == a.selRangeBaseStart && selEnd == a.selRangeBaseEnd {
+			if idx := nextEnclosingSelectionSpan(a.selRangeStack, selStart, selEnd); idx >= 0 {
+				a.selRangeIdx = idx
+				next := a.selRangeStack[idx]
+				st.Select(next.StartOffset, next.EndOffset)
+				return
+			}
+		}
+	}
+
+	// Cache miss: clear stale stack and either fall back synchronously or query LSP async.
+	a.selRangeStack = nil
+	a.selRangeDocAbs = ""
+	a.selRangeDocVer = 0
+	a.selRangeIdx = -1
+
+	if a.eng == nil || tab.doc.LargeFile || tab.doc.BinaryFile || !a.eng.IsLSPReadyForDoc(tab.doc) {
+		st.Run(editor.SelectLarger)
+		return
+	}
+	a.winMu.RLock()
+	hasWin := a.win != nil
+	a.winMu.RUnlock()
+	if !hasWin {
+		st.Run(editor.SelectLarger)
+		return
+	}
+
+	a.selRangeSeq++
+	seq := a.selRangeSeq
+	docRef := tab.doc
+	cursor := st.Cursor()
+	baseStart, baseEnd := selStart, selEnd
+	isSplit := a.splitOpen && st == a.splitEditor
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		spans, err := a.eng.SelectionRangesAtOffset(ctx, docRef, cursor)
+		a.postUI(func() {
+			if a.selRangeSeq != seq || docRef.Buffer.Version() != ver {
+				return
+			}
+			targetSt := tab.editor
+			if isSplit && a.splitEditor != nil && a.splitAbs == docRef.AbsPath {
+				targetSt = a.splitEditor
+			}
+			if targetSt == nil {
+				return
+			}
+			curStart, curEnd := normalizedSelection(targetSt)
+			if curStart != baseStart || curEnd != baseEnd {
+				return
+			}
+			if err != nil || len(spans) == 0 {
+				targetSt.Run(editor.SelectLarger)
+				return
+			}
+			idx := nextEnclosingSelectionSpan(spans, baseStart, baseEnd)
+			if idx < 0 {
+				targetSt.Run(editor.SelectLarger)
+				return
+			}
+			a.selRangeStack = spans
+			a.selRangeDocAbs = docRef.AbsPath
+			a.selRangeDocVer = ver
+			a.selRangeBaseStart = baseStart
+			a.selRangeBaseEnd = baseEnd
+			a.selRangeIdx = idx
+			targetSt.Select(spans[idx].StartOffset, spans[idx].EndOffset)
+		})
+	}()
+}
+
+// shrinkASTSelection steps back down the cached LSP AST selection stack,
+// restoring the original caret/selection at index -1, or falls back to
+// MyGo's native editor.SelectSmaller when no matching AST stack is active.
+func (a *App) shrinkASTSelection(tab *editorTab, st *editor.State) {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || st == nil {
+		return
+	}
+	ver := tab.doc.Buffer.Version()
+	selStart, selEnd := normalizedSelection(st)
+
+	if len(a.selRangeStack) > 0 && a.selRangeDocAbs == tab.doc.AbsPath && a.selRangeDocVer == ver {
+		if a.selRangeIdx >= 0 && a.selRangeIdx < len(a.selRangeStack) {
+			cur := a.selRangeStack[a.selRangeIdx]
+			if selStart == cur.StartOffset && selEnd == cur.EndOffset {
+				a.selRangeIdx--
+				if a.selRangeIdx >= 0 && spanStrictlyEncloses(a.selRangeStack[a.selRangeIdx], a.selRangeBaseStart, a.selRangeBaseEnd) {
+					prev := a.selRangeStack[a.selRangeIdx]
+					st.Select(prev.StartOffset, prev.EndOffset)
+				} else {
+					a.selRangeIdx = -1
+					st.Select(a.selRangeBaseStart, a.selRangeBaseEnd)
+				}
+				return
+			}
+		} else if a.selRangeIdx == -1 && selStart == a.selRangeBaseStart && selEnd == a.selRangeBaseEnd {
+			if selStart != selEnd {
+				st.Run(editor.SelectSmaller)
+			}
+			return
+		}
+	}
+
+	a.selRangeStack = nil
+	a.selRangeDocAbs = ""
+	a.selRangeDocVer = 0
+	a.selRangeIdx = -1
+	st.Run(editor.SelectSmaller)
+}
+
+func tabSupportsCodeLens(tab *editorTab) bool {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || tab.doc.LargeFile || tab.doc.BinaryFile {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(tab.doc.AbsPath))
+	if base == "go.mod" || base == "go.work" {
+		return true
+	}
+	return strings.Contains(tab.doc.Buffer.String(), "//go:generate")
+}
+
+// refreshCodeLenses lazily fetches LSP CodeLenses only for go.mod, go.work, or
+// documents containing //go:generate, cached per buffer version (stored as ver+1
+// so initial version 0 is distinguished from uninitialized).
+func (a *App) refreshCodeLenses(tab *editorTab) {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || a.eng == nil {
+		return
+	}
+	ver := tab.doc.Buffer.Version()
+	wantVer := ver + 1
+	if tab.codeLensVer == wantVer || tab.codeLensLoading {
+		return
+	}
+	if !tabSupportsCodeLens(tab) {
+		if tab.codeLensSeq > 0 {
+			tab.codeLenses = nil
+		}
+		tab.codeLensVer = wantVer
+		return
+	}
+	if !a.eng.IsLSPReadyForDoc(tab.doc) {
+		return
+	}
+	tab.codeLensLoading = true
+	tab.codeLensSeq++
+	seq := tab.codeLensSeq
+	docRef := tab.doc
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		lenses, err := a.eng.CodeLensesForDoc(ctx, docRef)
+		a.postUI(func() {
+			if tab.codeLensSeq != seq {
+				return
+			}
+			tab.codeLensLoading = false
+			if err == nil && docRef.Buffer.Version() == ver {
+				tab.codeLenses = lenses
+				tab.codeLensVer = wantVer
+			}
+		})
+	}()
+}
+
+// codeLensActionBar renders a sleek 24px action pill strip above the editor when
+// on-demand LSP CodeLenses (go.mod / go.work / //go:generate) are present.
+func (a *App) codeLensActionBar(c *ui.Context, p theme.Palette, tab *editorTab) {
+	if tab == nil || len(tab.codeLenses) == 0 {
+		return
+	}
+	const maxPills = 6
+	shown := tab.codeLenses
+	extra := 0
+	if len(shown) > maxPills {
+		extra = len(shown) - maxPills
+		shown = shown[:maxPills]
+	}
+
+	ui.Row(c.Key("codelens-bar:"+tab.doc.AbsPath)).Height(24).Shrink(0).FillWidth().
+		Padding(0, 12).Gap(6).AlignItems(ui.Center).
+		Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+		ui.ScrollHorizontal(c).Grow(1).MinWidth(0).FillHeight().Gap(6).AlignItems(ui.Center).Children(func() {
+			for i, item := range shown {
+				lens := item
+				title := strings.TrimSpace(lens.Title)
+				if title == "" {
+					title = strings.TrimSpace(lens.Command)
+				}
+				if title == "" {
+					title = a.tr("执行操作", "Run Action")
+				}
+				label := title
+				if lens.Line > 0 {
+					label = fmt.Sprintf("L%d: %s", lens.Line, title)
+				}
+				pill := ui.Row(c.Key(fmt.Sprintf("codelens:%d:%d:%s", i, lens.Line, title))).
+					Height(18).Shrink(0).Padding(0, 7).Gap(4).AlignItems(ui.Center).
+					Radius(4).Background(p.Accent.Alpha(0.12)).
+					BorderWidth(1).BorderColor(p.Accent.Alpha(0.24)).
+					Cursor(ui.CursorPointer).Tooltip(label)
+				if pill.Hovered() {
+					pill.Background(p.Accent.Alpha(0.22)).BorderColor(p.Accent.Alpha(0.45))
+				}
+				pill.Children(func() {
+					theme.DrawIcon(c, theme.IconPlay, 8.5, p.Accent)
+					ui.Text(c, label).FontSize(10.5).Bold().TextColor(p.Accent).SingleLine()
+				})
+				if pill.Clicked() {
+					a.executeCodeLensAsync(tab, lens, title)
+				}
+			}
+			if extra > 0 {
+				ui.Textf(c, "+%d", extra).FontSize(10).TextColor(p.TextDim).FontFeatures("tnum").SingleLine()
+			}
+		})
+	})
+}
+
+func (a *App) executeCodeLensAsync(tab *editorTab, lens engine.CodeLensInfo, title string) {
+	if tab == nil || tab.doc == nil || a.eng == nil {
+		return
+	}
+	a.statusMsg = fmt.Sprintf(a.tr("正在执行 CodeLens: %s…", "Running CodeLens: %s…"), title)
+	docRef := tab.doc
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err := a.eng.ExecuteCodeLens(ctx, docRef, lens)
+		a.postUI(func() {
+			if err != nil {
+				a.statusMsg = fmt.Sprintf(a.tr("CodeLens 执行失败: %s", "CodeLens failed: %s"), err.Error())
+				a.notifyToast(a.tr("CodeLens 执行失败", "CodeLens Failed"), title+": "+err.Error(), "error")
+				return
+			}
+			a.statusMsg = fmt.Sprintf(a.tr("已完成 CodeLens: %s", "Completed CodeLens: %s"), title)
+			a.notifyToast(a.tr("CodeLens 执行完成", "CodeLens Completed"), title, "success")
+			tab.codeLensVer = 0
+			a.requestFilesRefresh()
+		})
+	}()
 }
 
 // renderInlineAIHunkControls draws floating per-hunk [✓ 接受] [✕ 撤销] pill bars
@@ -1928,14 +3672,18 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 	}
 
 	a.applyEditorSettings(st, p, splitTab.doc.AbsPath)
+	st.ReadOnly = splitTab.doc.ExternalReadOnly
 	st.DiffBase = splitTab.editor.DiffBase
 	st.SetDiagnostics(splitTab.doc.Buffer.Version(), a.eng.EditorDiagnostics(splitTab.doc))
 
 	// Full parity with primary editor: breakpoints, bookmarks, paused debug marker, AI line highlights & coverage
 	bps := a.eng.BreakpointsForFile(splitTab.doc.AbsPath)
+	bpMuted := a.eng.BreakpointsMuted()
 	marks := make([]editor.GutterMark, 0, len(bps)+2)
 	for _, bp := range bps {
-		marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: p.Error})
+		if !bpMuted && bp.IsEnabled() && bp.LogMessage == "" {
+			marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: p.Error})
+		}
 	}
 	for _, bmLn := range a.bookmarksForFile(splitTab.doc.AbsPath) {
 		marks = append(marks, editor.GutterMark{Line: bmLn - 1, Color: p.Accent})
@@ -1952,6 +3700,7 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 	}
 	st.GutterMarks = marks
 	st.LineBackgrounds = bgs
+	st.TextBackgrounds = buildDocumentHighlightBackgrounds(splitTab.docHighlights, splitTab.doc.Buffer.Len(), p)
 
 	ui.Column(c).Fill().BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
 		// Compact 30px Multi-Tab Strip for Right Split Pane
@@ -1964,9 +3713,10 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 						continue
 					}
 					active := abs == a.splitAbs
-					base := filepath.Base(t.doc.RelPath)
+					base := tabDisplayTitle(t.doc, abs)
 					pill := ui.Row(c.Key("stab:"+abs)).Height(22).Shrink(0).Padding(0, 5, 0, 7).Gap(4).
 						AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+						Tooltip(tabTooltipPath(t.doc, abs)).
 						Transition(theme.HoverTransition())
 					hovered := pill.Hovered()
 					if active {
@@ -1982,6 +3732,9 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 							lbl.Bold().TextColor(p.Text)
 						} else {
 							lbl.TextColor(p.TextMuted)
+						}
+						if t.doc.ExternalReadOnly {
+							ui.Text(c, "🔒").FontSize(9.5).TextColor(p.TextDim).Shrink(0)
 						}
 						dirty := t.doc.Buffer.Modified()
 						cBtn := ui.Row(c.Key("stab-close:" + abs)).Width(14).Height(14).Center().Radius(3)
@@ -2031,15 +3784,24 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 			a.binaryFilePlaceholder(c, p, splitTab)
 			return
 		}
+		if splitTab.doc.ExternalReadOnly {
+			a.externalReadOnlyBanner(c, p, splitTab)
+		}
 		if splitTab.doc.LargeFile {
 			a.largeFileBanner(c, p, splitTab)
 		}
+		if splitTab.doc.AbsPath != a.activeAbs {
+			splitTab.compSeenThisTick = false
+		}
+		a.ensurePostfixInputHook(splitTab, st)
 		ui.Box(c).Grow(1).FillWidth().Children(func() {
 			splitEdEl := editor.View(c.Key("split:"+splitTab.doc.AbsPath), st).Fill()
 			if b := splitEdEl.Bounds(); b.W > 0 && b.H > 0 {
 				a.lastSplitEditorRect = b
 			}
 			a.renderGoLandGutterRunnersForState(c, p, splitTab, st, "split")
+			a.renderInterfaceGutterMarksForState(c, p, splitTab, st, "split")
+			a.renderBreakpointGutterOverlays(c, p, splitTab, st, bps, "split")
 			if a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == splitTab.doc.AbsPath && a.gutterRunTarget.PaneID == "split" {
 				a.renderGutterRunPopup(c, p)
 			}
@@ -2048,8 +3810,18 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 
 	if ver := splitTab.doc.Buffer.Version(); ver != splitTab.lastVersion {
 		splitTab.lastVersion = ver
+		if splitTab.doc.AbsPath != a.activeAbs && splitTab.compOpen && splitTab.compSelLabel != "" && (!splitTab.compSeenThisTick || ver != splitTab.compVer) {
+			lbl, det, compVer := splitTab.compSelLabel, splitTab.compSelDetail, splitTab.compVer
+			splitTab.compOpen = false
+			splitTab.compSelLabel = ""
+			splitTab.compSelDetail = ""
+			_ = a.tryApplyPostfixCompletion(splitTab, st, compVer, lbl, det)
+		}
 		a.scheduleLSPSync(splitTab.doc)
+	} else if splitTab.doc.AbsPath != a.activeAbs && !splitTab.compSeenThisTick && splitTab.compOpen {
+		splitTab.compOpen = false
 	}
+	a.scheduleInterfaceGutterMarksForPane(splitTab, st, "split")
 }
 
 func (a *App) closeSplitTab(absPath string) {
@@ -2111,6 +3883,7 @@ func (a *App) diffPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		}
 		if wincPillBtn(c, p, "diff-save", a.tr("保存修改", "Save"), true) {
 			if err := a.eng.SaveFile(context.Background(), tab.doc.AbsPath); err == nil {
+				a.markManifestDirtyIfApplicable(tab.doc.AbsPath)
 				a.statusMsg = a.tr("已保存 ", "Saved ") + tab.doc.RelPath
 				a.refreshFiles()
 			}

@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"path"
 	"path/filepath"
 	"slices"
 
@@ -10,12 +11,62 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/deps"
+	"gode/internal/engine"
 	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
 type tabDragPayload struct {
 	Abs string
+}
+
+// tabDisplayTitle returns the concise display filename for a tab pill.
+// For virtual zip:// archive URIs, it returns the basename of the inner path (e.g. App.java)
+// rather than the raw zip:// URL.
+func tabDisplayTitle(doc *engine.Document, absPath string) string {
+	target := absPath
+	if target == "" && doc != nil {
+		target = doc.AbsPath
+	}
+	if deps.IsZipURI(target) {
+		if archivePath, innerPath, ok := deps.ParseZipURI(target); ok {
+			if innerPath != "" {
+				return path.Base(innerPath)
+			}
+			return filepath.Base(archivePath)
+		}
+	}
+	if target == "" && doc != nil && doc.RelPath != "" {
+		return filepath.Base(doc.RelPath)
+	}
+	return filepath.Base(target)
+}
+
+// tabTooltipPath returns the descriptive hover tooltip for a tab pill, including
+// read-only / external library annotations when applicable.
+func tabTooltipPath(doc *engine.Document, absPath string) string {
+	target := absPath
+	if target == "" && doc != nil {
+		target = doc.AbsPath
+	}
+	if deps.IsZipURI(target) {
+		if archivePath, innerPath, ok := deps.ParseZipURI(target); ok {
+			return filepath.Base(archivePath) + "!/" + innerPath + " " + tr("(只读)", "(Read-Only)")
+		}
+		return target + " " + tr("(只读)", "(Read-Only)")
+	}
+	if doc != nil && doc.ExternalReadOnly {
+		baseTip := target
+		if baseTip == "" {
+			baseTip = filepath.ToSlash(doc.RelPath)
+		}
+		return baseTip + " " + tr("(外部依赖只读)", "(External Read-Only)")
+	}
+	if doc != nil && doc.RelPath != "" {
+		return filepath.ToSlash(doc.RelPath)
+	}
+	return filepath.ToSlash(target)
 }
 
 // editorTopBarView renders Winc's unified 38px minimalist Editor Island top bar:
@@ -36,7 +87,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	nameCounts := make(map[string]int, len(a.openOrder))
 	for _, abs := range a.openOrder {
 		if t, ok := a.tabs[abs]; ok {
-			nameCounts[filepath.Base(t.doc.RelPath)]++
+			nameCounts[tabDisplayTitle(t.doc, abs)]++
 		}
 	}
 
@@ -130,18 +181,24 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				lastWasActive = active
 
 				relSlash := filepath.ToSlash(t.doc.RelPath)
-				base := filepath.Base(relSlash)
+				base := tabDisplayTitle(t.doc, abs)
 				parentDir := ""
 				if nameCounts[base] > 1 {
-					dir := filepath.ToSlash(filepath.Dir(relSlash))
-					if dir != "." && dir != "" {
-						parentDir = filepath.Base(dir)
+					if deps.IsZipURI(abs) {
+						if archivePath, _, ok := deps.ParseZipURI(abs); ok {
+							parentDir = filepath.Base(archivePath)
+						}
+					} else {
+						dir := filepath.ToSlash(filepath.Dir(relSlash))
+						if dir != "." && dir != "" {
+							parentDir = filepath.Base(dir)
+						}
 					}
 				}
 
 				pill := ui.Row(c.Key("tab:"+abs)).Height(theme.TabHeight).Shrink(0).Padding(0, 6, 0, 9).Gap(5).
 					AlignItems(ui.Center).Radius(theme.RadiusTab).Cursor(ui.CursorPointer).
-					Tooltip(relSlash).
+					Tooltip(tabTooltipPath(t.doc, abs)).
 					Transition(theme.HoverTransition()).
 					Drag(tabDragPayload{Abs: abs})
 				if active && shouldRevealActive {
@@ -180,7 +237,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					if active {
 						nameCol = p.Text
 					}
-					if gitCode != "" {
+					if gitCode != "" && !t.doc.ExternalReadOnly {
 						nameCol = a.treeGitColor(p, gitCode, false)
 					}
 					nameLbl := ui.Text(c, base).FontSize(12).TextColor(nameCol).MaxWidth(180).SingleLine().Ellipsis("…")
@@ -189,6 +246,9 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					}
 					if abs == a.provisionalAbs {
 						nameLbl.Italic()
+					}
+					if t.doc.ExternalReadOnly {
+						ui.Text(c, "🔒").FontSize(10).TextColor(p.TextDim).Shrink(0)
 					}
 					if parentDir != "" {
 						ui.Text(c, parentDir).FontSize(10.5).TextColor(p.TextDim).MaxWidth(90).SingleLine().Ellipsis("…")
@@ -279,7 +339,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						c.WriteClipboard(base)
 						a.statusMsg = a.tr("已复制 ", "Copied ") + base
 					}
-					if m.Item(a.tr("在访达中显示", "Reveal in Finder")).Chosen() {
+					if m.Item(a.tr("在访达中显示", "Reveal in Finder")).Disabled(deps.IsZipURI(abs)).Chosen() {
 						revealInOSFileManager(abs)
 					}
 				})
@@ -589,8 +649,18 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 							continue
 						}
 						targetAbs := abs
-						base := filepath.Base(t.doc.RelPath)
+						base := tabDisplayTitle(t.doc, targetAbs)
 						dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(t.doc.RelPath)))
+						if deps.IsZipURI(targetAbs) {
+							if archivePath, innerPath, ok := deps.ParseZipURI(targetAbs); ok {
+								innerDir := path.Dir(innerPath)
+								if innerDir == "." || innerDir == "" {
+									dir = filepath.Base(archivePath)
+								} else {
+									dir = filepath.Base(archivePath) + "!/" + innerDir
+								}
+							}
+						}
 						if dir == "." {
 							dir = ""
 						}
@@ -609,6 +679,9 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 							lbl := ui.Text(c, base).FontSize(11.5).TextColor(p.Text).SingleLine()
 							if active {
 								lbl.Bold()
+							}
+							if t.doc.ExternalReadOnly {
+								ui.Text(c, "🔒").FontSize(10).TextColor(p.TextDim).Shrink(0)
 							}
 							if dir != "" {
 								ui.Text(c, dir).FontSize(10).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
@@ -903,6 +976,7 @@ func (a *App) dirtyCloseModal(c *ui.Context, p theme.Palette) {
 					a.dirtyCloseOpen = false
 					a.dirtyCloseAbs = ""
 					if err := a.eng.SaveFile(context.Background(), abs); err == nil {
+						a.markManifestDirtyIfApplicable(abs)
 						a.refreshFiles()
 					}
 					a.closeTab(abs)
@@ -961,8 +1035,18 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 				if !ok {
 					continue
 				}
-				base := filepath.Base(t.doc.RelPath)
+				base := tabDisplayTitle(t.doc, abs)
 				dir := filepath.ToSlash(filepath.Dir(t.doc.RelPath))
+				if deps.IsZipURI(abs) {
+					if archivePath, innerPath, ok := deps.ParseZipURI(abs); ok {
+						innerDir := path.Dir(innerPath)
+						if innerDir == "." || innerDir == "" {
+							dir = filepath.Base(archivePath)
+						} else {
+							dir = filepath.Base(archivePath) + "!/" + innerDir
+						}
+					}
+				}
 				row := ui.Row(c.Key("tsw:"+abs)).Height(30).Padding(0, 10).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow)
 				if i == a.tabSwitchIdx {
 					row.Background(p.AccentFill)
@@ -978,6 +1062,9 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 					}
 					theme.DrawFileIcon(c, base, p)
 					ui.Text(c, base).FontSize(12).Bold().TextColor(fg)
+					if t.doc.ExternalReadOnly {
+						ui.Text(c, "🔒").FontSize(10).TextColor(sub).Shrink(0)
+					}
 					ui.Text(c, dir).FontSize(11).TextColor(sub).Grow(1)
 				})
 				if row.Clicked() {

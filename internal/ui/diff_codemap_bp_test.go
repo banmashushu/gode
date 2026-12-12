@@ -307,3 +307,161 @@ func TestDiffTabIDEAEditableLiveEditSaveRevertAndModeToggle(t *testing.T) {
 		t.Fatalf("expected Cmd+S to save edited untracked CLAUDE.md, got %q", string(gotClaude))
 	}
 }
+
+func TestEditableDiffRevertHunkPersistsAndClearsGitStatus(t *testing.T) {
+	ws := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@gode.dev")
+	runGit("config", "user.name", "Gode Test")
+
+	singleAbs := filepath.Join(ws, "order.go")
+	singleOrig := "package demo\n\nconst DeliveryStyleInUnit = \"in-unit\"\n\ntype OrderSource string\n"
+	singleEdited := "package demo\n\nconst DeliveryStyleInUnit = \"in-unit\"\n\n// added comment\nconst DeliveryTypeSelf = \"self\"\n\ntype OrderSource string\n"
+
+	multiAbs := filepath.Join(ws, "multi.go")
+	multiOrig := "package demo\n\nfunc A() string {\n\treturn \"a1\"\n}\n\n\n\n\n\n\n\n\n\nfunc B() string {\n\treturn \"b1\"\n}\n"
+	multiEdited := "package demo\n\nfunc A() string {\n\treturn \"a2\"\n}\n\n\n\n\n\n\n\n\n\nfunc B() string {\n\treturn \"b2\"\n}\n"
+
+	if err := os.WriteFile(singleAbs, []byte(singleOrig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(multiAbs, []byte(multiOrig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "order.go", "multi.go")
+	runGit("commit", "-m", "init")
+
+	if err := os.WriteFile(singleAbs, []byte(singleEdited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(multiAbs, []byte(multiEdited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	app := NewApp(eng, "Ask", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	app.cfg.Locale = "zh-Hans"
+	app.cfg.AutoSave = false
+	app.cfg.AutoSaveMode = "off"
+	app.refreshGit()
+
+	hasUnstaged := func(rel string) bool {
+		for _, f := range app.gitStatus.Unstaged {
+			if filepath.ToSlash(f.RelPath) == rel {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasUnstaged("order.go") || !hasUnstaged("multi.go") {
+		t.Fatalf("expected order.go and multi.go in unstaged list initially, got %+v", app.gitStatus.Unstaged)
+	}
+
+	hoverAndClickRevert := func(tt *ui.Tester, desc string) {
+		t.Helper()
+		tt.Frame()
+		found := false
+		for y := float32(120); y <= 460; y += 16 {
+			tt.Move(1000, y)
+			tt.Frame()
+			if tt.HasText("↩ 还原") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("%s: expected hover over hunk to reveal \"↩ 还原\" action button", desc)
+		}
+		if err := tt.Click("↩ 还原"); err != nil {
+			t.Fatalf("%s: click editable diff revert hunk button: %v", desc, err)
+		}
+		tt.Frame()
+	}
+
+	// 1. Open order.go ONLY in editable Diff (NOT opened in a.tabs) and click the hunk "↩ 还原" button.
+	app.openDiffTab("order.go", false)
+	dt := app.activeDiffTab()
+	if dt == nil || !app.isDiffTabEditableActive(dt) {
+		t.Fatalf("expected live-editable diff active for order.go")
+	}
+	tt := ui.NewTester(app.view, 1320, 780)
+	hoverAndClickRevert(tt, "order.go single hunk")
+
+	// Disk must be immediately reverted, buffer clean, and order.go removed from Git unstaged list!
+	gotDisk, err := os.ReadFile(singleAbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotDisk) != singleOrig {
+		t.Fatalf("expected order.go on disk reverted to HEAD; got %q", string(gotDisk))
+	}
+	if dt.EditDoc.Buffer.Modified() {
+		t.Fatalf("expected order.go buffer clean after hunk revert save")
+	}
+	if hasUnstaged("order.go") {
+		t.Fatalf("expected order.go to disappear from Git unstaged changes list after hunk revert; got %+v", app.gitStatus.Unstaged)
+	}
+	if app.isDiffTabEditableActive(dt) {
+		t.Fatalf("expected order.go diff tab to transition to zero-diff view after reverting its only hunk")
+	}
+
+	// 2. Undo (⌘Z) on the zero-diff view must restore order.go on disk, sync EditDoc, and bring it back to Git changes!
+	app.undoDiffOp(dt)
+	tt.Frame()
+	gotAfterUndo, err := os.ReadFile(singleAbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotAfterUndo) != singleEdited {
+		t.Fatalf("expected undoDiffOp to restore order.go on disk; got %q", string(gotAfterUndo))
+	}
+	if dt.EditDoc.Buffer.String() != singleEdited {
+		t.Fatalf("expected syncOpenBufferFromDisk to update diff EditDoc buffer even when not in a.tabs; got %q", dt.EditDoc.Buffer.String())
+	}
+	if !hasUnstaged("order.go") {
+		t.Fatalf("expected order.go back in Git unstaged changes list after undo")
+	}
+	if !app.isDiffTabEditableActive(dt) || len(dt.EditDiff.Hunks()) != 1 {
+		t.Fatalf("expected order.go editable diff back with 1 hunk after undo; active=%v hunks=%d", app.isDiffTabEditableActive(dt), len(dt.EditDiff.Hunks()))
+	}
+
+	// 3. Multi-hunk file: clicking "↩ 还原" persists hunk 0 to disk, keeps hunk 1 in Git status, and leaves Buffer.CanUndo() intact.
+	app.openDiffTab("multi.go", false)
+	dtMulti := app.activeDiffTab()
+	if dtMulti == nil || !app.isDiffTabEditableActive(dtMulti) || len(dtMulti.EditDiff.Hunks()) != 2 {
+		t.Fatalf("expected multi.go editable diff with 2 hunks; got active=%v", app.isDiffTabEditableActive(dtMulti))
+	}
+	hoverAndClickRevert(tt, "multi.go first hunk")
+
+	gotMultiDisk, err := os.ReadFile(multiAbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(gotMultiDisk), `"a1"`) || !strings.Contains(string(gotMultiDisk), `"b2"`) {
+		t.Fatalf("expected multi.go disk to have hunk 0 reverted (a1) and hunk 1 kept (b2); got %q", string(gotMultiDisk))
+	}
+	if !hasUnstaged("multi.go") {
+		t.Fatalf("expected multi.go still in Git unstaged changes while hunk 1 remains")
+	}
+	if !dtMulti.EditDoc.Buffer.CanUndo() {
+		t.Fatalf("expected Buffer.CanUndo() to remain true after hunk revert save")
+	}
+	dtMulti.EditDoc.Buffer.Undo()
+	if !strings.Contains(dtMulti.EditDoc.Buffer.String(), `"a2"`) {
+		t.Fatalf("expected Buffer.Undo() to restore reverted hunk 0 (a2); got %q", dtMulti.EditDoc.Buffer.String())
+	}
+}

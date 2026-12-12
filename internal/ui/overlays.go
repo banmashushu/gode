@@ -411,18 +411,22 @@ func (a *App) editorFindBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 			ui.Row(c).Gap(5).Padding(0, 0, 0, 25).AlignItems(ui.Center).FillWidth().Children(func() {
 				ui.TextInput(c, &a.findReplaceText).Grow(1).Placeholder("替换为...")
 				if wincPillBtn(c, p, "find-rep-one", "替换", false) && len(matches) > 0 {
-					m := matches[a.findMatchIdx]
-					tab.doc.Buffer.EditRemote(editor.Edit{Start: m.Start, End: m.End, Text: a.findReplaceText})
-					a.scheduleLSPSync(tab.doc)
+					if !a.warnExternalReadOnly(tab.doc) {
+						m := matches[a.findMatchIdx]
+						tab.doc.Buffer.EditRemote(editor.Edit{Start: m.Start, End: m.End, Text: a.findReplaceText})
+						a.scheduleLSPSync(tab.doc)
+					}
 				}
 				if wincPillBtn(c, p, "find-rep-all", "全部", true) && len(matches) > 0 {
-					// Apply from back to front so byte offsets stay exact.
-					for i := len(matches) - 1; i >= 0; i-- {
-						m := matches[i]
-						tab.doc.Buffer.EditRemote(editor.Edit{Start: m.Start, End: m.End, Text: a.findReplaceText})
+					if !a.warnExternalReadOnly(tab.doc) {
+						// Apply from back to front so byte offsets stay exact.
+						for i := len(matches) - 1; i >= 0; i-- {
+							m := matches[i]
+							tab.doc.Buffer.EditRemote(editor.Edit{Start: m.Start, End: m.End, Text: a.findReplaceText})
+						}
+						a.scheduleLSPSync(tab.doc)
+						a.statusMsg = fmt.Sprintf("已替换 %d 处匹配", len(matches))
 					}
-					a.scheduleLSPSync(tab.doc)
-					a.statusMsg = fmt.Sprintf("已替换 %d 处匹配", len(matches))
 				}
 			})
 		}
@@ -476,6 +480,24 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			},
 		},
 		{
+			ID: "call-hierarchy", Category: "导航", Title: "调用层级 (Call Hierarchy)",
+			Shortcut: a.shortcutHint(keymap.ActionCallHierarchy),
+			Run: func() {
+				if doc, off := a.activeNavTarget(tab); doc != nil {
+					a.openCallHierarchy(doc, off)
+				}
+			},
+		},
+		{
+			ID: "type-hierarchy", Category: "导航", Title: "类型层级 (Type Hierarchy)",
+			Shortcut: a.shortcutHint(keymap.ActionTypeHierarchy),
+			Run: func() {
+				if doc, off := a.activeNavTarget(tab); doc != nil {
+					a.openTypeHierarchy(doc, off)
+				}
+			},
+		},
+		{
 			ID: "rename-symbol", Category: "重构", Title: "跨文件重命名当前符号 (Rename)",
 			Shortcut: a.shortcutHint(keymap.ActionRenameElement),
 			Run: func() {
@@ -485,12 +507,26 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			},
 		},
 		{
+			ID: "generate-code", Category: "重构", Title: "代码生成 (Generate...)",
+			Shortcut: a.shortcutHint(keymap.ActionGenerate),
+			Run: func() {
+				a.openGenerateModal(a.currentTab())
+			},
+		},
+		{
 			ID: "quick-fix", Category: "重构", Title: "快速修复 / 自动导包 (Quick Fix)",
 			Shortcut: a.shortcutHint(keymap.ActionShowIntentionActions),
 			Run: func() {
 				if tab != nil {
 					a.openQuickFix(tab.doc, tab.editor.Cursor())
 				}
+			},
+		},
+		{
+			ID: "modernize-fixes", Category: "重构", Title: "应用 modernize 现代 Go 修复 (Apply Go modernize fixes)",
+			Shortcut: "",
+			Run: func() {
+				a.runModernizeFixes()
 			},
 		},
 		{

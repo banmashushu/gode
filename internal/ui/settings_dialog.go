@@ -34,7 +34,7 @@ var settingsNavItems = []settingsNavItem{
 	{id: "appearance", zhLabel: "外观", enLabel: "Appearance", icon: theme.IconPalette, keywords: "appearance theme light dark vscode custom layout"},
 	{id: "editor", zhLabel: "编辑器", enLabel: "Editor", icon: theme.IconCode, keywords: "editor font size thicken ligatures minimap sticky wrap cursor tab blame inlay error lens codelens"},
 	{id: "formatting", zhLabel: "格式化", enLabel: "Formatting", icon: theme.IconSymbol, keywords: "format formatting formatter autosave auto save fmt gofmt goimports gofumpt gopls prettier biome ruff black rustfmt java imports"},
-	{id: "lsp", zhLabel: "语言服务器", enLabel: "LSP Servers", icon: theme.IconCube, keywords: "lsp gopls vtsls pyright rust jdtls language server memory rss gomemlimit scope exclude 内存 聚焦 休眠 排除"},
+	{id: "lsp", zhLabel: "语言服务器", enLabel: "LSP Servers", icon: theme.IconCube, keywords: "lsp gopls vtsls pyright rust jdtls language server memory rss gomemlimit scope exclude staticcheck composite literal inlay goproxy goprivate goroot maven java_home toolchain deps build 内存 聚焦 休眠 排除 静态分析 字面量 工具链 依赖 构建 仓库"},
 	{id: "git", zhLabel: "Git", enLabel: "Git", icon: theme.IconGit, keywords: "git diff split unified blame whitespace pull merge rebase strategy sync fetch"},
 	{id: "terminal", zhLabel: "终端", enLabel: "Terminal", icon: theme.IconTerm, keywords: "terminal shell zsh bash fish venv prompt cursor blink weight debug"},
 	{id: "keymap", zhLabel: "快捷键", enLabel: "Keymap", icon: theme.IconKeyboard, keywords: "keymap shortcut idea goland vscode winc xml"},
@@ -77,6 +77,7 @@ func (a *App) persistSettings() {
 		a.eng.SetMCPPolicy(a.cfg.MCPMode, a.eng.MCPSessionAllowed())
 		a.reconfigureLSPs()
 		a.applyFormatterConfig(a.eng)
+		a.syncDepsToolchainEnv()
 	}
 	// Sync external MCP permission policy across all open workspace windows.
 	for _, other := range snapshotWindowApps() {
@@ -100,6 +101,7 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 		return
 	}
 	a.settingsPage = normalizeSettingsPage(a.settingsPage)
+	wasOpen := a.settingsOpen
 
 	wincDialog(c, p, &a.settingsOpen, 840, 580, true, func() {
 		ui.Row(c).Fill().Children(func() {
@@ -216,6 +218,9 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 			})
 		})
 	})
+	if wasOpen && !a.settingsOpen {
+		a.flushPendingToolchainApply()
+	}
 }
 
 func settingsCard(c *ui.Context, p theme.Palette, title string, body func()) {
@@ -232,14 +237,43 @@ func settingsCard(c *ui.Context, p theme.Palette, title string, body func()) {
 	})
 }
 
+func (a *App) applyLSPConfigChange() {
+	a.persistSettings()
+	for _, t := range a.tabs {
+		if t != nil {
+			t.lspInlaysVer = 0
+		}
+	}
+	if a.eng != nil {
+		a.eng.RestartLSP("go")
+	}
+}
+
 func (a *App) settingsSwitchRow(c *ui.Context, p theme.Palette, key, title, desc string, val *bool, last bool) {
+	a.settingsSwitchRowOnChange(c, p, key, title, desc, val, last, nil)
+}
+
+func (a *App) settingsSwitchRowOnChange(c *ui.Context, p theme.Palette, key, title, desc string, val *bool, last bool, onChange func()) {
 	bw := float32(1)
 	if last {
 		bw = 0
 	}
 	prev := *val
-	ui.Row(c.Key("swrow:"+key)).Padding(10, 14).Gap(12).AlignItems(ui.Center).
-		BorderWidth(0, 0, bw, 0).BorderColor(p.Border).Children(func() {
+	triggered := false
+	fire := func() {
+		if triggered {
+			return
+		}
+		triggered = true
+		if onChange != nil {
+			onChange()
+		} else {
+			a.persistSettings()
+		}
+	}
+	row := ui.Row(c.Key("swrow:"+key)).Padding(10, 14).Gap(12).AlignItems(ui.Center).
+		BorderWidth(0, 0, bw, 0).BorderColor(p.Border).Cursor(ui.CursorPointer)
+	row.Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 			ui.Text(c, title).FontSize(12.5).TextColor(p.Text)
 			if desc != "" {
@@ -247,12 +281,14 @@ func (a *App) settingsSwitchRow(c *ui.Context, p theme.Palette, key, title, desc
 			}
 		})
 		sw := ui.Switch(c.Key("sw:"+key), val).Label(title)
-		sw.OnClick(func() {
-			a.persistSettings()
-		})
+		sw.OnClick(fire)
 	})
+	if row.Clicked() {
+		*val = !*val
+		fire()
+	}
 	if *val != prev {
-		a.persistSettings()
+		fire()
 	}
 }
 
@@ -1343,6 +1379,26 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 			},
 		)
 
+		// Row 2.6: gopls staticcheck analyzers toggle
+		a.settingsSwitchRowOnChange(
+			c, p, "gopls-staticcheck",
+			a.tr("启用 gopls staticcheck 静态分析", "Enable gopls staticcheck analyzers"),
+			a.tr("启用更全面的 staticcheck Go 代码检查规则（大仓库略增 gopls 内存占用，切换后自动重新配置 gopls）", "Enable staticcheck analyzers in gopls (slightly higher RAM on large repos; reconfigures gopls)"),
+			&a.cfg.GoplsStaticcheck,
+			false,
+			a.applyLSPConfigChange,
+		)
+
+		// Row 2.7: gopls compositeLiteralTypes inlay hints toggle
+		a.settingsSwitchRowOnChange(
+			c, p, "gopls-comp-lit-types",
+			a.tr("显示结构体字面量类型提示", "Show composite literal type inlay hints"),
+			a.tr("在省略类型名的结构体 / 切片字面量旁显示 gopls 推断类型提示", "Show gopls compositeLiteralTypes inlay hints next to elided Go struct/slice literals"),
+			&a.cfg.GoplsCompositeLiteralTypes,
+			false,
+			a.applyLSPConfigChange,
+		)
+
 		// Row 3: Per-Workspace Scoped Directories (Scoped Workspace)
 		var scopedDirs []string
 		if a.eng != nil {
@@ -1402,6 +1458,8 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 			})
 		})
 	})
+
+	a.settingsToolchainCard(c, p)
 
 	settingsCard(c, p, a.tr("语言服务器通用策略", "Language Server Policy"), func() {
 		a.settingsSwitchRow(c, p, "go-mod", a.tr("Go vendor 不一致时自动降级 -mod=readonly", "Auto fallback -mod=readonly"), a.tr("无缝打开带过期 vendor/ 的 Go 仓库", "Open Go repos with stale vendor/ seamlessly"), &a.cfg.AutoModReadonly, false)
@@ -1722,6 +1780,153 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 			})
 			if a.lspCustomErr != "" {
 				ui.Text(c, a.lspCustomErr).FontSize(11).TextColor(p.Error)
+			}
+		})
+	})
+}
+
+const toolchainDebounceDelay = 450 * time.Millisecond
+
+func (a *App) cancelToolchainDebounceTimer() {
+	a.syncMu.Lock()
+	if a.toolchainDebounceTimer != nil {
+		a.toolchainDebounceTimer.Stop()
+		a.toolchainDebounceTimer = nil
+	}
+	a.syncMu.Unlock()
+}
+
+func (a *App) scheduleToolchainApply() {
+	a.toolchainDirty = true
+	a.syncMu.Lock()
+	if a.toolchainDebounceTimer != nil {
+		a.toolchainDebounceTimer.Stop()
+	}
+	var t *time.Timer
+	t = time.AfterFunc(toolchainDebounceDelay, func() {
+		a.postUI(func() {
+			a.syncMu.Lock()
+			if a.toolchainDebounceTimer == t {
+				a.toolchainDebounceTimer = nil
+			}
+			a.syncMu.Unlock()
+			if !a.toolchainDirty {
+				return
+			}
+			a.commitToolchainSettings(false)
+		})
+	})
+	a.toolchainDebounceTimer = t
+	a.syncMu.Unlock()
+}
+
+func (a *App) flushPendingToolchainApply() {
+	a.cancelToolchainDebounceTimer()
+	if !a.toolchainDirty {
+		return
+	}
+	a.commitToolchainSettings(false)
+}
+
+func (a *App) commitToolchainSettings(notify bool) {
+	a.cancelToolchainDebounceTimer()
+	a.toolchainDirty = false
+	if notify {
+		a.cfg.GoProxy = strings.TrimSpace(a.cfg.GoProxy)
+		a.cfg.GoPrivate = strings.TrimSpace(a.cfg.GoPrivate)
+		a.cfg.GoRootOverride = strings.TrimSpace(a.cfg.GoRootOverride)
+		a.cfg.MavenSettingsPath = strings.TrimSpace(a.cfg.MavenSettingsPath)
+		a.cfg.MavenRepoLocal = strings.TrimSpace(a.cfg.MavenRepoLocal)
+		a.cfg.JavaHomeOverride = strings.TrimSpace(a.cfg.JavaHomeOverride)
+	}
+	a.persistSettings()
+	a.syncDepsToolchainEnv()
+	a.invalidateExternalLibraries(true)
+	a.refreshDepsModules(true)
+	if notify {
+		a.statusMsg = a.tr("已保存并同步构建与依赖工具链配置", "Saved & synced build toolchain settings")
+		a.notifyToast(
+			a.tr("工具链配置已生效", "Toolchain Settings Saved"),
+			a.tr("已更新 Go / Maven 工具链环境并写入配置", "Updated Go / Maven toolchain overrides and saved settings"),
+			"success",
+		)
+	}
+}
+
+func (a *App) settingsToolchainCard(c *ui.Context, p theme.Palette) {
+	settingsCard(c, p, a.tr("构建与依赖工具链 (Build Systems & Toolchains)", "Build Systems & Toolchains"), func() {
+		type toolchainField struct {
+			key         string
+			label       string
+			inputLabel  string
+			placeholder string
+			val         *string
+		}
+		fields := []toolchainField{
+			{
+				key:         "tc-goproxy",
+				label:       "GOPROXY",
+				inputLabel:  a.tr("GOPROXY 输入", "GOPROXY Input"),
+				placeholder: a.tr("如 https://goproxy.cn,direct", "e.g. https://goproxy.cn,direct"),
+				val:         &a.cfg.GoProxy,
+			},
+			{
+				key:         "tc-goprivate",
+				label:       "GOPRIVATE",
+				inputLabel:  a.tr("GOPRIVATE 输入", "GOPRIVATE Input"),
+				placeholder: a.tr("如 corp.example.com/*", "e.g. corp.example.com/*"),
+				val:         &a.cfg.GoPrivate,
+			},
+			{
+				key:         "tc-goroot",
+				label:       "GOROOT",
+				inputLabel:  a.tr("GOROOT 输入", "GOROOT Input"),
+				placeholder: a.tr("留空自动检测", "Leave empty to auto-detect"),
+				val:         &a.cfg.GoRootOverride,
+			},
+			{
+				key:         "tc-maven-settings",
+				label:       "Maven settings.xml",
+				inputLabel:  a.tr("Maven settings.xml 输入", "Maven settings.xml Input"),
+				placeholder: a.tr("默认 ~/.m2/settings.xml", "Default ~/.m2/settings.xml"),
+				val:         &a.cfg.MavenSettingsPath,
+			},
+			{
+				key:         "tc-maven-repo",
+				label:       a.tr("Maven 本地仓库", "Maven Local Repo"),
+				inputLabel:  a.tr("Maven 本地仓库 输入", "Maven Local Repo Input"),
+				placeholder: a.tr("留空使用 settings.xml", "Leave empty to use settings.xml"),
+				val:         &a.cfg.MavenRepoLocal,
+			},
+			{
+				key:         "tc-java-home",
+				label:       "JAVA_HOME",
+				inputLabel:  a.tr("JAVA_HOME 输入", "JAVA_HOME Input"),
+				placeholder: a.tr("留空自动检测", "Leave empty to auto-detect"),
+				val:         &a.cfg.JavaHomeOverride,
+			},
+		}
+
+		for _, f := range fields {
+			fld := f
+			ui.Row(c.Key("tc-row:"+fld.key)).Padding(8, 14).Gap(10).AlignItems(ui.Center).FillWidth().
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				ui.Text(c, fld.label).FontSize(12).TextColor(p.Text).Width(130).Shrink(0).SingleLine()
+				inp := ui.TextInput(c.Key(fld.key), fld.val).Grow(1).
+					Label(fld.inputLabel).Placeholder(fld.placeholder)
+				if inp.Submitted() {
+					a.commitToolchainSettings(true)
+				} else if inp.Changed() {
+					a.scheduleToolchainApply()
+				}
+			})
+		}
+
+		ui.Row(c.Key("tc-footer")).Padding(9, 14).Gap(10).AlignItems(ui.Center).FillWidth().Children(func() {
+			ui.Text(c, a.tr("覆盖的环境变量将自动应用于依赖图解析、构建任务与外部库加载", "Overrides apply automatically to dependency graph loading, build actions, and external libraries")).
+				FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).Wrap()
+			if wincPillBtn(c, p, "tc-apply-btn", a.tr("保存并应用", "Save & Apply"), true) {
+				a.commitToolchainSettings(true)
 			}
 		})
 	})

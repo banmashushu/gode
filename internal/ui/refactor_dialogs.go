@@ -8,16 +8,182 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/ai"
 	"gode/internal/config"
+	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/git"
+	"gode/internal/gogen"
 	"gode/internal/theme"
 )
+
+func inspectStructFieldHasTag(src []byte, offset int) bool {
+	if _, ok := gogen.InspectStructFieldRename(src, offset, "RenamedPreview"); ok {
+		return true
+	}
+	_, ok := gogen.InspectStructFieldRename(src, offset, "RenamedPreviewAlt")
+	return ok
+}
+
+// lineColToByteOffset converts a 1-based (line, utf16-col) location (matching
+// engine.LocationInfo) into a clamped UTF-8 byte offset within src.
+func lineColToByteOffset(src []byte, line1, col1 int) int {
+	if len(src) == 0 {
+		return 0
+	}
+	targetLine := line1 - 1
+	if targetLine < 0 {
+		targetLine = 0
+	}
+	lineStart := 0
+	curLine := 0
+	for curLine < targetLine && lineStart < len(src) {
+		if src[lineStart] == '\n' {
+			curLine++
+		}
+		lineStart++
+	}
+	if lineStart >= len(src) {
+		return len(src)
+	}
+	lineEnd := lineStart
+	for lineEnd < len(src) && src[lineEnd] != '\n' {
+		lineEnd++
+	}
+	targetUTF16 := col1 - 1
+	if targetUTF16 <= 0 {
+		return lineStart
+	}
+	off := lineStart
+	utf16Col := 0
+	for off < lineEnd && utf16Col < targetUTF16 {
+		r, sz := utf8.DecodeRune(src[off:lineEnd])
+		if sz <= 0 {
+			break
+		}
+		if r >= 0x10000 {
+			utf16Col += 2
+		} else {
+			utf16Col++
+		}
+		off += sz
+	}
+	return off
+}
+
+func byteOffsetLine0(src []byte, offset int) int {
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(src) {
+		offset = len(src)
+	}
+	line := 0
+	for i := 0; i < offset; i++ {
+		if src[i] == '\n' {
+			line++
+		}
+	}
+	return line
+}
+
+func (a *App) renameTagSource() ([]byte, int, string) {
+	if a.renameDoc == nil {
+		return nil, 0, ""
+	}
+	targetAbs := strings.TrimSpace(a.renameTagTargetAbs)
+	targetOff := a.renameTagTargetOffset
+	if targetAbs == "" {
+		targetAbs = filepath.Clean(a.renameDoc.AbsPath)
+		targetOff = a.renameOffset
+	} else {
+		targetAbs = filepath.Clean(targetAbs)
+	}
+	if tab, ok := a.tabs[targetAbs]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer != nil {
+		return []byte(tab.doc.Buffer.String()), targetOff, targetAbs
+	}
+	if a.renameDoc.Buffer != nil && filepath.Clean(a.renameDoc.AbsPath) == targetAbs {
+		return []byte(a.renameDoc.Buffer.String()), targetOff, targetAbs
+	}
+	if len(a.renameTagTargetSrc) > 0 {
+		return a.renameTagTargetSrc, targetOff, targetAbs
+	}
+	return nil, 0, targetAbs
+}
+
+type resolvedRenameDeclCandidate struct {
+	absPath  string
+	line     int
+	col      int
+	diskSrc  []byte
+	hasBytes bool
+}
+
+func (a *App) applyResolvedRenameTagTarget(doc *engine.Document, seq uint64, cands []resolvedRenameDeclCandidate) {
+	if seq != a.renameSeq || !a.renameOpen || a.renameDoc != doc || a.renameHasStructTag {
+		return
+	}
+	for _, cand := range cands {
+		var targetSrc []byte
+		if tab, ok := a.tabs[cand.absPath]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer != nil {
+			if tab.doc.ExternalReadOnly {
+				continue
+			}
+			targetSrc = []byte(tab.doc.Buffer.String())
+		} else if cand.hasBytes {
+			targetSrc = cand.diskSrc
+		}
+		if len(targetSrc) == 0 {
+			continue
+		}
+		declOff := lineColToByteOffset(targetSrc, cand.line, cand.col)
+		if inspectStructFieldHasTag(targetSrc, declOff) {
+			a.renameHasStructTag = true
+			a.renameSyncTags = true
+			a.renameTagTargetAbs = cand.absPath
+			a.renameTagTargetOffset = declOff
+			a.renameTagTargetSrc = targetSrc
+			return
+		}
+	}
+}
+
+func resolveRenameDeclCandidates(ctx context.Context, eng *engine.Engine, doc *engine.Document, offset int) []resolvedRenameDeclCandidate {
+	if eng == nil || doc == nil {
+		return nil
+	}
+	locs, err := eng.DefinitionAtOffset(ctx, doc, offset)
+	if err != nil || len(locs) == 0 {
+		return nil
+	}
+	out := make([]resolvedRenameDeclCandidate, 0, len(locs))
+	for _, loc := range locs {
+		abs := filepath.Clean(strings.TrimSpace(loc.Path))
+		if abs == "" || !strings.HasSuffix(strings.ToLower(abs), ".go") {
+			continue
+		}
+		if eng.CheckWorkspaceFileWrite(abs) != nil {
+			continue
+		}
+		cand := resolvedRenameDeclCandidate{
+			absPath: abs,
+			line:    loc.Line,
+			col:     loc.Col,
+		}
+		if data, readErr := os.ReadFile(abs); readErr == nil && len(data) > 0 {
+			cand.diskSrc = data
+			cand.hasBytes = true
+		}
+		out = append(out, cand)
+	}
+	return out
+}
 
 // --- LSP Symbol Rename (⇧F6 / F2) ---
 
@@ -25,6 +191,11 @@ func (a *App) openRenameSymbol(doc *engine.Document, offset int) {
 	if doc == nil {
 		return
 	}
+	if a.warnExternalReadOnly(doc) {
+		return
+	}
+	a.renameSeq++
+	seq := a.renameSeq
 	a.renameOpen = true
 	a.renameDoc = doc
 	a.renameOffset = offset
@@ -32,11 +203,39 @@ func (a *App) openRenameSymbol(doc *engine.Document, offset int) {
 	a.renameErr = ""
 	a.renameOldName = ""
 	a.renameNewName = ""
+	a.renameHasStructTag = false
+	a.renameSyncTags = false
+	a.renameTagTargetAbs = ""
+	a.renameTagTargetOffset = 0
+	a.renameTagTargetSrc = nil
+
+	if doc.LanguageID == "go" && doc.Buffer != nil {
+		src := []byte(doc.Buffer.String())
+		if inspectStructFieldHasTag(src, offset) {
+			a.renameHasStructTag = true
+			a.renameSyncTags = true
+			a.renameTagTargetAbs = filepath.Clean(doc.AbsPath)
+			a.renameTagTargetOffset = offset
+		}
+	}
+
+	eng := a.eng
+	if eng == nil {
+		a.renameLoading = false
+		return
+	}
+	needUsageTagLookup := doc.LanguageID == "go" && !a.renameHasStructTag
 
 	if a.win == nil {
+		if needUsageTagLookup {
+			defCtx, defCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			cands := resolveRenameDeclCandidates(defCtx, eng, doc, offset)
+			defCancel()
+			a.applyResolvedRenameTagTarget(doc, seq, cands)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), lspPrepareTimeout)
 		defer cancel()
-		name, err := a.eng.PrepareRenameAtOffset(ctx, doc, offset)
+		name, err := eng.PrepareRenameAtOffset(ctx, doc, offset)
 		a.renameLoading = false
 		if err != nil {
 			a.renameErr = err.Error()
@@ -47,14 +246,28 @@ func (a *App) openRenameSymbol(doc *engine.Document, offset int) {
 		return
 	}
 
+	if needUsageTagLookup {
+		go func() {
+			defCtx, defCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer defCancel()
+			cands := resolveRenameDeclCandidates(defCtx, eng, doc, offset)
+			if len(cands) == 0 {
+				return
+			}
+			a.postUI(func() {
+				a.applyResolvedRenameTagTarget(doc, seq, cands)
+			})
+		}()
+	}
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspPrepareTimeout)
 		defer cancel()
-		name, err := a.eng.PrepareRenameAtOffset(ctx, doc, offset)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		name, err := eng.PrepareRenameAtOffset(ctx, doc, offset)
+		a.postUI(func() {
+			if seq != a.renameSeq || !a.renameOpen || a.renameDoc != doc {
+				return
+			}
 			a.renameLoading = false
 			if err != nil {
 				a.renameErr = err.Error()
@@ -71,6 +284,10 @@ func (a *App) commitRenameSymbol() {
 		a.renameOpen = false
 		return
 	}
+	if a.warnExternalReadOnly(a.renameDoc) {
+		a.renameOpen = false
+		return
+	}
 	newName := strings.TrimSpace(a.renameNewName)
 	if newName == "" {
 		a.renameErr = "请输入新的符号名称"
@@ -84,44 +301,185 @@ func (a *App) commitRenameSymbol() {
 	doc := a.renameDoc
 	offset := a.renameOffset
 	oldName := a.renameOldName
+	seq := a.renameSeq
+	eng := a.eng
+	syncTags := a.renameHasStructTag && a.renameSyncTags
+
+	var tagPlan *gogen.FieldTagRenamePlan
+	var fieldLine0 int
+	var tagTargetAbs string
+	var tagTargetDoc *engine.Document
+	var tagTargetWasSaved bool
+
+	if syncTags && doc.LanguageID == "go" {
+		if targetSrc, targetOff, abs := a.renameTagSource(); len(targetSrc) > 0 && abs != "" {
+			if plan, ok := gogen.InspectStructFieldRename(targetSrc, targetOff, newName); ok && plan != nil {
+				tagPlan = plan
+				tagTargetAbs = abs
+				if tab, ok := a.tabs[abs]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer != nil {
+					tagTargetDoc = tab.doc
+				} else if doc.Buffer != nil && filepath.Clean(doc.AbsPath) == abs {
+					tagTargetDoc = doc
+				}
+				if tagTargetDoc != nil && tagTargetDoc.Buffer != nil {
+					// Capture clean/saved state BEFORE eng.RenameAtOffset mutates the buffer!
+					tagTargetWasSaved = !tagTargetDoc.Buffer.Modified()
+					clamped := max(0, min(plan.TagStartOffset, tagTargetDoc.Buffer.Len()))
+					fieldLine0 = tagTargetDoc.Buffer.Pos(clamped).Line
+				} else {
+					tagTargetWasSaved = true
+					fieldLine0 = byteOffsetLine0(targetSrc, plan.TagStartOffset)
+				}
+			}
+		}
+	}
+
 	a.renameLoading = true
 	a.renameErr = ""
 
-	if a.win == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
-		defer cancel()
-		files, err := a.eng.RenameAtOffset(ctx, doc, offset, newName)
+	finishRename := func(files []string, err error) {
+		if seq != a.renameSeq {
+			return
+		}
 		a.renameLoading = false
 		if err != nil {
 			a.renameErr = err.Error()
 			return
 		}
+		tagSynced := false
+		if tagPlan != nil {
+			// Re-resolve in case target file is open in tabs.
+			targetDoc := tagTargetDoc
+			if targetDoc == nil && tagTargetAbs != "" {
+				if tab, ok := a.tabs[tagTargetAbs]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer != nil {
+					targetDoc = tab.doc
+				}
+			}
+			if targetDoc != nil && !targetDoc.ExternalReadOnly {
+				if a.applyStructTagRenameSync(targetDoc, fieldLine0, tagPlan) {
+					tagSynced = true
+					if tagTargetWasSaved && a.eng != nil {
+						_ = a.eng.SaveFile(context.Background(), targetDoc.AbsPath)
+					}
+				}
+			} else if tagTargetAbs != "" {
+				if a.applyStructTagRenameSyncToClosedFile(tagTargetAbs, fieldLine0, tagPlan) {
+					tagSynced = true
+				}
+			}
+		}
 		a.renameOpen = false
 		a.refreshFiles()
 		a.refreshGit()
-		a.statusMsg = fmt.Sprintf("已将 %s 重命名为 %s（更新 %d 个文件）", oldName, newName, len(files))
+		if tagSynced {
+			a.statusMsg = fmt.Sprintf("已将 %s 重命名为 %s 并同步更新 struct tag（更新 %d 个文件）", oldName, newName, len(files))
+		} else {
+			a.statusMsg = fmt.Sprintf("已将 %s 重命名为 %s（更新 %d 个文件）", oldName, newName, len(files))
+		}
+	}
+
+	if a.win == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
+		defer cancel()
+		files, err := eng.RenameAtOffset(ctx, doc, offset, newName)
+		finishRename(files, err)
 		return
 	}
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
 		defer cancel()
-		files, err := a.eng.RenameAtOffset(ctx, doc, offset, newName)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			a.renameLoading = false
-			if err != nil {
-				a.renameErr = err.Error()
-				return
-			}
-			a.renameOpen = false
-			a.refreshFiles()
-			a.refreshGit()
-			a.statusMsg = fmt.Sprintf("已将 %s 重命名为 %s（更新 %d 个文件）", oldName, newName, len(files))
+		files, err := eng.RenameAtOffset(ctx, doc, offset, newName)
+		a.postUI(func() {
+			finishRename(files, err)
 		})
 	}()
+}
+
+// replaceStructTagInBuffer replaces plan.OldTag with plan.NewTag on fieldLine0
+// (or within ±5 nearby lines when surrounding rename edits shifted lines),
+// using EditRemote to stay undo-coherent with Engine.ApplyWorkspaceEdit.
+func replaceStructTagInBuffer(buf *editor.Buffer, fieldLine0 int, plan *gogen.FieldTagRenamePlan) bool {
+	if buf == nil || plan == nil || plan.OldTag == "" || plan.NewTag == "" || plan.OldTag == plan.NewTag {
+		return false
+	}
+	text := buf.String()
+	lineCount := buf.LineCount()
+	if lineCount <= 0 {
+		return false
+	}
+
+	replaceOnLine := func(line0 int, requireNewField bool) bool {
+		if line0 < 0 || line0 >= lineCount {
+			return false
+		}
+		lineStart := buf.Offset(editor.Pos{Line: line0, Col: 0})
+		lineEnd := buf.Offset(editor.Pos{Line: line0, Col: 1 << 20})
+		if lineStart < 0 || lineEnd < lineStart || lineEnd > len(text) {
+			return false
+		}
+		lineStr := text[lineStart:lineEnd]
+		if requireNewField && plan.NewFieldName != "" && !strings.Contains(lineStr, plan.NewFieldName) {
+			return false
+		}
+		idx := strings.Index(lineStr, plan.OldTag)
+		if idx < 0 {
+			return false
+		}
+		tagStart := lineStart + idx
+		tagEnd := tagStart + len(plan.OldTag)
+		buf.EditRemote(editor.Edit{
+			Start: tagStart,
+			End:   tagEnd,
+			Text:  plan.NewTag,
+		})
+		return true
+	}
+
+	if replaceOnLine(fieldLine0, false) {
+		return true
+	}
+	for delta := 1; delta <= 5; delta++ {
+		if replaceOnLine(fieldLine0-delta, true) || replaceOnLine(fieldLine0+delta, true) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyStructTagRenameSync updates the struct field tag on fieldLine0 (or a nearby
+// line if surrounding edits shifted line numbers) from plan.OldTag to plan.NewTag.
+func (a *App) applyStructTagRenameSync(doc *engine.Document, fieldLine0 int, plan *gogen.FieldTagRenamePlan) bool {
+	if doc == nil || doc.Buffer == nil || doc.ExternalReadOnly {
+		return false
+	}
+	if !replaceStructTagInBuffer(doc.Buffer, fieldLine0, plan) {
+		return false
+	}
+	a.syncGeneratedDoc(doc)
+	return true
+}
+
+func (a *App) applyStructTagRenameSyncToClosedFile(absPath string, fieldLine0 int, plan *gogen.FieldTagRenamePlan) bool {
+	absPath = filepath.Clean(strings.TrimSpace(absPath))
+	if absPath == "" || plan == nil || plan.OldTag == "" || plan.NewTag == "" || plan.OldTag == plan.NewTag {
+		return false
+	}
+	if a.eng != nil && a.eng.CheckWorkspaceFileWrite(absPath) != nil {
+		return false
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return false
+	}
+	tmpBuf := editor.NewBuffer(string(data))
+	if !replaceStructTagInBuffer(tmpBuf, fieldLine0, plan) {
+		return false
+	}
+	if err := os.WriteFile(absPath, []byte(tmpBuf.String()), 0o644); err != nil {
+		return false
+	}
+	return true
 }
 
 func (a *App) renameModal(c *ui.Context, p theme.Palette) {
@@ -147,6 +505,45 @@ func (a *App) renameModal(c *ui.Context, p theme.Palette) {
 				inp := ui.TextInput(c, &a.renameNewName).FillWidth().AutoFocus().Placeholder("输入新符号名...")
 				if inp.Submitted() {
 					submitted = true
+				}
+			}
+
+			if a.renameHasStructTag && a.renameDoc != nil {
+				targetSrc, targetOff, targetAbs := a.renameTagSource()
+				if len(targetSrc) > 0 {
+					chkLabel := "同步更新 json/yaml/db struct tag"
+					if targetAbs != "" && filepath.Clean(a.renameDoc.AbsPath) != targetAbs {
+						chkLabel = fmt.Sprintf("同步更新 json/yaml/db struct tag (%s)", filepath.Base(targetAbs))
+					}
+					ui.Column(c.Key("ren-tag-sync-box")).FillWidth().Gap(6).Children(func() {
+						chkRow := ui.Row(c.Key("ren-sync-tags-row")).FillWidth().Gap(7).AlignItems(ui.Center).
+							Padding(2, 0).Cursor(ui.CursorPointer)
+						var chkClicked bool
+						chkRow.Children(func() {
+							if wincMicroCheckbox(c, p, "ren-sync-tags-chk", a.renameSyncTags, "同步更新 struct tag") {
+								chkClicked = true
+								a.renameSyncTags = !a.renameSyncTags
+							}
+							ui.Text(c, chkLabel).FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…")
+						})
+						if chkRow.Clicked() && !chkClicked {
+							a.renameSyncTags = !a.renameSyncTags
+						}
+
+						candidate := strings.TrimSpace(a.renameNewName)
+						if a.renameSyncTags && candidate != "" && candidate != a.renameOldName {
+							if plan, ok := gogen.InspectStructFieldRename(targetSrc, targetOff, candidate); ok && plan != nil {
+								preview := fmt.Sprintf("%s → %s", plan.OldTag, plan.NewTag)
+								ui.Row(c.Key("ren-tag-preview")).FillWidth().Padding(5, 8).Radius(5).
+									Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+									txt := ui.Text(c, preview).FontSize(11).TextColor(p.Accent).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+									if a.cfg.FontFamily != "" {
+										txt.Font(a.cfg.FontFamily)
+									}
+								})
+							}
+						}
+					})
 				}
 			}
 
@@ -499,6 +896,8 @@ func (a *App) addFolderToWorkspace(dir string) {
 	invalidateTreeModTimeCache()
 	a.refreshFiles()
 	a.refreshGit()
+	a.invalidateExternalLibraries(true)
+	a.refreshDepsModules(false)
 	a.statusMsg = fmt.Sprintf(a.tr("已添加目录到工作区: %s", "Added folder to workspace: %s"), root.Name)
 	a.notifyToast(a.tr("已添加到工作区", "Folder Added to Workspace"), root.Name, "success")
 }
@@ -595,6 +994,33 @@ func (a *App) removeFolderFromWorkspace(dir string) {
 	invalidateTreeModTimeCache()
 	a.refreshFiles()
 	a.refreshGit()
+	for k := range a.depsGraphs {
+		if k == cleanDir || strings.HasPrefix(k, prefix) {
+			delete(a.depsGraphs, k)
+		}
+	}
+	for k := range a.depsLoading {
+		if k == cleanDir || strings.HasPrefix(k, prefix) {
+			delete(a.depsLoading, k)
+		}
+	}
+	for k := range a.depsErrors {
+		if k == cleanDir || strings.HasPrefix(k, prefix) {
+			delete(a.depsErrors, k)
+		}
+	}
+	for k := range a.depsActiveProfiles {
+		if k == cleanDir || strings.HasPrefix(k, prefix) {
+			delete(a.depsActiveProfiles, k)
+		}
+	}
+	for k := range a.manifestDirtyPaths {
+		if k == cleanDir || strings.HasPrefix(k, prefix) {
+			delete(a.manifestDirtyPaths, k)
+		}
+	}
+	a.invalidateExternalLibraries(true)
+	a.refreshDepsModules(false)
 	a.statusMsg = fmt.Sprintf(a.tr("已从工作区移除: %s", "Removed from workspace: %s"), removedName)
 	a.notifyToast(a.tr("已从工作区移除", "Folder Removed"), removedName, "info")
 }
@@ -715,6 +1141,18 @@ func (a *App) switchWorkspace(dir string) {
 	a.usagesCollapsed = nil
 	a.findBarOpen = false
 	a.renameOpen = false
+	a.renameDoc = nil
+	a.renameTagTargetAbs = ""
+	a.renameTagTargetOffset = 0
+	a.renameTagTargetSrc = nil
+	a.renameHasStructTag = false
+	a.renameSyncTags = false
+	a.genModalOpen = false
+	a.genDoc = nil
+	a.genStruct = nil
+	a.genFunc = nil
+	a.genStructFallback = false
+	a.genFuncFallback = false
 	a.quickFixOpen = false
 	a.projectPickerOpen = false
 	a.lspScopeOpen = false
@@ -733,6 +1171,69 @@ func (a *App) switchWorkspace(dir string) {
 	a.gitCommitMsg = ""
 	a.gitAmend = false
 	a.page = 0
+
+	// Reset Dependencies, External Libraries, Hierarchy, Profiler/Diff, Benchstat, and Selection state.
+	a.cancelDepsAction()
+	a.depsSeq++
+	a.depsActionSeq++
+	a.depsModules = nil
+	a.depsGraphs = make(map[string]*deps.DependencyGraph)
+	a.depsLoading = make(map[string]bool)
+	a.depsErrors = make(map[string]string)
+	a.depsExpandedNodes = make(map[string]bool)
+	a.depsActiveProfiles = make(map[string]map[string]bool)
+	a.depsFilterQuery = ""
+	a.depsActionRunning = false
+	a.depsActionTitle = ""
+	a.depsActionOutput = ""
+	a.depsUpdatingUpdates = false
+	a.depsCheckingVulns = false
+	a.manifestDirtyPaths = nil
+
+	a.extLibsSeq++
+	a.extLibsRoots = nil
+	a.extLibsLoaded = false
+	a.extLibsLoading = false
+	a.extLibsNodeOpen = make(map[string]bool)
+	a.extLibsDirCache = make(map[string][]engine.ExternalDirEntry)
+
+	a.hierSeq++
+	a.hierMode = ""
+	a.hierDirection = ""
+	a.hierSymbol = ""
+	a.hierRoots = nil
+	a.hierExpanded = nil
+	a.hierChildren = nil
+	a.hierLoadingKeys = nil
+	a.hierSelectedKey = ""
+	a.hierSelectedNode = nil
+	a.hierLoading = false
+	a.hierErr = ""
+
+	a.profFlameSearch = ""
+	a.profFlameZoomPath = nil
+	a.profFlameHovered = nil
+	a.profDiffBasePath = ""
+	a.profDiffGraph = nil
+	a.profDiffLoading = false
+	a.profDiffErr = ""
+	a.profFlameHits = nil
+	a.selectedProfIdx = 0
+
+	a.benchPkgInput = ""
+	a.benchRegexInput = ""
+	a.benchCountInput = ""
+	a.benchLabelInput = ""
+	a.benchRunning = false
+	a.benchErr = ""
+	a.benchBaseID = ""
+	a.benchCurrID = ""
+
+	a.selRangeStack = nil
+	a.selRangeDocAbs = ""
+	a.selRangeIdx = 0
+	a.discoveredMains = nil
+	a.discoveredMainsRoot = ""
 
 	a.gitRepo = git.NewRepo(dir)
 	a.activeGitRoot = a.gitRepo.Root()
@@ -758,6 +1259,12 @@ func (a *App) switchWorkspace(dir string) {
 	newEng.ConfigureLSPs(lspConfigs)
 	a.applyFormatterConfig(newEng)
 	newEng.SetAutoStartLSP(true)
+
+	// Re-detect dependency modules (and refresh External Libraries if expanded) for the new workspace.
+	a.refreshDepsModules(false)
+	if a.extLibsExpanded {
+		a.refreshExternalLibrariesAsync()
+	}
 
 	// Start progressive Git refresh immediately (Stage 1 status returns in ~30-60ms).
 	a.refreshGit()
