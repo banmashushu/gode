@@ -1024,6 +1024,8 @@ func (p Palette) BuildEditorTheme() *editor.Theme {
 	et.Tokens[editor.TokenOperator] = editor.TokenStyle{Color: p.SynText}
 	et.Tokens[editor.TokenType] = editor.TokenStyle{Color: p.SynType}
 	et.Tokens[editor.TokenFunction] = editor.TokenStyle{Color: p.SynFunc}
+	et.Tokens[editor.TokenConstant] = editor.TokenStyle{Color: p.SynNumber}
+	et.Tokens[editor.TokenProperty] = editor.TokenStyle{Color: mixColor(p.SynFunc, p.SynText, 0.45)}
 	et.Tokens[editor.TokenString] = editor.TokenStyle{Color: p.SynString}
 	et.Tokens[editor.TokenNumber] = editor.TokenStyle{Color: p.SynNumber}
 	et.Tokens[editor.TokenComment] = editor.TokenStyle{Color: p.SynComment, Italic: true}

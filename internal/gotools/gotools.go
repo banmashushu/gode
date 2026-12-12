@@ -4,14 +4,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // TestRequest configures a structured `go test -json` run.
@@ -262,6 +266,7 @@ type ProfileRequest struct {
 	Bench       string `json:"bench,omitempty"`      // -bench regex, default "."
 	BenchTime   string `json:"bench_time,omitempty"` // e.g. "1s" (default "500ms")
 	URL         string `json:"url,omitempty"`        // Optional live pprof URL instead of running benchmarks
+	Label       string `json:"label,omitempty"`      // Optional snapshot label
 	ModReadonly bool   `json:"mod_readonly,omitempty"`
 }
 
@@ -277,16 +282,134 @@ type ProfileEntry struct {
 	Line     int    `json:"line,omitempty"`
 }
 
-// ProfileReport holds structured pprof Top-N hotspot results.
+// ProfileReport holds structured pprof Top-N hotspot results and optional flamegraph data.
 type ProfileReport struct {
-	Kind    string         `json:"kind"`
-	Target  string         `json:"target"`
-	Summary string         `json:"summary"`
-	Top     []ProfileEntry `json:"top"`
-	Raw     string         `json:"raw,omitempty"`
+	ID              string         `json:"id,omitempty"`
+	Label           string         `json:"label,omitempty"`
+	Kind            string         `json:"kind"`
+	Target          string         `json:"target"`
+	ProfilePath     string         `json:"profile_path,omitempty"` // persisted .prof path on disk
+	CapturedAt      time.Time      `json:"captured_at,omitempty"`
+	Summary         string         `json:"summary"`
+	Top             []ProfileEntry `json:"top"`
+	FlameRoot       *FlameNode     `json:"flame_root,omitempty"`
+	FlameSampleType string         `json:"flame_sample_type,omitempty"`
+	FlameSampleUnit string         `json:"flame_sample_unit,omitempty"`
+	Raw             string         `json:"raw,omitempty"`
 }
 
-// RunProfile captures a pprof profile (via `go test -bench` or live URL) and parses Top-N hotspots.
+const maxProfileSnapshots = 10
+
+var profileSnapshotMu sync.Mutex
+
+func profileSnapshotDir(rootDir string) string {
+	key := strings.TrimSpace(rootDir)
+	if key == "" {
+		key = "."
+	}
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+	key = filepath.Clean(key)
+	sum := sha256.Sum256([]byte(key))
+	hash8 := fmt.Sprintf("%x", sum[:4])
+	return filepath.Join(os.TempDir(), "gode-pprof-snapshots", hash8)
+}
+
+func sanitizeProfileKind(kind string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(kind)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "profile"
+	}
+	return b.String()
+}
+
+func allocateProfileSnapshotPath(rootDir, kind string, now time.Time) (string, error) {
+	profileSnapshotMu.Lock()
+	defer profileSnapshotMu.Unlock()
+
+	dir := profileSnapshotDir(rootDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	safeKind := sanitizeProfileKind(kind)
+	ts := now.UTC().Format("20060102-150405.000000000")
+	base := fmt.Sprintf("%s-%s.prof", ts, safeKind)
+	candidate := filepath.Join(dir, base)
+	for i := 1; ; i++ {
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate, nil
+		}
+		candidate = filepath.Join(dir, fmt.Sprintf("%s-%d-%s.prof", ts, i, safeKind))
+	}
+}
+
+func pruneProfileSnapshots(dir string, maxKeep int) {
+	if maxKeep <= 0 {
+		return
+	}
+	profileSnapshotMu.Lock()
+	defer profileSnapshotMu.Unlock()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type snapFile struct {
+		path    string
+		name    string
+		modTime time.Time
+	}
+	var files []snapFile
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".prof") {
+			continue
+		}
+		// Skip pinned snapshots (either ".pinned.prof" or a "<file>.pin" sidecar marker).
+		if strings.HasSuffix(name, ".pinned.prof") {
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		if _, pinErr := os.Stat(fullPath + ".pin"); pinErr == nil {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		files = append(files, snapFile{
+			path:    fullPath,
+			name:    name,
+			modTime: info.ModTime(),
+		})
+	}
+	if len(files) <= maxKeep {
+		return
+	}
+	// Sort newest first; break ties by filename descending (timestamp prefix).
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.After(files[j].modTime)
+		}
+		return files[i].name > files[j].name
+	})
+	for _, f := range files[maxKeep:] {
+		_ = os.Remove(f.path)
+	}
+}
+
+// RunProfile captures a pprof profile (via `go test -bench` or live URL), persists the
+// `.prof` snapshot in the per-workspace cache, parses Top-N hotspots, and builds the
+// best-effort flamegraph tree.
 func RunProfile(ctx context.Context, rootDir string, req ProfileRequest) (*ProfileReport, error) {
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	if kind == "" {
@@ -294,12 +417,31 @@ func RunProfile(ctx context.Context, rootDir string, req ProfileRequest) (*Profi
 	}
 
 	var pprofSource string
-	var cleanup func()
+	var target string
 
 	if strings.TrimSpace(req.URL) != "" {
-		pprofSource = strings.TrimSpace(req.URL)
-		if strings.HasPrefix(pprofSource, "-") {
-			return nil, fmt.Errorf("invalid profile source %q", pprofSource)
+		origURL := strings.TrimSpace(req.URL)
+		if strings.HasPrefix(origURL, "-") {
+			return nil, fmt.Errorf("invalid profile source %q", origURL)
+		}
+		target = origURL
+		pprofSource = origURL
+
+		// Best-effort persist fetched profile locally so diff/flamegraph reuse one capture.
+		if profFile, err := allocateProfileSnapshotPath(rootDir, kind, time.Now()); err == nil {
+			saveCmd := exec.CommandContext(ctx, "go", "tool", "pprof", "-proto", "-output="+profFile, origURL)
+			saveCmd.Dir = rootDir
+			saveCmd.Env = os.Environ()
+			if saveErr := saveCmd.Run(); saveErr == nil {
+				if info, statErr := os.Stat(profFile); statErr == nil && info.Size() > 0 {
+					pprofSource = profFile
+					pruneProfileSnapshots(filepath.Dir(profFile), maxProfileSnapshots)
+				} else {
+					_ = os.Remove(profFile)
+				}
+			} else {
+				_ = os.Remove(profFile)
+			}
 		}
 	} else {
 		switch kind {
@@ -307,14 +449,6 @@ func RunProfile(ctx context.Context, rootDir string, req ProfileRequest) (*Profi
 		default:
 			return nil, fmt.Errorf("unsupported profile kind %q", kind)
 		}
-		tmpDir, err := os.MkdirTemp("", "gode-pprof-*")
-		if err != nil {
-			return nil, err
-		}
-		cleanup = func() { _ = os.RemoveAll(tmpDir) }
-		defer cleanup()
-
-		profFile := filepath.Join(tmpDir, kind+".prof")
 		pkg := strings.TrimSpace(req.Package)
 		if pkg == "" {
 			pkg = "."
@@ -329,6 +463,11 @@ func RunProfile(ctx context.Context, rootDir string, req ProfileRequest) (*Profi
 		benchTime := strings.TrimSpace(req.BenchTime)
 		if benchTime == "" {
 			benchTime = "500ms"
+		}
+
+		profFile, err := allocateProfileSnapshotPath(rootDir, kind, time.Now())
+		if err != nil {
+			return nil, err
 		}
 
 		args := []string{"test"}
@@ -353,12 +492,16 @@ func RunProfile(ctx context.Context, rootDir string, req ProfileRequest) (*Profi
 		cmd.Env = os.Environ()
 		out, err := cmd.CombinedOutput()
 		if err != nil {
+			_ = os.Remove(profFile)
 			return nil, fmt.Errorf("profile run failed: %v\n%s", err, strings.TrimSpace(string(out)))
 		}
-		if _, statErr := os.Stat(profFile); statErr != nil {
+		if info, statErr := os.Stat(profFile); statErr != nil || info.Size() == 0 {
+			_ = os.Remove(profFile)
 			return nil, fmt.Errorf("no profile samples generated for %q in %s\n%s", kind, pkg, strings.TrimSpace(string(out)))
 		}
+		pruneProfileSnapshots(filepath.Dir(profFile), maxProfileSnapshots)
 		pprofSource = profFile
+		target = profFile
 	}
 
 	pprofCmd := exec.CommandContext(ctx, "go", "tool", "pprof", "-top", "-lines", "-nodecount=25", pprofSource)
@@ -370,9 +513,13 @@ func RunProfile(ctx context.Context, rootDir string, req ProfileRequest) (*Profi
 
 	raw := string(pprofOut)
 	report := &ProfileReport{
-		Kind:   kind,
-		Target: pprofSource,
-		Raw:    raw,
+		ID:          filepath.Base(pprofSource),
+		Label:       strings.TrimSpace(req.Label),
+		Kind:        kind,
+		Target:      target,
+		ProfilePath: pprofSource,
+		CapturedAt:  time.Now(),
+		Raw:         raw,
 	}
 
 	var summaryLines []string
@@ -390,36 +537,148 @@ func RunProfile(ctx context.Context, rootDir string, req ProfileRequest) (*Profi
 			summaryLines = append(summaryLines, trim)
 			continue
 		}
-		fields := strings.Fields(trim)
-		if len(fields) >= 6 {
-			fnRaw := strings.Join(fields[5:], " ")
-			fnName, fileRef, lineNum := splitPprofFuncLocation(fnRaw)
-			report.Top = append(report.Top, ProfileEntry{
-				Flat:     fields[0],
-				FlatPct:  fields[1],
-				SumPct:   fields[2],
-				Cum:      fields[3],
-				CumPct:   fields[4],
-				Function: fnName,
-				File:     fileRef,
-				Line:     lineNum,
-			})
+		if entry, ok := parsePprofTopLine(trim); ok {
+			report.Top = append(report.Top, entry)
 		}
 	}
 	report.Summary = strings.Join(summaryLines, " | ")
+
+	// Best-effort flamegraph generation: keep Top-N results intact if `-raw` fails.
+	if fg, fgErr := BuildFlamegraph(ctx, rootDir, pprofSource); fgErr == nil && fg != nil {
+		report.FlameRoot = fg.Root
+		report.FlameSampleType = fg.SampleType
+		report.FlameSampleUnit = fg.SampleUnit
+	}
 	return report, nil
 }
 
+// parsePprofTopLine parses one row of `go tool pprof -top -lines` preserving
+// exact whitespace inside the trailing function + file:line column.
+func parsePprofTopLine(trim string) (ProfileEntry, bool) {
+	var cols [5]string
+	rest := trim
+	for i := 0; i < 5; i++ {
+		rest = strings.TrimLeft(rest, " \t")
+		if rest == "" {
+			return ProfileEntry{}, false
+		}
+		idx := strings.IndexAny(rest, " \t")
+		if idx < 0 {
+			return ProfileEntry{}, false
+		}
+		cols[i] = rest[:idx]
+		rest = rest[idx:]
+	}
+	fnRaw := strings.TrimSpace(rest)
+	if fnRaw == "" {
+		return ProfileEntry{}, false
+	}
+	fnName, fileRef, lineNum := splitPprofFuncLocation(fnRaw)
+	return ProfileEntry{
+		Flat:     cols[0],
+		FlatPct:  cols[1],
+		SumPct:   cols[2],
+		Cum:      cols[3],
+		CumPct:   cols[4],
+		Function: fnName,
+		File:     fileRef,
+		Line:     lineNum,
+	}, true
+}
+
 func splitPprofFuncLocation(raw string) (fn, file string, line int) {
-	// With `-lines`, pprof formats the trailing column as: `pkg.Func /abs/or/rel/file.go:123`
-	parts := strings.Fields(raw)
-	if len(parts) >= 2 {
-		loc := parts[len(parts)-1]
-		if colon := strings.LastIndexByte(loc, ':'); colon > 0 {
-			if n, err := strconv.Atoi(loc[colon+1:]); err == nil && n > 0 {
-				return strings.Join(parts[:len(parts)-1], " "), loc[:colon], n
+	// With `-lines`, pprof formats the trailing column as:
+	//   `pkg.Func /abs/or/rel/file.go:123`
+	//   `pkg.Func /Users/me/My Project/file.go:123 (inline)`
+	//   `pkg.Func C:\Users\My User\proj\file.go:123`
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", 0
+	}
+
+	core := trimmed
+	if strings.HasSuffix(core, " (inline)") {
+		core = strings.TrimRight(strings.TrimSuffix(core, " (inline)"), " \t")
+	}
+
+	colon := strings.LastIndexByte(core, ':')
+	if colon <= 0 || colon >= len(core)-1 {
+		return raw, "", 0
+	}
+	n, err := strconv.Atoi(core[colon+1:])
+	if err != nil || n <= 0 {
+		return raw, "", 0
+	}
+
+	prefix := core[:colon]
+	splitIdx := findPprofLocationSplit(prefix)
+	if splitIdx <= 0 {
+		return raw, "", 0
+	}
+	fnPart := strings.TrimRight(prefix[:splitIdx], " \t")
+	filePart := strings.TrimLeft(prefix[splitIdx:], " \t")
+	if fnPart == "" || filePart == "" {
+		return raw, "", 0
+	}
+	return fnPart, filePart, n
+}
+
+func findPprofLocationSplit(prefix string) int {
+	// Pass 1: prefer the first whitespace boundary followed directly by an
+	// absolute Unix path (`/...`), Windows drive path (`C:\...` or `C:/...`),
+	// or Windows UNC path (`\\...`), so paths with spaces and C++/generic
+	// function names containing spaces both split accurately.
+	for i := 0; i < len(prefix); {
+		if prefix[i] != ' ' && prefix[i] != '\t' {
+			i++
+			continue
+		}
+		wsStart := i
+		for i < len(prefix) && (prefix[i] == ' ' || prefix[i] == '\t') {
+			i++
+		}
+		if wsStart > 0 && i < len(prefix) && startsLikeAbsolutePath(prefix[i:]) {
+			return wsStart
+		}
+	}
+
+	// Pass 2: relative file paths (which may also contain spaces, e.g.
+	// `example.com/app.Run pkg/my dir/work.go`) begin after the first
+	// whitespace outside balanced (), [], <> signature brackets.
+	depth := 0
+	firstWS := -1
+	for i := 0; i < len(prefix); i++ {
+		switch prefix[i] {
+		case '(', '[', '<':
+			depth++
+		case ')', ']', '>':
+			if depth > 0 {
+				depth--
+			}
+		case ' ', '\t':
+			if i > 0 {
+				if firstWS < 0 {
+					firstWS = i
+				}
+				if depth == 0 {
+					return i
+				}
 			}
 		}
 	}
-	return raw, "", 0
+	return firstWS
+}
+
+func startsLikeAbsolutePath(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '/' || strings.HasPrefix(s, `\\`) {
+		return true
+	}
+	if len(s) >= 3 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) &&
+		s[1] == ':' && (s[2] == '\\' || s[2] == '/') {
+		return true
+	}
+	return false
 }

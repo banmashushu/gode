@@ -8,9 +8,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
+
+// DebugPathMapping maps a local workspace source path to a remote/container build path.
+type DebugPathMapping struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
 
 // RunConfig describes one Run/Debug/Task configuration saved per workspace.
 // Existing Go-focused fields (Mode, Package, Args, Env, BuildFlags, WorkDir)
@@ -18,13 +25,18 @@ import (
 // Command, CommandArgs, CommandEnv, WorkingDir, AutoDetected).
 type RunConfig struct {
 	Name       string `json:"name"`
-	Kind       string `json:"kind,omitempty"`        // "go-run", "go-test", "go-build", "command"
-	Mode       string `json:"mode"`                  // legacy: "debug" (go run / dlv debug) or "test"
+	Kind       string `json:"kind,omitempty"`        // "go-run", "go-test", "go-build", "go-remote", "command"
+	Mode       string `json:"mode"`                  // legacy: "debug" (go run / dlv debug), "test", or "remote"
 	Package    string `json:"package"`               // e.g. "./cmd/gode" or "./..."
 	Args       string `json:"args,omitempty"`        // CLI arguments passed to program (legacy string)
 	Env        string `json:"env,omitempty"`         // semicolon or newline separated KEY=VALUE (legacy string)
 	BuildFlags string `json:"build_flags,omitempty"` // e.g. "-tags=integration"
 	WorkDir    string `json:"work_dir,omitempty"`    // optional override working dir (legacy)
+
+	// Remote Delve debug fields (Kind == "go-remote")
+	RemoteAddr           string             `json:"remote_addr,omitempty"`            // e.g. "127.0.0.1:2345"
+	SubstitutePath       []DebugPathMapping `json:"substitute_path,omitempty"`        // local <-> remote source path mappings
+	HideSystemGoroutines *bool              `json:"hide_system_goroutines,omitempty"` // nil uses default; explicit true/false overrides
 
 	// Generalized multi-language / shell command fields
 	Command      string   `json:"command,omitempty"`       // executable or command name (e.g. "npm", "cargo", "make")
@@ -34,14 +46,17 @@ type RunConfig struct {
 	AutoDetected bool     `json:"auto_detected,omitempty"` // true when discovered from project manifests
 }
 
-// EffectiveKind resolves Kind, inferring from Command and legacy Mode if unset.
+// EffectiveKind resolves Kind, inferring from Command, RemoteAddr, and legacy Mode if unset.
 func (rc RunConfig) EffectiveKind() string {
 	switch strings.ToLower(strings.TrimSpace(rc.Kind)) {
-	case "go-run", "go-test", "go-build", "command":
+	case "go-run", "go-test", "go-build", "go-remote", "command":
 		return strings.ToLower(strings.TrimSpace(rc.Kind))
 	}
 	if strings.TrimSpace(rc.Command) != "" {
 		return "command"
+	}
+	if strings.EqualFold(strings.TrimSpace(rc.Mode), "remote") || strings.TrimSpace(rc.RemoteAddr) != "" {
+		return "go-remote"
 	}
 	if strings.EqualFold(strings.TrimSpace(rc.Mode), "test") {
 		return "go-test"
@@ -132,6 +147,12 @@ func (rc RunConfig) ShellCommand() string {
 		for _, a := range rc.EffectiveArgs() {
 			parts = append(parts, shellQuote(a))
 		}
+	case "go-remote":
+		addr := strings.TrimSpace(rc.RemoteAddr)
+		if addr == "" {
+			addr = "127.0.0.1:2345"
+		}
+		parts = append(parts, "dlv", "connect", shellQuote(addr))
 	default: // "go-run"
 		parts = append(parts, "go", "run")
 		if bf := strings.TrimSpace(rc.BuildFlags); bf != "" {
@@ -194,8 +215,9 @@ func SaveRunConfigs(rootDir string, st RunConfigStore) error {
 	return writeFileAtomic(p, append(b, '\n'), 0o644)
 }
 
-// DetectProjectRunConfigs scans root for Go, Node.js, Rust, Python, and Make project
-// manifests (go.mod, package.json, Cargo.toml, pyproject.toml, Makefile) and returns
+// DetectProjectRunConfigs scans root for Go, Node.js, Rust, Python, Java/JVM
+// (Maven/Gradle), and Make project manifests (go.mod, package.json, Cargo.toml,
+// pyproject.toml, pom.xml, build.gradle(.kts), Makefile) and returns
 // ready-to-run task configurations.
 func DetectProjectRunConfigs(root string) []RunConfig {
 	root = strings.TrimSpace(root)
@@ -207,6 +229,8 @@ func DetectProjectRunConfigs(root string) []RunConfig {
 	out = append(out, detectPackageJSONRunConfigs(root)...)
 	out = append(out, detectCargoRunConfigs(root)...)
 	out = append(out, detectPythonRunConfigs(root)...)
+	out = append(out, detectMavenRunConfigs(root)...)
+	out = append(out, detectGradleRunConfigs(root)...)
 	out = append(out, detectMakefileRunConfigs(root)...)
 	return out
 }
@@ -436,6 +460,98 @@ func detectPythonRunConfigs(root string) []RunConfig {
 	return out
 }
 
+func mavenCommand(root, goos string) string {
+	if goos == "windows" {
+		if fileExists(filepath.Join(root, "mvnw.cmd")) {
+			return "mvnw.cmd"
+		}
+		return "mvn"
+	}
+	if fileExists(filepath.Join(root, "mvnw")) {
+		return "./mvnw"
+	}
+	return "mvn"
+}
+
+func detectMavenRunConfigs(root string) []RunConfig {
+	pomPath := filepath.Join(root, "pom.xml")
+	if !fileExists(pomPath) {
+		return nil
+	}
+	cmd := mavenCommand(root, runtime.GOOS)
+	out := make([]RunConfig, 0, 4)
+	if data, err := os.ReadFile(pomPath); err == nil {
+		content := string(data)
+		if strings.Contains(content, "spring-boot-maven-plugin") ||
+			strings.Contains(content, "spring-boot-starter") {
+			out = append(out, RunConfig{
+				Name:         "Maven: Spring Boot Run",
+				Kind:         "command",
+				Command:      cmd,
+				CommandArgs:  []string{"spring-boot:run"},
+				Args:         "spring-boot:run",
+				AutoDetected: true,
+			})
+		}
+	}
+	out = append(out,
+		RunConfig{Name: "Maven: Test", Kind: "command", Command: cmd, CommandArgs: []string{"test"}, Args: "test", AutoDetected: true},
+		RunConfig{Name: "Maven: Clean Package", Kind: "command", Command: cmd, CommandArgs: []string{"clean", "package", "-DskipTests"}, Args: "clean package -DskipTests", AutoDetected: true},
+		RunConfig{Name: "Maven: Clean Compile", Kind: "command", Command: cmd, CommandArgs: []string{"clean", "compile"}, Args: "clean compile", AutoDetected: true},
+	)
+	return out
+}
+
+func gradleCommand(root, goos string) string {
+	if goos == "windows" {
+		if fileExists(filepath.Join(root, "gradlew.bat")) {
+			return "gradlew.bat"
+		}
+		return "gradle"
+	}
+	if fileExists(filepath.Join(root, "gradlew")) {
+		return "./gradlew"
+	}
+	return "gradle"
+}
+
+func detectGradleRunConfigs(root string) []RunConfig {
+	buildGradle := filepath.Join(root, "build.gradle")
+	buildGradleKts := filepath.Join(root, "build.gradle.kts")
+	hasGradle := fileExists(buildGradle) ||
+		fileExists(buildGradleKts) ||
+		fileExists(filepath.Join(root, "settings.gradle")) ||
+		fileExists(filepath.Join(root, "settings.gradle.kts"))
+	if !hasGradle {
+		return nil
+	}
+	cmd := gradleCommand(root, runtime.GOOS)
+	out := make([]RunConfig, 0, 4)
+	for _, p := range []string{buildGradle, buildGradleKts} {
+		if data, err := os.ReadFile(p); err == nil {
+			content := string(data)
+			if strings.Contains(content, "org.springframework.boot") ||
+				strings.Contains(content, "bootRun") {
+				out = append(out, RunConfig{
+					Name:         "Gradle: bootRun",
+					Kind:         "command",
+					Command:      cmd,
+					CommandArgs:  []string{"bootRun"},
+					Args:         "bootRun",
+					AutoDetected: true,
+				})
+				break
+			}
+		}
+	}
+	out = append(out,
+		RunConfig{Name: "Gradle: Test", Kind: "command", Command: cmd, CommandArgs: []string{"test"}, Args: "test", AutoDetected: true},
+		RunConfig{Name: "Gradle: Build", Kind: "command", Command: cmd, CommandArgs: []string{"build"}, Args: "build", AutoDetected: true},
+		RunConfig{Name: "Gradle: Clean Build", Kind: "command", Command: cmd, CommandArgs: []string{"clean", "build"}, Args: "clean build", AutoDetected: true},
+	)
+	return out
+}
+
 func detectMakefileRunConfigs(root string) []RunConfig {
 	makePath := filepath.Join(root, "Makefile")
 	if !fileExists(makePath) {
@@ -567,4 +683,52 @@ func ParseEnvMap(raw string) map[string]string {
 		return nil
 	}
 	return out
+}
+
+// ParseSubstitutePaths parses newline- or semicolon-separated "localPath=remotePath"
+// entries into DebugPathMapping rules.
+func ParseSubstitutePaths(raw string) []DebugPathMapping {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []DebugPathMapping
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ';' || r == '\n' || r == '\r' }) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		from, to, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		from = strings.TrimSpace(from)
+		to = strings.TrimSpace(to)
+		if from == "" || to == "" {
+			continue
+		}
+		out = append(out, DebugPathMapping{From: from, To: to})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// FormatSubstitutePaths renders mappings into a semicolon-separated "from=to" string
+// suitable for single-line UI inputs and reversible via ParseSubstitutePaths.
+func FormatSubstitutePaths(mappings []DebugPathMapping) string {
+	if len(mappings) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(mappings))
+	for _, m := range mappings {
+		from := strings.TrimSpace(m.From)
+		to := strings.TrimSpace(m.To)
+		if from == "" || to == "" {
+			continue
+		}
+		parts = append(parts, from+"="+to)
+	}
+	return strings.Join(parts, "; ")
 }

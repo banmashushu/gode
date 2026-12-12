@@ -2,6 +2,7 @@ package dap
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -274,4 +275,255 @@ func TestAdd(t *testing.T) {
 	if !strings.Contains(err.Error(), "no Go files") {
 		t.Fatalf("expected enriched error containing 'no Go files', got: %v", err)
 	}
+}
+
+func TestNormalizeExceptionFilters(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"nil", nil, nil},
+		{"empty and whitespace", []string{"", "   ", "\t"}, nil},
+		{"legacy alias mapped", []string{"runtime.fatalpanic"}, []string{"runtime-fatal-throw"}},
+		{"legacy alias and canonical deduplicated", []string{" runtime.fatalpanic ", "unrecovered-panic", "runtime-fatal-throw", "unrecovered-panic"}, []string{"runtime-fatal-throw", "unrecovered-panic"}},
+		{"canonical preserved in order", []string{"unrecovered-panic", "runtime-fatal-throw"}, []string{"unrecovered-panic", "runtime-fatal-throw"}},
+		{"custom filters preserved and deduplicated", []string{" panic ", "fatal", "panic"}, []string{"panic", "fatal"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NormalizeExceptionFilters(tc.in)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("NormalizeExceptionFilters(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandshakeAlwaysSendsExceptionBreakpointsAndNormalizesAliases(t *testing.T) {
+	t.Run("empty filters still sent during handshake to disable Delve defaults", func(t *testing.T) {
+		cfg := LaunchConfig{
+			Mode:             "debug",
+			Program:          ".",
+			ExceptionFilters: nil,
+		}
+		c, f := newFakeClient(t, cfg, false, nil, nil)
+		defer func() { _ = c.Close() }()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := c.handshake(ctx, cfg, nil, nil); err != nil {
+			t.Fatalf("handshake failed: %v", err)
+		}
+
+		cmds := f.allCommands()
+		excIdx := slices.Index(cmds, "setExceptionBreakpoints")
+		cfgIdx := slices.Index(cmds, "configurationDone")
+		if excIdx < 0 || cfgIdx < 0 || excIdx >= cfgIdx {
+			t.Fatalf("expected setExceptionBreakpoints before configurationDone, got commands %v", cmds)
+		}
+		reqs := f.requests("setExceptionBreakpoints")
+		if len(reqs) != 1 {
+			t.Fatalf("expected 1 setExceptionBreakpoints request, got %d", len(reqs))
+		}
+		if !strings.Contains(string(reqs[0].Arguments), `"filters":[]`) {
+			t.Fatalf("expected explicit empty filters array on wire, got %s", string(reqs[0].Arguments))
+		}
+		if len(c.Snapshot().ExceptionFilters) != 0 {
+			t.Fatalf("expected empty Snapshot.ExceptionFilters, got %v", c.Snapshot().ExceptionFilters)
+		}
+	})
+
+	t.Run("empty filters handshake ignores unsupported adapter error", func(t *testing.T) {
+		cfg := LaunchConfig{
+			Mode:             "debug",
+			Program:          ".",
+			ExceptionFilters: nil,
+		}
+		c, f := newFakeClient(t, cfg, false, nil, nil)
+		defer func() { _ = c.Close() }()
+		f.mu.Lock()
+		f.exceptionFilterErr = "setExceptionBreakpoints not supported"
+		f.mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := c.handshake(ctx, cfg, nil, nil); err != nil {
+			t.Fatalf("handshake should ignore non-fatal setExceptionBreakpoints error, got: %v", err)
+		}
+	})
+
+	t.Run("legacy runtime.fatalpanic mapped to runtime-fatal-throw in handshake and dynamic calls", func(t *testing.T) {
+		cfg := LaunchConfig{
+			Mode:             "debug",
+			Program:          ".",
+			ExceptionFilters: []string{"runtime.fatalpanic", "unrecovered-panic", "runtime-fatal-throw"},
+		}
+		c, f := newFakeClient(t, cfg, false, nil, nil)
+		defer func() { _ = c.Close() }()
+
+		want := []string{"runtime-fatal-throw", "unrecovered-panic"}
+		if got := c.Snapshot().ExceptionFilters; !slices.Equal(got, want) {
+			t.Fatalf("pre-handshake ExceptionFilters = %v, want %v", got, want)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := c.handshake(ctx, cfg, nil, nil); err != nil {
+			t.Fatalf("handshake failed: %v", err)
+		}
+
+		calls := f.allExceptionFilterCalls()
+		if len(calls) != 1 || !slices.Equal(calls[0], want) {
+			t.Fatalf("handshake exception filter calls = %v, want [%v]", calls, want)
+		}
+
+		if err := c.SetExceptionBreakpoints(ctx, []string{" runtime.fatalpanic ", "runtime.fatalpanic"}); err != nil {
+			t.Fatalf("SetExceptionBreakpoints failed: %v", err)
+		}
+		calls = f.allExceptionFilterCalls()
+		if len(calls) != 2 || !slices.Equal(calls[1], []string{"runtime-fatal-throw"}) {
+			t.Fatalf("dynamic exception filter calls = %v, want second call [runtime-fatal-throw]", calls)
+		}
+		if got := c.Snapshot().ExceptionFilters; !slices.Equal(got, []string{"runtime-fatal-throw"}) {
+			t.Fatalf("post-update Snapshot.ExceptionFilters = %v, want [runtime-fatal-throw]", got)
+		}
+	})
+}
+
+func TestBuildSubstitutePathArgsSymlinkExpansion(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real-workspace")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "link-workspace")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlinks unavailable in this environment: %v", err)
+	}
+	resolvedDir, err := filepath.EvalSymlinks(linkDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", linkDir, err)
+	}
+	if resolvedDir == linkDir {
+		t.Fatalf("expected EvalSymlinks(%q) to differ from symlink path", linkDir)
+	}
+
+	cfg := LaunchConfig{
+		Mode:       "remote",
+		RemoteAddr: "127.0.0.1:2345",
+		SubstitutePath: []PathMapping{
+			{From: linkDir, To: "/app"},
+		},
+	}
+	c, f := newFakeClient(t, cfg, false, nil, nil)
+	defer func() { _ = c.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.handshake(ctx, cfg, nil, nil); err != nil {
+		t.Fatalf("remote handshake failed: %v", err)
+	}
+
+	attachReqs := f.requests("attach")
+	if len(attachReqs) != 1 {
+		t.Fatalf("expected 1 attach request, got %d", len(attachReqs))
+	}
+	var attachArgs struct {
+		SubstitutePath []map[string]string `json:"substitutePath"`
+	}
+	if err := json.Unmarshal(attachReqs[0].Arguments, &attachArgs); err != nil {
+		t.Fatalf("unmarshal attach args: %v", err)
+	}
+	if len(attachArgs.SubstitutePath) != 2 {
+		t.Fatalf("expected 2 substitutePath entries (evaluated first, original second), got %+v", attachArgs.SubstitutePath)
+	}
+	if attachArgs.SubstitutePath[0]["from"] != resolvedDir || attachArgs.SubstitutePath[0]["to"] != "/app" {
+		t.Fatalf("substitutePath[0] = %+v, want {from:%q to:/app}", attachArgs.SubstitutePath[0], resolvedDir)
+	}
+	if attachArgs.SubstitutePath[1]["from"] != linkDir || attachArgs.SubstitutePath[1]["to"] != "/app" {
+		t.Fatalf("substitutePath[1] = %+v, want {from:%q to:/app}", attachArgs.SubstitutePath[1], linkDir)
+	}
+
+	// Non-symlink canonical path and duplicate explicit mappings must not emit duplicate entries.
+	deduped := buildSubstitutePathArgs([]PathMapping{
+		{From: resolvedDir, To: "/app"},
+		{From: linkDir, To: "/app"},
+	})
+	if len(deduped) != 2 || deduped[0]["from"] != resolvedDir || deduped[1]["from"] != linkDir {
+		t.Fatalf("deduped substitutePath = %+v, want [%q, %q]", deduped, resolvedDir, linkDir)
+	}
+}
+
+func TestSetBreakpointsVerificationErrors(t *testing.T) {
+	t.Run("unverified breakpoint with message returns descriptive error", func(t *testing.T) {
+		c, _ := newFakeClient(t, LaunchConfig{Mode: "debug", Program: "."}, false, nil, func(f *fakeDAP, req dapMessage) {
+			if req.Command == "setBreakpoints" {
+				f.reply(req, true, map[string]any{
+					"breakpoints": []map[string]any{
+						{"verified": true, "line": 10},
+						{"verified": false, "line": 0, "message": "Failed to set breakpoint: invalid condition syntax"},
+					},
+				})
+				return
+			}
+			f.handleStandard(req)
+		})
+		defer func() { _ = c.Close() }()
+
+		filePath := filepath.Join(c.rootDir, "service.go")
+		err := c.SetBreakpoints(context.Background(), filePath, []BreakpointSpec{
+			{Line: 10},
+			{Line: 24, Condition: "x ==="},
+		})
+		if err == nil {
+			t.Fatalf("expected SetBreakpoints to return error for unverified breakpoint with message")
+		}
+		msg := err.Error()
+		for _, want := range []string{"service.go", "line 24", "invalid condition syntax"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("error %q missing %q", msg, want)
+			}
+		}
+	})
+
+	t.Run("unverified pending breakpoint with empty message returns nil", func(t *testing.T) {
+		c, _ := newFakeClient(t, LaunchConfig{Mode: "debug", Program: "."}, false, nil, func(f *fakeDAP, req dapMessage) {
+			if req.Command == "setBreakpoints" {
+				f.reply(req, true, map[string]any{
+					"breakpoints": []map[string]any{
+						{"verified": false, "line": 15, "message": ""},
+					},
+				})
+				return
+			}
+			f.handleStandard(req)
+		})
+		defer func() { _ = c.Close() }()
+
+		filePath := filepath.Join(c.rootDir, "pending.go")
+		if err := c.SetBreakpoints(context.Background(), filePath, []BreakpointSpec{{Line: 15}}); err != nil {
+			t.Fatalf("expected nil for unverified breakpoint with empty message, got: %v", err)
+		}
+	})
+
+	t.Run("muted breakpoints do not report verification errors", func(t *testing.T) {
+		c, _ := newFakeClient(t, LaunchConfig{Mode: "debug", Program: ".", BreakpointsMuted: true}, false, nil, func(f *fakeDAP, req dapMessage) {
+			if req.Command == "setBreakpoints" {
+				f.reply(req, true, map[string]any{
+					"breakpoints": []map[string]any{
+						{"verified": false, "line": 15, "message": "should be ignored when muted"},
+					},
+				})
+				return
+			}
+			f.handleStandard(req)
+		})
+		defer func() { _ = c.Close() }()
+
+		filePath := filepath.Join(c.rootDir, "muted.go")
+		if err := c.SetBreakpoints(context.Background(), filePath, []BreakpointSpec{{Line: 15}}); err != nil {
+			t.Fatalf("expected nil while muted, got: %v", err)
+		}
+	})
 }

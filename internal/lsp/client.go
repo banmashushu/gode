@@ -115,6 +115,12 @@ type Client struct {
 	logMu sync.RWMutex
 	onLog func(level, message string)
 
+	msgReqMu         sync.RWMutex
+	onMessageRequest func(title string, msgType int, actions []string) (string, bool)
+
+	showDocMu      sync.RWMutex
+	onShowDocument func(uri string, external bool, sel *Range) bool
+
 	closing     atomic.Bool
 	closed      atomic.Bool
 	done        chan struct{}
@@ -321,6 +327,22 @@ func (c *Client) SetLogHandler(fn func(level, message string)) {
 	c.logMu.Lock()
 	c.onLog = fn
 	c.logMu.Unlock()
+}
+
+// SetMessageRequestHandler registers a callback invoked when the language server
+// sends a server-initiated window/showMessageRequest request.
+func (c *Client) SetMessageRequestHandler(fn func(title string, msgType int, actions []string) (string, bool)) {
+	c.msgReqMu.Lock()
+	c.onMessageRequest = fn
+	c.msgReqMu.Unlock()
+}
+
+// SetShowDocumentHandler registers a callback invoked when the language server
+// sends a server-initiated window/showDocument request.
+func (c *Client) SetShowDocumentHandler(fn func(uri string, external bool, sel *Range) bool) {
+	c.showDocMu.Lock()
+	c.onShowDocument = fn
+	c.showDocMu.Unlock()
 }
 
 func (c *Client) emitLog(level, message string) {
@@ -535,6 +557,21 @@ func (c *Client) initialize(ctx context.Context) error {
 				"inlayHint": map[string]any{
 					"dynamicRegistration": false,
 				},
+				"callHierarchy": map[string]any{
+					"dynamicRegistration": false,
+				},
+				"typeHierarchy": map[string]any{
+					"dynamicRegistration": false,
+				},
+				"selectionRange": map[string]any{
+					"dynamicRegistration": false,
+				},
+				"documentHighlight": map[string]any{
+					"dynamicRegistration": false,
+				},
+				"codeLens": map[string]any{
+					"dynamicRegistration": false,
+				},
 				"typeDefinition": map[string]any{
 					"linkSupport": false,
 				},
@@ -575,6 +612,14 @@ func (c *Client) initialize(ctx context.Context) error {
 			},
 			"window": map[string]any{
 				"workDoneProgress": true,
+				"showMessage": map[string]any{
+					"messageActionItem": map[string]any{
+						"additionalPropertiesSupport": false,
+					},
+				},
+				"showDocument": map[string]any{
+					"support": true,
+				},
 			},
 			"workspace": map[string]any{
 				"applyEdit":        true,
@@ -767,6 +812,9 @@ func (c *Client) writeMessage(msg any) error {
 
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.closed.Load() || c.stdin == nil {
+		return errors.New("lsp client closed")
+	}
 	if _, err := io.WriteString(c.stdin, header); err != nil {
 		return err
 	}
@@ -852,6 +900,12 @@ func (c *Client) readLoop() {
 }
 
 func (c *Client) handleServerRequest(msg rpcMessage) {
+	switch msg.Method {
+	case "window/showMessageRequest", "window/showDocument":
+		go c.handleAsyncServerRequest(msg)
+		return
+	}
+
 	var result any
 	switch msg.Method {
 	case "workspace/configuration":
@@ -900,6 +954,57 @@ func (c *Client) handleServerRequest(msg rpcMessage) {
 		result = nil
 	}
 	rawResult, _ := json.Marshal(result)
+	_ = c.writeMessage(rpcMessage{
+		JSONRPC: "2.0",
+		ID:      msg.ID,
+		Result:  rawResult,
+	})
+}
+
+func (c *Client) handleAsyncServerRequest(msg rpcMessage) {
+	var rawResult json.RawMessage
+	switch msg.Method {
+	case "window/showMessageRequest":
+		var params ShowMessageRequestParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			rawResult = json.RawMessage("null")
+		} else {
+			c.msgReqMu.RLock()
+			fn := c.onMessageRequest
+			c.msgReqMu.RUnlock()
+			if fn == nil {
+				rawResult = json.RawMessage("null")
+			} else {
+				actions := make([]string, 0, len(params.Actions))
+				for _, a := range params.Actions {
+					actions = append(actions, a.Title)
+				}
+				chosen, ok := fn(params.Message, params.Type, actions)
+				if !ok || chosen == "" {
+					rawResult = json.RawMessage("null")
+				} else {
+					rawResult, _ = json.Marshal(MessageActionItem{Title: chosen})
+				}
+			}
+		}
+	case "window/showDocument":
+		var params ShowDocumentParams
+		res := ShowDocumentResult{Success: false}
+		if err := json.Unmarshal(msg.Params, &params); err == nil {
+			c.showDocMu.RLock()
+			fn := c.onShowDocument
+			c.showDocMu.RUnlock()
+			if fn != nil {
+				res.Success = fn(params.URI, params.External, params.Selection)
+			}
+		}
+		rawResult, _ = json.Marshal(res)
+	default:
+		rawResult = json.RawMessage("null")
+	}
+	if c.closed.Load() {
+		return
+	}
 	_ = c.writeMessage(rpcMessage{
 		JSONRPC: "2.0",
 		ID:      msg.ID,
@@ -988,12 +1093,12 @@ func BuildGoplsSettings(cfg ServerConfig, buildFlags []string) map[string]any {
 		"symbolScope":      "workspace",
 		"diagnosticsDelay": "1s",
 		"codelenses": map[string]any{
-			"generate":           false,
+			"generate":           true,
 			"regenerate_cgo":     false,
-			"run_govulncheck":    false,
+			"run_govulncheck":    true,
 			"test":               false,
-			"tidy":               false,
-			"upgrade_dependency": false,
+			"tidy":               true,
+			"upgrade_dependency": true,
 			"vendor":             false,
 		},
 	}
@@ -1005,13 +1110,21 @@ func BuildGoplsSettings(cfg ServerConfig, buildFlags []string) map[string]any {
 		opts["diagnosticsTrigger"] = "Save"
 		opts["staticcheck"] = false
 	} else {
-		opts["hints"] = map[string]any{
+		hints := map[string]any{
 			"assignVariableTypes":    true,
 			"compositeLiteralFields": true,
 			"constantValues":         true,
 			"functionTypeParameters": true,
+			"ignoredError":           true,
 			"parameterNames":         true,
 			"rangeVariableTypes":     true,
+		}
+		if cfg.GoplsCompositeLiteralTypes {
+			hints["compositeLiteralTypes"] = true
+		}
+		opts["hints"] = hints
+		if cfg.GoplsStaticcheck {
+			opts["staticcheck"] = true
 		}
 	}
 	if len(buildFlags) > 0 {
@@ -1445,6 +1558,17 @@ func (c *Client) DidChangeWatchedFiles(changes []FileEvent) error {
 	})
 }
 
+// JavaProjectConfigurationUpdate notifies Eclipse JDT.LS (jdtls) that a build
+// manifest (pom.xml, build.gradle, etc.) changed and project classpath/dependencies
+// should be refreshed.
+func (c *Client) JavaProjectConfigurationUpdate(manifestURI string) error {
+	manifestURI = strings.TrimSpace(manifestURI)
+	if manifestURI == "" {
+		return nil
+	}
+	return c.Notify("java/projectConfigurationUpdate", TextDocumentIdentifier{URI: manifestURI})
+}
+
 // ResolveCompletionItem calls completionItem/resolve to populate documentation
 // and additionalTextEdits (such as auto-imports for unimported Go packages).
 func (c *Client) ResolveCompletionItem(ctx context.Context, item CompletionItem) (*CompletionItem, error) {
@@ -1514,4 +1638,176 @@ func (c *Client) WorkspaceSymbols(ctx context.Context, query string) ([]SymbolIn
 		return nil, err
 	}
 	return syms, nil
+}
+
+func isEmptyOrNullJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+// PrepareCallHierarchy queries textDocument/prepareCallHierarchy for the symbol at pos.
+func (c *Client) PrepareCallHierarchy(ctx context.Context, uri string, pos Position) ([]CallHierarchyItem, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/prepareCallHierarchy", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &raw)
+	if err != nil || isEmptyOrNullJSON(raw) {
+		return nil, err
+	}
+	var items []CallHierarchyItem
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// IncomingCalls queries callHierarchy/incomingCalls for the callers of item.
+func (c *Client) IncomingCalls(ctx context.Context, item CallHierarchyItem) ([]CallHierarchyIncomingCall, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "callHierarchy/incomingCalls", map[string]any{
+		"item": item,
+	}, &raw)
+	if err != nil || isEmptyOrNullJSON(raw) {
+		return nil, err
+	}
+	var calls []CallHierarchyIncomingCall
+	if err := json.Unmarshal(raw, &calls); err != nil {
+		return nil, err
+	}
+	return calls, nil
+}
+
+// OutgoingCalls queries callHierarchy/outgoingCalls for the callees of item.
+func (c *Client) OutgoingCalls(ctx context.Context, item CallHierarchyItem) ([]CallHierarchyOutgoingCall, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "callHierarchy/outgoingCalls", map[string]any{
+		"item": item,
+	}, &raw)
+	if err != nil || isEmptyOrNullJSON(raw) {
+		return nil, err
+	}
+	var calls []CallHierarchyOutgoingCall
+	if err := json.Unmarshal(raw, &calls); err != nil {
+		return nil, err
+	}
+	return calls, nil
+}
+
+// PrepareTypeHierarchy queries textDocument/prepareTypeHierarchy for the type at pos.
+func (c *Client) PrepareTypeHierarchy(ctx context.Context, uri string, pos Position) ([]TypeHierarchyItem, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/prepareTypeHierarchy", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &raw)
+	if err != nil || isEmptyOrNullJSON(raw) {
+		return nil, err
+	}
+	var items []TypeHierarchyItem
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// Supertypes queries typeHierarchy/supertypes for the supertypes of item.
+func (c *Client) Supertypes(ctx context.Context, item TypeHierarchyItem) ([]TypeHierarchyItem, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "typeHierarchy/supertypes", map[string]any{
+		"item": item,
+	}, &raw)
+	if err != nil || isEmptyOrNullJSON(raw) {
+		return nil, err
+	}
+	var items []TypeHierarchyItem
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// Subtypes queries typeHierarchy/subtypes for the subtypes of item.
+func (c *Client) Subtypes(ctx context.Context, item TypeHierarchyItem) ([]TypeHierarchyItem, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "typeHierarchy/subtypes", map[string]any{
+		"item": item,
+	}, &raw)
+	if err != nil || isEmptyOrNullJSON(raw) {
+		return nil, err
+	}
+	var items []TypeHierarchyItem
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// SelectionRange queries textDocument/selectionRange for nested syntactic selection ranges.
+func (c *Client) SelectionRange(ctx context.Context, uri string, positions []Position) ([]SelectionRange, error) {
+	if positions == nil {
+		positions = []Position{}
+	}
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/selectionRange", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+		"positions":    positions,
+	}, &raw)
+	if err != nil || isEmptyOrNullJSON(raw) {
+		return nil, err
+	}
+	var ranges []SelectionRange
+	if err := json.Unmarshal(raw, &ranges); err != nil {
+		return nil, err
+	}
+	return ranges, nil
+}
+
+// DocumentHighlight queries textDocument/documentHighlight for read/write symbol occurrences.
+func (c *Client) DocumentHighlight(ctx context.Context, uri string, pos Position) ([]DocumentHighlight, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/documentHighlight", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &raw)
+	if err != nil || isEmptyOrNullJSON(raw) {
+		return nil, err
+	}
+	var highlights []DocumentHighlight
+	if err := json.Unmarshal(raw, &highlights); err != nil {
+		return nil, err
+	}
+	return highlights, nil
+}
+
+// CodeLens queries textDocument/codeLens for actionable annotations in a document.
+func (c *Client) CodeLens(ctx context.Context, uri string) ([]CodeLens, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/codeLens", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+	}, &raw)
+	if err != nil || isEmptyOrNullJSON(raw) {
+		return nil, err
+	}
+	var lenses []CodeLens
+	if err := json.Unmarshal(raw, &lenses); err != nil {
+		return nil, err
+	}
+	return lenses, nil
+}
+
+// CodeLensResolve calls codeLens/resolve to populate the Command of an unresolved CodeLens.
+func (c *Client) CodeLensResolve(ctx context.Context, lens CodeLens) (*CodeLens, error) {
+	var raw json.RawMessage
+	if err := c.Call(ctx, "codeLens/resolve", lens, &raw); err != nil {
+		return nil, err
+	}
+	if isEmptyOrNullJSON(raw) {
+		return &lens, nil
+	}
+	var resolved CodeLens
+	if err := json.Unmarshal(raw, &resolved); err != nil {
+		return nil, err
+	}
+	return &resolved, nil
 }

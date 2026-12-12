@@ -64,19 +64,29 @@ type Settings struct {
 	MarkdownMaxWidth    bool   `json:"markdown_max_width"`              // centered 780px reading column in preview
 
 	// Go, LSP & Formatting
-	AutoModReadonly       bool                        `json:"auto_mod_readonly"`
-	SmartJumpImpl         bool                        `json:"smart_jump_impl"`
-	FmtOnSave             bool                        `json:"fmt_on_save"`
-	FormatOrganizeImports bool                        `json:"format_organize_imports"`
-	Formatters            map[string]string           `json:"formatters,omitempty"` // language group ("go","web","python","rust","java") -> "auto"|"lsp"|"none"|<tool>|<custom cmd>
-	InlayHints            bool                        `json:"inlay_hints"`
-	TestCodeLens          bool                        `json:"test_code_lens"`
-	ErrorLens             bool                        `json:"error_lens"`
-	LSPServers            map[string]LSPServerSetting `json:"lsp_servers,omitempty"`
-	GoplsMemoryProfile    string                      `json:"gopls_memory_profile,omitempty"`   // "low" (768MiB), "balanced" (1GiB), "performance" (2GiB), "unlimited"
-	GoplsBgHibernateSec   int                         `json:"gopls_bg_hibernate_sec,omitempty"` // Background unfocused window gopls auto-hibernate timeout in seconds (0=default 300s, -1=off)
-	GoplsExcludeDirs      []string                    `json:"gopls_exclude_dirs,omitempty"`     // Extra directoryFilters exclusions for gopls
-	WorkspaceScopedDirs   map[string][]string         `json:"workspace_scoped_dirs,omitempty"`  // Per-workspace scoped top-level dirs for gopls
+	AutoModReadonly            bool                        `json:"auto_mod_readonly"`
+	SmartJumpImpl              bool                        `json:"smart_jump_impl"`
+	FmtOnSave                  bool                        `json:"fmt_on_save"`
+	FormatOrganizeImports      bool                        `json:"format_organize_imports"`
+	Formatters                 map[string]string           `json:"formatters,omitempty"` // language group ("go","web","python","rust","java") -> "auto"|"lsp"|"none"|<tool>|<custom cmd>
+	InlayHints                 bool                        `json:"inlay_hints"`
+	TestCodeLens               bool                        `json:"test_code_lens"`
+	ErrorLens                  bool                        `json:"error_lens"`
+	LSPServers                 map[string]LSPServerSetting `json:"lsp_servers,omitempty"`
+	GoplsMemoryProfile         string                      `json:"gopls_memory_profile,omitempty"`          // "low" (768MiB), "balanced" (1GiB), "performance" (2GiB), "unlimited"
+	GoplsBgHibernateSec        int                         `json:"gopls_bg_hibernate_sec,omitempty"`        // Background unfocused window gopls auto-hibernate timeout in seconds (0=default 300s, -1=off)
+	GoplsExcludeDirs           []string                    `json:"gopls_exclude_dirs,omitempty"`            // Extra directoryFilters exclusions for gopls
+	GoplsStaticcheck           bool                        `json:"gopls_staticcheck,omitempty"`             // Enables gopls staticcheck analyzers (default false to preserve low memory)
+	GoplsCompositeLiteralTypes bool                        `json:"gopls_composite_literal_types,omitempty"` // Enables gopls compositeLiteralTypes inlay hints (default false)
+	WorkspaceScopedDirs        map[string][]string         `json:"workspace_scoped_dirs,omitempty"`         // Per-workspace scoped top-level dirs for gopls
+
+	// Build Systems & Toolchains
+	GoProxy           string `json:"go_proxy,omitempty"`            // optional GOPROXY override
+	GoPrivate         string `json:"go_private,omitempty"`          // optional GOPRIVATE override
+	GoRootOverride    string `json:"go_root_override,omitempty"`    // optional custom GOROOT path
+	MavenSettingsPath string `json:"maven_settings_path,omitempty"` // optional custom Maven settings.xml path
+	MavenRepoLocal    string `json:"maven_repo_local,omitempty"`    // optional custom -Dmaven.repo.local path
+	JavaHomeOverride  string `json:"java_home_override,omitempty"`  // optional custom JAVA_HOME path
 
 	// Debug & Terminal
 	InlineDebugVars          bool   `json:"inline_debug_vars"`
@@ -233,69 +243,71 @@ func (a AIAgentSettings) EffectiveApproval() string {
 // GoLand/IDEA keymap, Hot Exit enabled, Ask MCP guard).
 func Default() Settings {
 	return Settings{
-		Theme:                    theme.Dark,
-		ThemeMode:                "system",
-		LightTheme:               string(theme.Light),
-		DarkTheme:                string(theme.Dark),
-		Locale:                   "zh-Hans",
-		FontFamily:               "JetBrains Mono",
-		FontSize:                 13,
-		FontThicken:              true,
-		Minimap:                  true,
-		AutoSave:                 false,
-		AutoSaveMode:             "",
-		AutoSaveDelayMs:          1000,
-		FmtOnAutoSave:            true,
-		HotExit:                  true,
-		RestoreLastWorkspace:     true,
-		RememberWindowBounds:     true,
-		StickyScroll:             true,
-		SoftWrap:                 false,
-		Ligatures:                true,
-		SmoothCaret:              true,
-		AutoFollowTree:           true,
-		LineNumbers:              "on",
-		CursorShape:              "bar",
-		Whitespace:               "none",
-		TabSize:                  4,
-		InsertSpaces:             false,
-		MarkdownDefaultMode:      "preview",
-		MarkdownMaxWidth:         true,
-		AutoModReadonly:          true,
-		SmartJumpImpl:            true,
-		FmtOnSave:                true,
-		FormatOrganizeImports:    true,
-		Formatters:               map[string]string{},
-		InlayHints:               true,
-		TestCodeLens:             true,
-		ErrorLens:                true,
-		InlineDebugVars:          true,
-		PanelDockRight:           false,
-		DefaultShell:             "",
-		TerminalPrompt:           "",
-		TerminalFontWeight:       "normal",
-		TerminalCursorStyle:      "bar",
-		TerminalCursorBlink:      false,
-		TerminalShellIntegration: true,
-		DiffStyle:                "split",
-		DiffIgnoreWhitespace:     false,
-		InlineBlame:              true,
-		GutterBlame:              false,
-		GitAutoFetch:             true,
-		GitAutoFetchIntervalSec:  180,
-		GitGroupByDir:            true,
-		GitFavoriteBranches:      map[string][]string{},
-		UsagesGroupByDir:         true,
-		MCPMode:                  "Ask",
-		AI:                       DefaultAISettings(),
-		FollowAgent:              true,
-		DisabledModules:          map[string]bool{},
-		KeymapPreset:             "idea",
-		KeymapOverrides:          map[string]string{},
-		LSPServers:               map[string]LSPServerSetting{},
-		GoplsMemoryProfile:       "balanced",
-		GoplsBgHibernateSec:      300,
-		WorkspaceScopedDirs:      map[string][]string{},
+		Theme:                      theme.Dark,
+		ThemeMode:                  "system",
+		LightTheme:                 string(theme.Light),
+		DarkTheme:                  string(theme.Dark),
+		Locale:                     "zh-Hans",
+		FontFamily:                 "JetBrains Mono",
+		FontSize:                   13,
+		FontThicken:                true,
+		Minimap:                    true,
+		AutoSave:                   false,
+		AutoSaveMode:               "",
+		AutoSaveDelayMs:            1000,
+		FmtOnAutoSave:              true,
+		HotExit:                    true,
+		RestoreLastWorkspace:       true,
+		RememberWindowBounds:       true,
+		StickyScroll:               true,
+		SoftWrap:                   false,
+		Ligatures:                  true,
+		SmoothCaret:                true,
+		AutoFollowTree:             true,
+		LineNumbers:                "on",
+		CursorShape:                "bar",
+		Whitespace:                 "none",
+		TabSize:                    4,
+		InsertSpaces:               false,
+		MarkdownDefaultMode:        "preview",
+		MarkdownMaxWidth:           true,
+		AutoModReadonly:            true,
+		SmartJumpImpl:              true,
+		FmtOnSave:                  true,
+		FormatOrganizeImports:      true,
+		Formatters:                 map[string]string{},
+		InlayHints:                 true,
+		TestCodeLens:               true,
+		ErrorLens:                  true,
+		InlineDebugVars:            true,
+		PanelDockRight:             false,
+		DefaultShell:               "",
+		TerminalPrompt:             "",
+		TerminalFontWeight:         "normal",
+		TerminalCursorStyle:        "bar",
+		TerminalCursorBlink:        false,
+		TerminalShellIntegration:   true,
+		DiffStyle:                  "split",
+		DiffIgnoreWhitespace:       false,
+		InlineBlame:                true,
+		GutterBlame:                false,
+		GitAutoFetch:               true,
+		GitAutoFetchIntervalSec:    180,
+		GitGroupByDir:              true,
+		GitFavoriteBranches:        map[string][]string{},
+		UsagesGroupByDir:           true,
+		MCPMode:                    "Ask",
+		AI:                         DefaultAISettings(),
+		FollowAgent:                true,
+		DisabledModules:            map[string]bool{},
+		KeymapPreset:               "idea",
+		KeymapOverrides:            map[string]string{},
+		LSPServers:                 map[string]LSPServerSetting{},
+		GoplsMemoryProfile:         "balanced",
+		GoplsBgHibernateSec:        300,
+		GoplsStaticcheck:           false,
+		GoplsCompositeLiteralTypes: false,
+		WorkspaceScopedDirs:        map[string][]string{},
 	}
 }
 
@@ -818,6 +830,38 @@ func (s Settings) EffectiveGoplsBgHibernateDuration() time.Duration {
 	return time.Duration(sec) * time.Second
 }
 
+// GoToolchainEnv returns non-empty Go toolchain environment overrides
+// (GOPROXY, GOPRIVATE, GOROOT), or nil when none are configured.
+func (s Settings) GoToolchainEnv() map[string]string {
+	var env map[string]string
+	set := func(key, val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		if env == nil {
+			env = make(map[string]string, 3)
+		}
+		env[key] = val
+	}
+	set("GOPROXY", s.GoProxy)
+	set("GOPRIVATE", s.GoPrivate)
+	set("GOROOT", s.GoRootOverride)
+	return env
+}
+
+// MavenToolchainEnv returns non-empty Maven/Java toolchain environment
+// overrides (JAVA_HOME), or nil when none are configured.
+func (s Settings) MavenToolchainEnv() map[string]string {
+	javaHome := strings.TrimSpace(s.JavaHomeOverride)
+	if javaHome == "" {
+		return nil
+	}
+	return map[string]string{
+		"JAVA_HOME": javaHome,
+	}
+}
+
 // ScopedDirsForWorkspace returns the configured scoped include directories for rootDir,
 // or nil when full-repository indexing is active.
 func (s Settings) ScopedDirsForWorkspace(rootDir string) []string {
@@ -1066,6 +1110,8 @@ func (s Settings) BuildLSPConfigsForWorkspace(rootDir string) []lsp.ServerConfig
 		key := cfg.CanonicalKey()
 		if key == "go" {
 			cfg.MemoryLimit = s.EffectiveGoplsMemLimit()
+			cfg.GoplsStaticcheck = s.GoplsStaticcheck
+			cfg.GoplsCompositeLiteralTypes = s.GoplsCompositeLiteralTypes
 			if len(s.GoplsExcludeDirs) > 0 {
 				cfg.ExtraExcludeDirs = append([]string(nil), s.GoplsExcludeDirs...)
 			}

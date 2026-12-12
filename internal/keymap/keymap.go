@@ -19,6 +19,8 @@ const (
 	ActionGotoTypeDeclaration ActionID = "GotoTypeDeclaration"
 	ActionGotoTest            ActionID = "GotoTest"
 	ActionFindUsages          ActionID = "FindUsages"
+	ActionCallHierarchy       ActionID = "CallHierarchy"
+	ActionTypeHierarchy       ActionID = "TypeHierarchy"
 	ActionBack                ActionID = "Back"
 	ActionForward             ActionID = "Forward"
 	ActionLastEditLocation    ActionID = "JumpToLastChange"
@@ -72,6 +74,7 @@ const (
 	// Refactoring
 	ActionRenameElement        ActionID = "RenameElement"
 	ActionShowIntentionActions ActionID = "ShowIntentionActions"
+	ActionGenerate             ActionID = "Generate"
 
 	// Run & Debug
 	ActionRunProject       ActionID = "Run"
@@ -161,6 +164,8 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionGotoTypeDeclaration, Label: "跳转到类型定义", Category: "导航", Stroke: "⌥⇧⌘B"},
 			{ID: ActionGotoTest, Label: "在源码与测试文件间跳转", Category: "导航", Stroke: "⇧⌘T"},
 			{ID: ActionFindUsages, Label: "查找所有用法 (Find Usages)", Category: "导航", Stroke: "⇧⌘U"},
+			{ID: ActionCallHierarchy, Label: "调用层级 (Call Hierarchy)", Category: "导航", Stroke: "⌃⌥H"},
+			{ID: ActionTypeHierarchy, Label: "类型层级 (Type Hierarchy)", Category: "导航", Stroke: "⌃H"},
 			{ID: ActionBack, Label: "导航后退", Category: "导航", Stroke: "⌥⌘←"},
 			{ID: ActionForward, Label: "导航前进", Category: "导航", Stroke: "⌥⌘→"},
 			{ID: ActionLastEditLocation, Label: "跳转到上次编辑位置", Category: "导航", Stroke: "⇧⌘⌫"},
@@ -214,6 +219,7 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			// 重构
 			{ID: ActionRenameElement, Label: "跨文件重命名符号 (Rename)", Category: "重构", Stroke: "⌃⌘R"},
 			{ID: ActionShowIntentionActions, Label: "快速修复 / 自动导包 (Quick Fix)", Category: "重构", Stroke: "⌘."},
+			{ID: ActionGenerate, Label: "代码生成 (Generate...)", Category: "重构", Stroke: "⌘N"},
 
 			// 调试
 			{ID: ActionRunProject, Label: "运行当前配置", Category: "调试", Stroke: "⌃R"},
@@ -258,6 +264,8 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionGotoTypeDeclaration, Label: "跳转到类型定义", Category: "导航", Stroke: "⌥F12"},
 			{ID: ActionGotoTest, Label: "在源码与测试文件间跳转", Category: "导航", Stroke: "⇧⌘T"},
 			{ID: ActionFindUsages, Label: "查找所有引用 (Find References)", Category: "导航", Stroke: "⇧F12"},
+			{ID: ActionCallHierarchy, Label: "调用层级 (Call Hierarchy)", Category: "导航", Stroke: "⇧⌥H"},
+			{ID: ActionTypeHierarchy, Label: "类型层级 (Type Hierarchy)", Category: "导航", Stroke: "⌃⌥H"},
 			{ID: ActionBack, Label: "导航后退", Category: "导航", Stroke: "⌃-"},
 			{ID: ActionForward, Label: "导航前进", Category: "导航", Stroke: "⌃⇧-"},
 			{ID: ActionLastEditLocation, Label: "跳转到上次编辑位置", Category: "导航", Stroke: "⇧⌘⌫"},
@@ -311,6 +319,7 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			// 重构
 			{ID: ActionRenameElement, Label: "重命名符号 (Rename Symbol)", Category: "重构", Stroke: "F2"},
 			{ID: ActionShowIntentionActions, Label: "快速修复 (Quick Fix)", Category: "重构", Stroke: "⌘."},
+			{ID: ActionGenerate, Label: "代码生成 (Generate...)", Category: "重构", Stroke: "⌃⌥N"},
 
 			// 调试
 			{ID: ActionRunProject, Label: "运行当前配置", Category: "调试", Stroke: "⌃F5"},
@@ -355,6 +364,8 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionGotoTypeDeclaration, Label: "跳转到类型定义", Category: "导航", Stroke: "⇧⌘B"},
 			{ID: ActionGotoTest, Label: "在源码与测试文件间跳转", Category: "导航", Stroke: "⇧⌘T"},
 			{ID: ActionFindUsages, Label: "查找所有用法 (Find Usages)", Category: "导航", Stroke: "⌥F7"},
+			{ID: ActionCallHierarchy, Label: "调用层级 (Call Hierarchy)", Category: "导航", Stroke: "⌃⌥H"},
+			{ID: ActionTypeHierarchy, Label: "类型层级 (Type Hierarchy)", Category: "导航", Stroke: "⌃H"},
 			{ID: ActionBack, Label: "导航后退 (Back)", Category: "导航", Stroke: "⌥⌘←"},
 			{ID: ActionForward, Label: "导航前进 (Forward)", Category: "导航", Stroke: "⌥⌘→"},
 			{ID: ActionLastEditLocation, Label: "跳转到上次编辑位置", Category: "导航", Stroke: "⇧⌘⌫"},
@@ -408,6 +419,7 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			// 重构
 			{ID: ActionRenameElement, Label: "跨文件重命名符号 (Rename)", Category: "重构", Stroke: "⇧F6"},
 			{ID: ActionShowIntentionActions, Label: "快速修复 / 自动导包 (Intention Actions)", Category: "重构", Stroke: "⌥Enter"},
+			{ID: ActionGenerate, Label: "代码生成 (Generate...)", Category: "重构", Stroke: "⌘N"},
 
 			// 调试
 			{ID: ActionRunProject, Label: "运行当前配置 (Run)", Category: "调试", Stroke: "⌃R"},

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -510,5 +512,290 @@ func TestOpenWindowsSessionSaveLoadAndSanitize(t *testing.T) {
 	want := []string{filepath.Clean(dirB), filepath.Clean(dirA), filepath.Clean(dirC)}
 	if !slices.Equal(got, want) {
 		t.Fatalf("LoadOpenWindowsFrom = %v, want %v", got, want)
+	}
+}
+
+func TestGoplsStaticcheckAndCompositeLiteralTypesPersistence(t *testing.T) {
+	def := Default()
+	if def.GoplsStaticcheck {
+		t.Fatalf("default GoplsStaticcheck = true, want false")
+	}
+	if def.GoplsCompositeLiteralTypes {
+		t.Fatalf("default GoplsCompositeLiteralTypes = true, want false")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+
+	// Legacy JSON omitting these keys should keep both false.
+	if err := os.WriteFile(path, []byte(`{"inlay_hints":true}`), 0o644); err != nil {
+		t.Fatalf("write legacy settings: %v", err)
+	}
+	legacy := Load(path)
+	if legacy.GoplsStaticcheck || legacy.GoplsCompositeLiteralTypes {
+		t.Fatalf("expected legacy JSON to default gopls flags to false, got staticcheck=%v compositeLiteralTypes=%v",
+			legacy.GoplsStaticcheck, legacy.GoplsCompositeLiteralTypes)
+	}
+
+	// Enable both, save, and reload.
+	cfg := Default()
+	cfg.GoplsStaticcheck = true
+	cfg.GoplsCompositeLiteralTypes = true
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save enabled: %v", err)
+	}
+	loaded := Load(path)
+	if !loaded.GoplsStaticcheck || !loaded.GoplsCompositeLiteralTypes {
+		t.Fatalf("expected both gopls flags true after round-trip, got staticcheck=%v compositeLiteralTypes=%v",
+			loaded.GoplsStaticcheck, loaded.GoplsCompositeLiteralTypes)
+	}
+
+	// Mixed state (staticcheck=false, compositeLiteralTypes=true) round-trips cleanly.
+	cfg.GoplsStaticcheck = false
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save mixed: %v", err)
+	}
+	mixed := Load(path)
+	if mixed.GoplsStaticcheck || !mixed.GoplsCompositeLiteralTypes {
+		t.Fatalf("expected mixed gopls flags (false, true), got staticcheck=%v compositeLiteralTypes=%v",
+			mixed.GoplsStaticcheck, mixed.GoplsCompositeLiteralTypes)
+	}
+}
+
+func TestSessionDebugStateRoundTripAndBackwardCompat(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ws := t.TempDir()
+
+	// 1. Legacy session JSON without any debug_* keys loads cleanly.
+	legacyPath := sessionPath(ws)
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(legacyPath, []byte(`{"open_files":["main.go"],"active_file":"main.go"}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write legacy session: %v", err)
+	}
+	legacy := LoadSession(ws)
+	if legacy == nil {
+		t.Fatalf("LoadSession returned nil for legacy session")
+	}
+	if legacy.ActiveFile != "main.go" || !slices.Equal(legacy.OpenFiles, []string{"main.go"}) {
+		t.Fatalf("legacy fields lost: %+v", legacy)
+	}
+	if len(legacy.DebugWatches) != 0 || len(legacy.DebugBreakpoints) != 0 ||
+		legacy.DebugBreakpointsMuted || len(legacy.DebugExceptionFilters) != 0 {
+		t.Fatalf("expected empty debug defaults for legacy session, got %+v", legacy)
+	}
+
+	// 2. Full debug state round-trip including Enabled=true, Enabled=false, and Enabled=nil.
+	enabledTrue := true
+	enabledFalse := false
+	want := WorkspaceSession{
+		OpenFiles:             []string{"main.go", "pkg/worker.go"},
+		ActiveFile:            "main.go",
+		DebugWatches:          []string{"len(items)", "req.Context().Err()"},
+		DebugBreakpointsMuted: true,
+		DebugExceptionFilters: []string{"panic", "unhandled"},
+		DebugBreakpoints: []SavedBreakpoint{
+			{
+				Path:         "main.go",
+				Line:         42,
+				Enabled:      &enabledTrue,
+				Condition:    "i > 10",
+				HitCondition: "== 3",
+				Source:       "user",
+			},
+			{
+				Path:       "pkg/worker.go",
+				Line:       88,
+				Enabled:    &enabledFalse,
+				LogMessage: "processing {id}",
+			},
+			{
+				Path: "pkg/worker.go",
+				Line: 105,
+			},
+		},
+	}
+	if err := SaveSession(ws, want); err != nil {
+		t.Fatalf("SaveSession: %v", err)
+	}
+	got := LoadSession(ws)
+	if got == nil {
+		t.Fatalf("LoadSession returned nil")
+	}
+	if !slices.Equal(got.DebugWatches, want.DebugWatches) {
+		t.Fatalf("DebugWatches = %v, want %v", got.DebugWatches, want.DebugWatches)
+	}
+	if !got.DebugBreakpointsMuted {
+		t.Fatalf("DebugBreakpointsMuted = false, want true")
+	}
+	if !slices.Equal(got.DebugExceptionFilters, want.DebugExceptionFilters) {
+		t.Fatalf("DebugExceptionFilters = %v, want %v", got.DebugExceptionFilters, want.DebugExceptionFilters)
+	}
+	if len(got.DebugBreakpoints) != len(want.DebugBreakpoints) {
+		t.Fatalf("len(DebugBreakpoints) = %d, want %d", len(got.DebugBreakpoints), len(want.DebugBreakpoints))
+	}
+	bp0 := got.DebugBreakpoints[0]
+	if bp0.Path != "main.go" || bp0.Line != 42 || bp0.Enabled == nil || !*bp0.Enabled ||
+		bp0.Condition != "i > 10" || bp0.HitCondition != "== 3" || bp0.Source != "user" {
+		t.Fatalf("bp[0] mismatch: %+v", bp0)
+	}
+	bp1 := got.DebugBreakpoints[1]
+	if bp1.Path != "pkg/worker.go" || bp1.Line != 88 || bp1.Enabled == nil || *bp1.Enabled ||
+		bp1.LogMessage != "processing {id}" {
+		t.Fatalf("bp[1] mismatch: %+v", bp1)
+	}
+	bp2 := got.DebugBreakpoints[2]
+	if bp2.Path != "pkg/worker.go" || bp2.Line != 105 || bp2.Enabled != nil ||
+		bp2.Condition != "" || bp2.HitCondition != "" || bp2.LogMessage != "" || bp2.Source != "" {
+		t.Fatalf("bp[2] mismatch: %+v", bp2)
+	}
+}
+
+func TestToolchainSettingsRoundTripAndEnvHelpers(t *testing.T) {
+	// 1. Default & zero Settings have empty toolchain overrides and nil helper maps.
+	def := Default()
+	if env := def.GoToolchainEnv(); env != nil {
+		t.Fatalf("Default().GoToolchainEnv() = %v, want nil", env)
+	}
+	if env := def.MavenToolchainEnv(); env != nil {
+		t.Fatalf("Default().MavenToolchainEnv() = %v, want nil", env)
+	}
+	var zero Settings
+	if env := zero.GoToolchainEnv(); env != nil {
+		t.Fatalf("zero.GoToolchainEnv() = %v, want nil", env)
+	}
+	if env := zero.MavenToolchainEnv(); env != nil {
+		t.Fatalf("zero.MavenToolchainEnv() = %v, want nil", env)
+	}
+
+	// Verify omitempty: saving Default() omits all 6 toolchain JSON keys.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	if err := Save(path, def); err != nil {
+		t.Fatalf("Save default: %v", err)
+	}
+	rawDefault, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile default: %v", err)
+	}
+	var defaultJSON map[string]any
+	if err := json.Unmarshal(rawDefault, &defaultJSON); err != nil {
+		t.Fatalf("Unmarshal default JSON: %v", err)
+	}
+	toolchainKeys := []string{
+		"go_proxy",
+		"go_private",
+		"go_root_override",
+		"maven_settings_path",
+		"maven_repo_local",
+		"java_home_override",
+	}
+	for _, key := range toolchainKeys {
+		if _, exists := defaultJSON[key]; exists {
+			t.Fatalf("expected empty toolchain field %q to be omitted from JSON", key)
+		}
+	}
+
+	// 2. Whitespace-only values yield nil helper maps.
+	wsOnly := Settings{
+		GoProxy:          "   ",
+		GoPrivate:        "\t\n",
+		GoRootOverride:   " ",
+		JavaHomeOverride: "  \t ",
+	}
+	if env := wsOnly.GoToolchainEnv(); env != nil {
+		t.Fatalf("whitespace GoToolchainEnv() = %v, want nil", env)
+	}
+	if env := wsOnly.MavenToolchainEnv(); env != nil {
+		t.Fatalf("whitespace MavenToolchainEnv() = %v, want nil", env)
+	}
+
+	// 3. Partial overrides include only non-empty trimmed entries.
+	partial := Settings{
+		GoProxy:           "  https://goproxy.cn,direct  ",
+		GoRootOverride:    " /opt/go1.24 ",
+		MavenSettingsPath: "/opt/maven/settings.xml",
+		MavenRepoLocal:    "/opt/maven/repo",
+	}
+	wantPartialGo := map[string]string{
+		"GOPROXY": "https://goproxy.cn,direct",
+		"GOROOT":  "/opt/go1.24",
+	}
+	if got := partial.GoToolchainEnv(); !maps.Equal(got, wantPartialGo) {
+		t.Fatalf("partial.GoToolchainEnv() = %v, want %v", got, wantPartialGo)
+	}
+	if got := partial.MavenToolchainEnv(); got != nil {
+		t.Fatalf("partial.MavenToolchainEnv() without JavaHomeOverride = %v, want nil", got)
+	}
+
+	// 4. Full JSON round-trip persistence + helper maps.
+	cfg := Default()
+	cfg.GoProxy = "https://proxy.golang.org,direct"
+	cfg.GoPrivate = "github.com/acme/*,gitlab.acme.internal/*"
+	cfg.GoRootOverride = "/opt/homebrew/opt/go/libexec"
+	cfg.MavenSettingsPath = "/Users/dev/.m2/corp-settings.xml"
+	cfg.MavenRepoLocal = "/Users/dev/.m2/corp-repo"
+	cfg.JavaHomeOverride = "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home"
+
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save full: %v", err)
+	}
+	rawFull, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile full: %v", err)
+	}
+	var fullJSON map[string]any
+	if err := json.Unmarshal(rawFull, &fullJSON); err != nil {
+		t.Fatalf("Unmarshal full JSON: %v", err)
+	}
+	for _, key := range toolchainKeys {
+		if _, exists := fullJSON[key]; !exists {
+			t.Fatalf("expected toolchain JSON key %q in saved settings", key)
+		}
+	}
+
+	loaded := Load(path)
+	if loaded.GoProxy != cfg.GoProxy ||
+		loaded.GoPrivate != cfg.GoPrivate ||
+		loaded.GoRootOverride != cfg.GoRootOverride ||
+		loaded.MavenSettingsPath != cfg.MavenSettingsPath ||
+		loaded.MavenRepoLocal != cfg.MavenRepoLocal ||
+		loaded.JavaHomeOverride != cfg.JavaHomeOverride {
+		t.Fatalf("toolchain fields mismatch after Save/Load:\ngot:  %+v\nwant: %+v", loaded, cfg)
+	}
+
+	wantGoEnv := map[string]string{
+		"GOPROXY":   cfg.GoProxy,
+		"GOPRIVATE": cfg.GoPrivate,
+		"GOROOT":    cfg.GoRootOverride,
+	}
+	if got := loaded.GoToolchainEnv(); !maps.Equal(got, wantGoEnv) {
+		t.Fatalf("loaded.GoToolchainEnv() = %v, want %v", got, wantGoEnv)
+	}
+
+	wantMavenEnv := map[string]string{
+		"JAVA_HOME": cfg.JavaHomeOverride,
+	}
+	if got := loaded.MavenToolchainEnv(); !maps.Equal(got, wantMavenEnv) {
+		t.Fatalf("loaded.MavenToolchainEnv() = %v, want %v", got, wantMavenEnv)
+	}
+
+	// 5. Clearing fields and saving restores nil helper maps.
+	loaded.GoProxy = ""
+	loaded.GoPrivate = ""
+	loaded.GoRootOverride = ""
+	loaded.MavenSettingsPath = ""
+	loaded.MavenRepoLocal = ""
+	loaded.JavaHomeOverride = ""
+	if err := Save(path, loaded); err != nil {
+		t.Fatalf("Save cleared: %v", err)
+	}
+	cleared := Load(path)
+	if env := cleared.GoToolchainEnv(); env != nil {
+		t.Fatalf("cleared.GoToolchainEnv() = %v, want nil", env)
+	}
+	if env := cleared.MavenToolchainEnv(); env != nil {
+		t.Fatalf("cleared.MavenToolchainEnv() = %v, want nil", env)
 	}
 }

@@ -141,7 +141,10 @@ func TestBuildGoplsSettingsScopedDirsAndLightweightTagView(t *testing.T) {
 		t.Fatalf("expected custom exclusions -**/mocks and -**/generated in %v", filters)
 	}
 	lenses, _ := opts["codelenses"].(map[string]any)
-	if lenses["run_govulncheck"] != false || lenses["upgrade_dependency"] != false {
+	if lenses["tidy"] != true || lenses["upgrade_dependency"] != true || lenses["run_govulncheck"] != true || lenses["generate"] != true {
+		t.Fatalf("expected selective codelenses enabled, got %v", lenses)
+	}
+	if lenses["regenerate_cgo"] != false || lenses["test"] != false || lenses["vendor"] != false {
 		t.Fatalf("expected unused codelenses disabled, got %v", lenses)
 	}
 

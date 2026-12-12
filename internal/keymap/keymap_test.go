@@ -191,6 +191,9 @@ func TestIdeaAliasesAreReachable(t *testing.T) {
   <action id="Vcs.Push"><keyboard-shortcut first-keystroke="shift meta K"/></action>
   <action id="ToggleBookmark"><keyboard-shortcut first-keystroke="F11"/></action>
   <action id="ShowBookmarks"><keyboard-shortcut first-keystroke="shift F11"/></action>
+  <action id="CallHierarchy"><keyboard-shortcut first-keystroke="control alt H"/></action>
+  <action id="TypeHierarchy"><keyboard-shortcut first-keystroke="control H"/></action>
+  <action id="Generate"><keyboard-shortcut first-keystroke="meta N"/></action>
 </keymap>`), "x.xml")
 	if err != nil {
 		t.Fatal(err)
@@ -201,6 +204,9 @@ func TestIdeaAliasesAreReachable(t *testing.T) {
 		ActionVcsPush:          "⇧⌘K",
 		ActionToggleBookmark:   "F11",
 		ActionShowBookmarks:    "⇧F11",
+		ActionCallHierarchy:    "⌃⌥H",
+		ActionTypeHierarchy:    "⌃H",
+		ActionGenerate:         "⌘N",
 	}
 	for id, stroke := range want {
 		if got := res.Overrides[string(id)]; got != stroke {
@@ -303,8 +309,17 @@ func TestPresetsDifferentiatedAndConflictFree(t *testing.T) {
 
 	// Verify IDEA retains GoLand defaults.
 	idea := byPreset["idea"]
-	if idea[ActionGotoDeclaration] != "⌘B" || idea[ActionToggleSidebar] != "⌘1" || idea[ActionRenameElement] != "⇧F6" {
+	if idea[ActionGotoDeclaration] != "⌘B" || idea[ActionToggleSidebar] != "⌘1" || idea[ActionRenameElement] != "⇧F6" ||
+		idea[ActionCallHierarchy] != "⌃⌥H" || idea[ActionTypeHierarchy] != "⌃H" || idea[ActionGenerate] != "⌘N" {
 		t.Fatalf("idea preset lost GoLand defaults: %+v", idea)
+	}
+	if winc[ActionCallHierarchy] != "⌃⌥H" || winc[ActionTypeHierarchy] != "⌃H" || winc[ActionGenerate] != "⌘N" {
+		t.Fatalf("winc preset unexpected hierarchy/generate strokes: call=%q type=%q generate=%q",
+			winc[ActionCallHierarchy], winc[ActionTypeHierarchy], winc[ActionGenerate])
+	}
+	if vs[ActionCallHierarchy] != "⇧⌥H" || vs[ActionTypeHierarchy] != "⌃⌥H" || vs[ActionGenerate] != "⌃⌥N" {
+		t.Fatalf("vscode preset unexpected hierarchy/generate strokes: call=%q type=%q generate=%q",
+			vs[ActionCallHierarchy], vs[ActionTypeHierarchy], vs[ActionGenerate])
 	}
 
 	// Verify parsed (Modifiers, Key) tuples are 100% collision-free on BOTH

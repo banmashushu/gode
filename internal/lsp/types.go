@@ -13,21 +13,23 @@ import (
 // (TypeScript, Python, Rust, Java, or custom servers) plug in via BuiltinServerConfigs
 // or user settings.
 type ServerConfig struct {
-	Name                   string
-	Command                string
-	Args                   []string
-	LanguageID             string         // Canonical routing key, e.g. "go", "typescript", "python", "rust", "java"
-	LanguageIDs            []string       // All document LanguageIDs handled by this server
-	Extensions             []string       // File extensions handled by this server (e.g. ".ts", ".tsx")
-	RootMarkers            []string       // Workspace marker files used for auto-start detection
-	InitOptions            map[string]any // Optional custom initializationOptions
-	Settings               map[string]any // Optional workspace/configuration payload
-	DisableAutoModReadonly bool
-	ExtraBuildFlags        []string `json:"-"` // Runtime-only Go buildFlags (e.g. "-tags=wireinject")
-	MemoryLimit            string   `json:"-"` // Soft GOMEMLIMIT for gopls (e.g. "768MiB", "1GiB", "2GiB", "off")
-	ExtraExcludeDirs       []string `json:"-"` // Additional gopls directoryFilters exclusions
-	ScopedDirs             []string `json:"-"` // Optional per-workspace top-level include dirs (Scoped Workspace)
-	LightweightTagView     bool     `json:"-"` // True for on-demand build-tag views (e.g. -tags=wireinject)
+	Name                       string
+	Command                    string
+	Args                       []string
+	LanguageID                 string         // Canonical routing key, e.g. "go", "typescript", "python", "rust", "java"
+	LanguageIDs                []string       // All document LanguageIDs handled by this server
+	Extensions                 []string       // File extensions handled by this server (e.g. ".ts", ".tsx")
+	RootMarkers                []string       // Workspace marker files used for auto-start detection
+	InitOptions                map[string]any // Optional custom initializationOptions
+	Settings                   map[string]any // Optional workspace/configuration payload
+	DisableAutoModReadonly     bool
+	ExtraBuildFlags            []string `json:"-"` // Runtime-only Go buildFlags (e.g. "-tags=wireinject")
+	MemoryLimit                string   `json:"-"` // Soft GOMEMLIMIT for gopls (e.g. "768MiB", "1GiB", "2GiB", "off")
+	ExtraExcludeDirs           []string `json:"-"` // Additional gopls directoryFilters exclusions
+	ScopedDirs                 []string `json:"-"` // Optional per-workspace top-level include dirs (Scoped Workspace)
+	LightweightTagView         bool     `json:"-"` // True for on-demand build-tag views (e.g. -tags=wireinject)
+	GoplsStaticcheck           bool     `json:"-"` // Enable gopls staticcheck analyzers in full workspace mode
+	GoplsCompositeLiteralTypes bool     `json:"-"` // Enable gopls compositeLiteralTypes inlay hints
 }
 
 // CanonicalKey returns the normalized routing key for this server configuration.
@@ -430,4 +432,91 @@ func SymbolKindName(kind int) string {
 		return n
 	}
 	return "Symbol"
+}
+
+// CallHierarchyItem represents a symbol node in an LSP call hierarchy.
+type CallHierarchyItem struct {
+	Name           string          `json:"name"`
+	Kind           int             `json:"kind"`
+	Tags           []int           `json:"tags,omitempty"`
+	Detail         string          `json:"detail,omitempty"`
+	URI            string          `json:"uri"`
+	Range          Range           `json:"range"`
+	SelectionRange Range           `json:"selectionRange"`
+	Data           json.RawMessage `json:"data,omitempty"`
+}
+
+// CallHierarchyIncomingCall represents an incoming caller edge in a call hierarchy.
+type CallHierarchyIncomingCall struct {
+	From       CallHierarchyItem `json:"from"`
+	FromRanges []Range           `json:"fromRanges"`
+}
+
+// CallHierarchyOutgoingCall represents an outgoing callee edge in a call hierarchy.
+type CallHierarchyOutgoingCall struct {
+	To         CallHierarchyItem `json:"to"`
+	FromRanges []Range           `json:"fromRanges"`
+}
+
+// TypeHierarchyItem represents a type node in an LSP type hierarchy (LSP 3.17).
+type TypeHierarchyItem struct {
+	Name           string          `json:"name"`
+	Kind           int             `json:"kind"`
+	Tags           []int           `json:"tags,omitempty"`
+	Detail         string          `json:"detail,omitempty"`
+	URI            string          `json:"uri"`
+	Range          Range           `json:"range"`
+	SelectionRange Range           `json:"selectionRange"`
+	Data           json.RawMessage `json:"data,omitempty"`
+}
+
+// SelectionRange represents a nested syntactic selection range returned by textDocument/selectionRange.
+type SelectionRange struct {
+	Range  Range           `json:"range"`
+	Parent *SelectionRange `json:"parent,omitempty"`
+}
+
+// DocumentHighlightKind constants as defined by LSP textDocument/documentHighlight.
+const (
+	HighlightText  = 1
+	HighlightRead  = 2
+	HighlightWrite = 3
+)
+
+// DocumentHighlight represents a symbol occurrence range inside a document.
+type DocumentHighlight struct {
+	Range Range `json:"range"`
+	Kind  int   `json:"kind,omitempty"`
+}
+
+// CodeLens represents an actionable command annotation shown above a code range.
+type CodeLens struct {
+	Range   Range           `json:"range"`
+	Command *Command        `json:"command,omitempty"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+// MessageActionItem represents an action button offered in window/showMessageRequest.
+type MessageActionItem struct {
+	Title string `json:"title"`
+}
+
+// ShowMessageRequestParams is sent by the server in window/showMessageRequest.
+type ShowMessageRequestParams struct {
+	Type    int                 `json:"type"`
+	Message string              `json:"message"`
+	Actions []MessageActionItem `json:"actions,omitempty"`
+}
+
+// ShowDocumentParams is sent by the server in window/showDocument.
+type ShowDocumentParams struct {
+	URI       string `json:"uri"`
+	External  bool   `json:"external,omitempty"`
+	TakeFocus bool   `json:"takeFocus,omitempty"`
+	Selection *Range `json:"selection,omitempty"`
+}
+
+// ShowDocumentResult is returned to the server for window/showDocument.
+type ShowDocumentResult struct {
+	Success bool `json:"success"`
 }
