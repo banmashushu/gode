@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.7.17 (2026-12-16)
+
+### 中文
+
+- **新增**：(ui) group chat activity and show plans, commands and live output inline
+- **修复**：(ai) keep Claude background tasks visible until the final reply (#7 by @MingLiu0923)
+- **修复**：(ai) retire the original Claude run when a new launch arrives first
+- **修复**：(ai) reconcile resumed Claude runs and preserve chat tool outcomes
+- **修复**：(ai) let Claude resume interrupted subagent work once and report unfinished tasks
+- **修复**：(ai) keep Claude background work visible through the final reply
+
+### English
+
+- **New**: (ui) group chat activity and show plans, commands and live output inline
+- **Fixed**: (ai) keep Claude background tasks visible until the final reply (#7 by @MingLiu0923)
+- **Fixed**: (ai) retire the original Claude run when a new launch arrives first
+- **Fixed**: (ai) reconcile resumed Claude runs and preserve chat tool outcomes
+- **Fixed**: (ai) let Claude resume interrupted subagent work once and report unfinished tasks
+- **Fixed**: (ai) keep Claude background work visible through the final reply
+
 ## v0.7.16 (2026-12-16)
 
 ### 中文
