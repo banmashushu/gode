@@ -42,6 +42,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       commit: ${{ steps.meta.outputs.commit }}
       macos_runner: ${{ steps.meta.outputs.macos_runner }}
+      macos_fallback_runner: ${{ steps.meta.outputs.macos_fallback_runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -107,23 +108,121 @@ jobs:
           [[ "$DEFAULT" == "$VERSION" ]] || die "$TAG builds DefaultVersion $DEFAULT (internal/buildinfo), not $VERSION"
           MACOS_RUNNER="${INPUT_MACOS_RUNNER:-macos-15}"
           case "$MACOS_RUNNER" in
-            macos-15|macos-26|macos-15-intel) ;;
-            *) die "unsupported macOS runner: $(printf '%q' "$MACOS_RUNNER")" ;;
+            macos-15)
+              MACOS_FALLBACK_RUNNER="macos-26" ;;
+            macos-26)
+              MACOS_FALLBACK_RUNNER="macos-15" ;;
+            macos-15-intel)
+              MACOS_FALLBACK_RUNNER="macos-15" ;;
+            *)
+              die "unsupported macOS runner: $(printf '%q' "$MACOS_RUNNER")" ;;
           esac
-          echo "release: $SOURCE $TAG -> $COMMIT, app version $VERSION (macOS runner: $MACOS_RUNNER)"
+          echo "release: $SOURCE $TAG -> $COMMIT, app version $VERSION (macOS runner: $MACOS_RUNNER, fallback: $MACOS_FALLBACK_RUNNER)"
           {
             echo "tag=$TAG"
             echo "version=$VERSION"
             echo "commit=$COMMIT"
             echo "macos_runner=$MACOS_RUNNER"
+            echo "macos_fallback_runner=$MACOS_FALLBACK_RUNNER"
           } >> "$GITHUB_OUTPUT"
 
   build-macos:
     name: Build macOS (arm64)
     needs: resolve
     runs-on: ${{ needs.resolve.outputs.macos_runner || 'macos-15' }}
+    outputs:
+      started: ${{ steps.runner.outputs.started }}
     concurrency:
       group: release-${{ needs.resolve.outputs.tag }}-macos
+      cancel-in-progress: false
+    env:
+      GOTOOLCHAIN: auto
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - name: Mark runner acquired
+        id: runner
+        shell: bash
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { echo "::error::release: $*" >&2; exit 1; }
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "not a commit: $(printf '%q' "$RELEASE_COMMIT")"
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || die "checked out $(git rev-parse HEAD), not $RELEASE_COMMIT"
+          [[ -z "$(git status --porcelain)" ]] || die "the checkout of $RELEASE_TAG is not clean"
+          TAGGED="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
+          [[ "$TAGGED" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG now names ${TAGGED:-nothing}, not $RELEASE_COMMIT resolved earlier"
+          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version $RELEASE_VERSION"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & pre-release tests
+        run: |
+          set -euo pipefail
+          go tool mygo vet .
+          if [[ -d internal/ui ]]; then
+            CGO_ENABLED=0 go test -count=1 ./internal/ui/...
+          fi
+          PKGS=()
+          while IFS= read -r pkg; do
+            [[ -n "$pkg" ]] && PKGS+=("$pkg")
+          done < <(go list ./... | grep -Ev '/internal/ui(/|$)')
+          echo "release: pre-release race tests of ${#PKGS[@]} non-ui packages"
+          go test -race -count=1 "${PKGS[@]}"
+          echo "release: pre-release non-race tests of ${#PKGS[@]} non-ui packages"
+          go test -count=1 "${PKGS[@]}"
+
+      - name: Build macOS app & DMG
+        run: python3 scripts/go-macos.py tool mygo build -platform darwin/arm64
+
+      - name: Package macOS artifacts
+        run: |
+          mkdir -p dist
+          VERSION="$RELEASE_VERSION"
+          shopt -s nullglob
+          for dmg in build/darwin-arm64/*.dmg; do
+            cp "$dmg" "dist/gode-${VERSION}-darwin-arm64.dmg"
+            break
+          done
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/darwin-arm64/gode.app \
+            "dist/gode-${VERSION}-darwin-arm64.zip"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
+  # Automatic fallback when GitHub's primary macOS arm64 runner pool fails to
+  # acquire a hosted runner (e.g. capacity queue cancellation before step 1).
+  # Gated on outputs.started != 'true' so real test/build failures on the
+  # primary runner are never masked.
+  build-macos-fallback:
+    name: Build macOS (arm64, fallback)
+    needs: [resolve, build-macos]
+    if: >-
+      always() && !cancelled() &&
+      needs.resolve.result == 'success' &&
+      (needs.build-macos.result == 'cancelled' || needs.build-macos.result == 'failure') &&
+      needs.build-macos.outputs.started != 'true'
+    runs-on: ${{ needs.resolve.outputs.macos_fallback_runner || 'macos-26' }}
+    concurrency:
+      group: release-${{ needs.resolve.outputs.tag }}-macos-fallback
       cancel-in-progress: false
     env:
       GOTOOLCHAIN: auto
@@ -148,7 +247,7 @@ jobs:
           [[ -z "$(git status --porcelain)" ]] || die "the checkout of $RELEASE_TAG is not clean"
           TAGGED="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
           [[ "$TAGGED" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG now names ${TAGGED:-nothing}, not $RELEASE_COMMIT resolved earlier"
-          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version $RELEASE_VERSION"
+          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version $RELEASE_VERSION (fallback runner)"
 
       - uses: actions/setup-go@v5
         with:
@@ -316,7 +415,13 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [resolve, build-macos, build-linux, build-windows]
+    needs: [resolve, build-macos, build-macos-fallback, build-linux, build-windows]
+    if: >-
+      always() && !cancelled() &&
+      needs.resolve.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
