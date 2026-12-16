@@ -363,6 +363,7 @@ type App struct {
 	peekDefErr             string
 	peekDefSeq             uint64
 	peekDefCancel          context.CancelFunc
+	peekDefKey             navRequestKey
 	searchDialogOpen       bool
 	searchReplaceOpen      bool
 	searchQuery            string
@@ -462,31 +463,49 @@ type App struct {
 	updateActionErr     string
 	about               aboutUIState
 
-	navChoices            []engine.NavChoice
-	navChoicesDataSeq     uint64
-	navChoicesOpen        bool
-	navChoicesSymbol      string
-	navChoicesParent      bool // true when results are parent interfaces of a concrete type/method
-	navChoicesSelIdx      int
-	navChoicesFilter      string
-	navChoicesQuery       string
-	navChoicesScroll      ui.ScrollState
-	navChoicesScrollToSel bool
-	navChoicesAnchor      popupAnchor
-	navChoicesCache       navChoicesFilterCache
-	navBack               []navEntry
-	navForward            []navEntry
-	navigatingHistory     bool
-	navSeq                uint64
-	navCancel             context.CancelFunc
-	logsFilter            string
-	lastEditLoc           *navEntry
-	zenHidden             bool
-	zenPrevSidebar        bool
-	zenPrevBottom         bool
-	zenPrevGitLog         bool
-	statusMsg             string
-	pendingClipboard      string
+	navChoices               []engine.NavChoice
+	navChoicesDataSeq        uint64
+	navChoicesOpen           bool
+	navChoicesSymbol         string
+	navChoicesParent         bool // true when results are parent interfaces of a concrete type/method
+	navChoicesSource         engine.NavSource
+	navChoicesFallbackReason string
+	navChoicesSelIdx         int
+	navChoicesFilter         string
+	navChoicesQuery          string
+	navChoicesScroll         ui.ScrollState
+	navChoicesScrollToSel    bool
+	navChoicesAnchor         popupAnchor
+	navChoicesCache          navChoicesFilterCache
+	navBack                  []navEntry
+	navForward               []navEntry
+	navigatingHistory        bool
+	navSeq                   uint64
+	navCancel                context.CancelFunc
+	navPendingKey            navRequestKey
+	navPendingAnchor         popupAnchor
+	navPendingPhase          engine.NavPhase
+	navPendingActionZh       string
+	navPendingActionEn       string
+	navPendingLabel          string
+	navPendingVisible        bool
+	navPendingTimer          *time.Timer
+	navPendingDelay          time.Duration
+	navAfterFunc             func(d time.Duration, fn func()) *time.Timer
+	transientStatusMsg       string
+	transientStatusSeq       uint64
+	transientStatusTimer     *time.Timer
+	transientStatusDelay     time.Duration
+	navSmartDefFn            func(ctx context.Context, eng *engine.Engine, doc *engine.Document, offset int) (*engine.SmartNavResult, error)
+	navRawDefFn              func(ctx context.Context, eng *engine.Engine, doc *engine.Document, offset int) (*engine.SmartNavResult, error)
+	logsFilter               string
+	lastEditLoc              *navEntry
+	zenHidden                bool
+	zenPrevSidebar           bool
+	zenPrevBottom            bool
+	zenPrevGitLog            bool
+	statusMsg                string
+	pendingClipboard         string
 
 	// Multi-session embedded Ghostty terminals & Debug eval input
 	termSessions            []*termSession
@@ -1598,6 +1617,12 @@ func (a *App) setActiveGitRoot(rootDir string) {
 func (a *App) syncPrimaryTab() {
 	a.editingSplit = false
 	a.emptyProjectRoot = ""
+	if a.navCancel != nil && a.navPendingKey.doc != nil && a.navPendingKey.doc.AbsPath != a.activeAbs {
+		a.cancelPendingNav()
+	}
+	if a.peekDefCancel != nil && a.peekDefKey.doc != nil && a.peekDefKey.doc.AbsPath != a.activeAbs {
+		a.cancelPendingPeek()
+	}
 	a.syncEditingTarget()
 }
 
@@ -1657,6 +1682,12 @@ func (a *App) openFileTab(path string) {
 	a.pr.activeTabKey = ""
 	a.activeAbs = tab.doc.AbsPath
 	a.suppressAutoFocusAbs = ""
+	if a.navCancel != nil && a.navPendingKey.doc != nil && a.navPendingKey.doc != tab.doc {
+		a.cancelPendingNav()
+	}
+	if a.peekDefCancel != nil && a.peekDefKey.doc != nil && a.peekDefKey.doc != tab.doc {
+		a.cancelPendingPeek()
+	}
 	if a.provisionalAbs == tab.doc.AbsPath {
 		a.provisionalAbs = ""
 	}
@@ -1692,6 +1723,12 @@ func (a *App) openFilePreview(path string) {
 	a.plugins.activeTabKey = ""
 	a.pr.activeTabKey = ""
 	a.page = 0
+	if a.navCancel != nil && a.navPendingKey.doc != nil && a.navPendingKey.doc != tab.doc {
+		a.cancelPendingNav()
+	}
+	if a.peekDefCancel != nil && a.peekDefKey.doc != nil && a.peekDefKey.doc != tab.doc {
+		a.cancelPendingPeek()
+	}
 	// If already open, activate it (and pin if clicking the current preview tab again).
 	if slices.Contains(a.openOrder, abs) {
 		if a.provisionalAbs == abs && a.activeAbs == abs {
@@ -1837,6 +1874,14 @@ func (a *App) closeTab(absPath string) {
 	if mIdx := slices.Index(a.tabMRU, absPath); mIdx >= 0 {
 		a.tabMRU = slices.Delete(a.tabMRU, mIdx, mIdx+1)
 	}
+	if closedTab := a.tabs[absPath]; a.navCancel != nil && a.navPendingKey.doc != nil &&
+		((closedTab != nil && a.navPendingKey.doc == closedTab.doc) || a.navPendingKey.doc.AbsPath == absPath) {
+		a.cancelPendingNav()
+	}
+	if closedTab := a.tabs[absPath]; a.peekDefCancel != nil && a.peekDefKey.doc != nil &&
+		((closedTab != nil && a.peekDefKey.doc == closedTab.doc) || a.peekDefKey.doc.AbsPath == absPath) {
+		a.cancelPendingPeek()
+	}
 	delete(a.tabs, absPath)
 	a.releaseMarkdownPreview(absPath)
 	if a.eng != nil {
@@ -1874,6 +1919,12 @@ func (a *App) openFileTabDeferredLSP(path string) {
 	a.plugins.activeTabKey = ""
 	a.pr.activeTabKey = ""
 	a.activeAbs = tab.doc.AbsPath
+	if a.navCancel != nil && a.navPendingKey.doc != nil && a.navPendingKey.doc != tab.doc {
+		a.cancelPendingNav()
+	}
+	if a.peekDefCancel != nil && a.peekDefKey.doc != nil && a.peekDefKey.doc != tab.doc {
+		a.cancelPendingPeek()
+	}
 	a.recordTabVisit(tab.doc.AbsPath)
 	a.maybeOpenFileEditor(tab)
 }
@@ -2213,12 +2264,255 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 	}
 }
 
+type navRequestKey struct {
+	kind       string           // "smart", "raw", "impl", "peek"
+	doc        *engine.Document // exact document instance (distinguishes close+reopen!)
+	docVer     uint64
+	identStart int
+	identEnd   int
+}
+
+func makeNavRequestKey(kind string, doc *engine.Document, offset int) (navRequestKey, string) {
+	if doc == nil {
+		return navRequestKey{kind: kind}, ""
+	}
+	var docVer uint64
+	start, end, sym := 0, 0, ""
+	if doc.Buffer != nil {
+		docVer = doc.Buffer.Version()
+		n := doc.Buffer.Len()
+		clamped := offset
+		if clamped < 0 {
+			clamped = 0
+		}
+		if clamped > n {
+			clamped = n
+		}
+		start, end, sym = engine.IdentifierRangeAtOffset(doc.Buffer, clamped)
+		if sym == "" {
+			start = clamped
+			end = clamped
+		}
+	}
+	return navRequestKey{
+		kind:       kind,
+		doc:        doc,
+		docVer:     docVer,
+		identStart: start,
+		identEnd:   end,
+	}, sym
+}
+
+func isGoTestEntrySymbol(sym string) bool {
+	return strings.HasPrefix(sym, "Test") ||
+		strings.HasPrefix(sym, "Benchmark") ||
+		strings.HasPrefix(sym, "Fuzz") ||
+		strings.HasPrefix(sym, "Example")
+}
+
+func (a *App) scheduleNavAfter(d time.Duration, fn func()) *time.Timer {
+	if a.navAfterFunc != nil {
+		return a.navAfterFunc(d, fn)
+	}
+	if a.isHeadless() {
+		return nil
+	}
+	return time.AfterFunc(d, fn)
+}
+
+func (a *App) postNavUI(fn func()) {
+	if fn == nil || a.winClosed.Load() {
+		return
+	}
+	a.winMu.RLock()
+	hasTarget := a.win != nil || a.testPostUIHook != nil
+	a.winMu.RUnlock()
+	if hasTarget {
+		a.postUI(fn)
+		return
+	}
+	if a.navAfterFunc != nil && a.isHeadless() {
+		fn()
+	}
+}
+
+func (a *App) clearPendingNavState() {
+	if a.navPendingTimer != nil {
+		a.navPendingTimer.Stop()
+		a.navPendingTimer = nil
+	}
+	a.navPendingVisible = false
+	a.navPendingKey = navRequestKey{}
+	a.navPendingAnchor = popupAnchor{}
+	a.navPendingPhase = ""
+	a.navPendingActionZh = ""
+	a.navPendingActionEn = ""
+	a.navPendingLabel = ""
+}
+
 func (a *App) cancelPendingNav() {
 	a.navSeq++
 	if a.navCancel != nil {
 		a.navCancel()
 		a.navCancel = nil
 	}
+	a.clearPendingNavState()
+}
+
+func (a *App) cancelPendingPeek() {
+	a.peekDefSeq++
+	if a.peekDefCancel != nil {
+		a.peekDefCancel()
+		a.peekDefCancel = nil
+	}
+	a.peekDefLoading = false
+	a.peekDefOpen = false
+	a.peekDefKey = navRequestKey{}
+}
+
+func (a *App) cancelPendingNavIfDocVersionChanged(doc *engine.Document, ver uint64) {
+	if doc == nil {
+		return
+	}
+	if a.navCancel != nil && a.navPendingKey.doc == doc && a.navPendingKey.docVer != ver {
+		a.cancelPendingNav()
+	}
+	if a.peekDefCancel != nil && a.peekDefKey.doc == doc && a.peekDefKey.docVer != ver {
+		a.cancelPendingPeek()
+	}
+}
+
+func (a *App) invalidatePendingNavIfDocChanged() {
+	onCodePage := a.page == 0 && a.activeDiffKey == "" && a.plugins.activeTabKey == "" && a.pr.activeTabKey == ""
+	if a.navCancel != nil && a.navPendingKey.doc != nil {
+		doc := a.navPendingKey.doc
+		curTab := a.tabs[doc.AbsPath]
+		isPrimary := onCodePage && a.activeAbs == doc.AbsPath
+		isSplit := onCodePage && a.splitOpen && a.splitAbs == doc.AbsPath
+		if curTab == nil || curTab.doc != doc ||
+			(doc.Buffer != nil && doc.Buffer.Version() != a.navPendingKey.docVer) ||
+			(!isPrimary && !isSplit) {
+			a.cancelPendingNav()
+		}
+	}
+	if a.peekDefCancel != nil && a.peekDefKey.doc != nil {
+		doc := a.peekDefKey.doc
+		curTab := a.tabs[doc.AbsPath]
+		isPrimary := onCodePage && a.activeAbs == doc.AbsPath
+		isSplit := onCodePage && a.splitOpen && a.splitAbs == doc.AbsPath
+		if curTab == nil || curTab.doc != doc ||
+			(doc.Buffer != nil && doc.Buffer.Version() != a.peekDefKey.docVer) ||
+			(!isPrimary && !isSplit) {
+			a.cancelPendingPeek()
+		}
+	}
+}
+
+func (a *App) formatPendingNavLabel(doc *engine.Document, phase engine.NavPhase, actionZh, actionEn string) string {
+	switch phase {
+	case engine.NavPhaseImplementations:
+		return a.tr("正在查找接口实现...", "Finding implementations...")
+	case engine.NavPhaseASTFallback:
+		return a.tr("正在快速 AST 查找...", "Fast AST lookup...")
+	}
+	if actionZh == "" {
+		actionZh = "查找定义"
+	}
+	if actionEn == "" {
+		actionEn = "definition"
+	}
+	if doc != nil && a.eng != nil {
+		lspName, lspStat := a.eng.LSPStatusForDoc(doc)
+		progress := a.eng.LSPProgressForDoc(doc)
+		if progress != "" {
+			if lspName == "" {
+				lspName = "LSP"
+			}
+			return a.tr(
+				fmt.Sprintf("正在等待 %s 索引（%s）并%s...", lspName, progress, actionZh),
+				fmt.Sprintf("Waiting for %s indexing (%s) to %s...", lspName, progress, actionEn),
+			)
+		}
+		if strings.Contains(lspStat, "start") || lspStat == "idle" || lspStat == "hibernated" {
+			if lspName == "" {
+				lspName = "LSP"
+			}
+			return a.tr(
+				fmt.Sprintf("正在启动 %s 并%s...", lspName, actionZh),
+				fmt.Sprintf("Starting %s to %s...", lspName, actionEn),
+			)
+		}
+	}
+	return a.tr("正在"+actionZh+"...", "Looking up "+actionEn+"...")
+}
+
+func (a *App) livePendingNavLabel() string {
+	if a.navPendingPhase == engine.NavPhaseImplementations || a.navPendingPhase == engine.NavPhaseASTFallback {
+		if a.navPendingLabel != "" {
+			return a.navPendingLabel
+		}
+		return a.formatPendingNavLabel(a.navPendingKey.doc, a.navPendingPhase, a.navPendingActionZh, a.navPendingActionEn)
+	}
+	if a.navPendingKey.doc != nil && a.eng != nil {
+		if progress := a.eng.LSPProgressForDoc(a.navPendingKey.doc); progress != "" {
+			lspName, _ := a.eng.LSPStatusForDoc(a.navPendingKey.doc)
+			if lspName == "" {
+				lspName = "LSP"
+			}
+			return a.tr(
+				fmt.Sprintf("正在等待 %s 索引（%s）...", lspName, progress),
+				fmt.Sprintf("Waiting for %s indexing (%s)...", lspName, progress),
+			)
+		}
+	}
+	if a.navPendingLabel != "" {
+		return a.navPendingLabel
+	}
+	return a.formatPendingNavLabel(a.navPendingKey.doc, a.navPendingPhase, a.navPendingActionZh, a.navPendingActionEn)
+}
+
+func (a *App) formatASTFallbackStatus(reason string) string {
+	switch reason {
+	case "indexing":
+		return a.tr("⚡ 快速 AST 跳转 · gopls 索引中", "⚡ Fast AST jump · gopls indexing")
+	case "starting":
+		return a.tr("⚡ 快速 AST 跳转 · gopls 启动中", "⚡ Fast AST jump · gopls starting")
+	case "large_file", "unsaved_large_file":
+		return a.tr("⚡ 本地快速跳转 · 大文件", "⚡ Fast local jump · large file")
+	case "lsp_slow":
+		return a.tr("⚡ 快速 AST 跳转 · gopls 响应较慢", "⚡ Fast AST jump · gopls busy")
+	case "lsp_unavailable":
+		return a.tr("⚡ 快速 AST 跳转 · gopls 未运行", "⚡ Fast AST jump · gopls unavailable")
+	default:
+		return a.tr("⚡ 快速 AST 跳转", "⚡ Fast AST jump")
+	}
+}
+
+func (a *App) showTransientStatus(msg string) {
+	msg = strings.TrimSpace(msg)
+	if a.transientStatusTimer != nil {
+		a.transientStatusTimer.Stop()
+		a.transientStatusTimer = nil
+	}
+	a.transientStatusSeq++
+	seq := a.transientStatusSeq
+	a.transientStatusMsg = msg
+	if msg == "" {
+		return
+	}
+	delay := a.transientStatusDelay
+	if delay <= 0 {
+		delay = 3 * time.Second
+	}
+	a.transientStatusTimer = a.scheduleNavAfter(delay, func() {
+		a.postNavUI(func() {
+			if seq != a.transientStatusSeq {
+				return
+			}
+			a.transientStatusMsg = ""
+			a.transientStatusTimer = nil
+		})
+	})
 }
 
 func (a *App) beginNavRequest(doc *engine.Document, actionZh, actionEn string) (context.Context, context.CancelFunc, uint64) {
@@ -2226,30 +2520,53 @@ func (a *App) beginNavRequest(doc *engine.Document, actionZh, actionEn string) (
 	seq := a.navSeq
 	ctx, cancel := context.WithTimeout(context.Background(), lspNavTimeout)
 	a.navCancel = cancel
+	a.navPendingPhase = engine.NavPhaseDefinition
+	a.navPendingActionZh = actionZh
+	a.navPendingActionEn = actionEn
 	if doc != nil {
-		lspName, lspStat := a.eng.LSPStatusForDoc(doc)
-		progress := a.eng.LSPProgressForDoc(doc)
-		if progress != "" {
-			if lspName == "" {
-				lspName = "LSP"
-			}
-			a.statusMsg = a.tr(
-				fmt.Sprintf("正在等待 %s 索引（%s）并%s...", lspName, progress, actionZh),
-				fmt.Sprintf("Waiting for %s indexing (%s) to %s...", lspName, progress, actionEn),
-			)
-		} else if strings.Contains(lspStat, "start") || lspStat == "idle" || lspStat == "hibernated" {
-			if lspName == "" {
-				lspName = "LSP"
-			}
-			a.statusMsg = a.tr(
-				fmt.Sprintf("正在启动 %s 并%s...", lspName, actionZh),
-				fmt.Sprintf("Starting %s to %s...", lspName, actionEn),
-			)
-		} else {
-			a.statusMsg = a.tr("正在"+actionZh+"...", "Looking up "+actionEn+"...")
-		}
+		a.navPendingLabel = a.formatPendingNavLabel(doc, engine.NavPhaseDefinition, actionZh, actionEn)
+		a.statusMsg = a.navPendingLabel
 	}
 	return ctx, cancel, seq
+}
+
+func (a *App) beginNavRequestKeyed(key navRequestKey, anchor popupAnchor, actionZh, actionEn string) (ctx context.Context, cancel context.CancelFunc, seq uint64, reused bool) {
+	if a.navCancel != nil && a.navPendingKey == key && key.doc != nil {
+		a.navPendingAnchor = anchor
+		a.navPendingVisible = true
+		if a.navPendingTimer != nil {
+			a.navPendingTimer.Stop()
+			a.navPendingTimer = nil
+		}
+		a.navPendingLabel = a.formatPendingNavLabel(key.doc, a.navPendingPhase, a.navPendingActionZh, a.navPendingActionEn)
+		a.statusMsg = a.navPendingLabel
+		return nil, nil, a.navSeq, true
+	}
+	a.cancelPendingNav()
+	seq = a.navSeq
+	ctx, cancel = context.WithTimeout(context.Background(), lspNavTimeout)
+	a.navCancel = cancel
+	a.navPendingKey = key
+	a.navPendingAnchor = anchor
+	a.navPendingPhase = engine.NavPhaseDefinition
+	a.navPendingActionZh = actionZh
+	a.navPendingActionEn = actionEn
+	a.navPendingLabel = a.formatPendingNavLabel(key.doc, engine.NavPhaseDefinition, actionZh, actionEn)
+	a.statusMsg = a.navPendingLabel
+
+	delay := a.navPendingDelay
+	if delay <= 0 {
+		delay = 150 * time.Millisecond
+	}
+	a.navPendingTimer = a.scheduleNavAfter(delay, func() {
+		a.postNavUI(func() {
+			if seq != a.navSeq || a.navCancel == nil {
+				return
+			}
+			a.navPendingVisible = true
+		})
+	})
+	return ctx, cancel, seq, false
 }
 
 func (a *App) formatNavError(doc *engine.Document, err error) string {
@@ -2378,12 +2695,18 @@ func (a *App) capturePointerAnchor(doc *engine.Document, offset int) popupAnchor
 }
 
 func (a *App) openNavChoices(symbol string, isParent bool, choices []engine.NavChoice, anchor popupAnchor) {
+	a.openNavChoicesWithMeta(symbol, isParent, choices, anchor, "", "")
+}
+
+func (a *App) openNavChoicesWithMeta(symbol string, isParent bool, choices []engine.NavChoice, anchor popupAnchor, source engine.NavSource, fallbackReason string) {
 	a.usagesOpen = false
 	a.navChoices = choices
 	a.navChoicesDataSeq++
 	a.navChoicesOpen = len(choices) > 0
 	a.navChoicesSymbol = symbol
 	a.navChoicesParent = isParent
+	a.navChoicesSource = source
+	a.navChoicesFallbackReason = fallbackReason
 	a.navChoicesSelIdx = 0
 	a.navChoicesFilter = "all"
 	a.navChoicesQuery = ""
@@ -2396,6 +2719,8 @@ func (a *App) closeNavChoices() {
 	a.navChoices = nil
 	a.navChoicesDataSeq++
 	a.navChoicesOpen = false
+	a.navChoicesSource = ""
+	a.navChoicesFallbackReason = ""
 	a.navChoicesSelIdx = 0
 	a.navChoicesFilter = "all"
 	a.navChoicesQuery = ""
@@ -2412,15 +2737,48 @@ func (a *App) smartJumpAnchored(doc *engine.Document, offset int, anchor popupAn
 		return
 	}
 	eng := a.eng
-	ctx, cancel, seq := a.beginNavRequest(doc, "查找定义", "definition")
+	key, _ := makeNavRequestKey("smart", doc, offset)
+	actionZh, actionEn := "查找定义", "definition"
+	ctx, cancel, seq, reused := a.beginNavRequestKeyed(key, anchor, actionZh, actionEn)
+	if reused {
+		return
+	}
+	smartDefFn := a.navSmartDefFn
+	ctx = engine.WithNavPhaseCallback(ctx, func(phase engine.NavPhase) {
+		a.postUI(func() {
+			if a.eng != eng || seq != a.navSeq || a.navCancel == nil {
+				return
+			}
+			a.navPendingPhase = phase
+			a.navPendingLabel = a.formatPendingNavLabel(doc, phase, actionZh, actionEn)
+			a.statusMsg = a.navPendingLabel
+		})
+	})
 	go func() {
 		defer cancel()
-		res, err := eng.SmartDefinitionAtOffset(ctx, doc, offset)
+		var (
+			res *engine.SmartNavResult
+			err error
+		)
+		if smartDefFn != nil {
+			res, err = smartDefFn(ctx, eng, doc, offset)
+		} else {
+			res, err = eng.SmartDefinitionAtOffset(ctx, doc, offset)
+		}
 		a.postUI(func() {
 			if a.eng != eng || seq != a.navSeq {
 				return
 			}
+			finalAnchor := anchor
+			if a.navPendingAnchor.Valid {
+				finalAnchor = a.navPendingAnchor
+			}
 			a.navCancel = nil
+			a.clearPendingNavState()
+			curTab := a.tabs[doc.AbsPath]
+			if curTab == nil || curTab.doc != doc || doc.Buffer == nil || doc.Buffer.Version() != key.docVer {
+				return
+			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					return
@@ -2432,14 +2790,42 @@ func (a *App) smartJumpAnchored(doc *engine.Document, offset int, anchor popupAn
 				a.notifyToastSilentLog(a.tr("跳转失败", "Navigation Failed"), msg, "warning")
 				return
 			}
+			if res == nil {
+				a.statusMsg = "未找到定义或实现"
+				a.notifyToast(a.tr("未找到定义或实现", "No Definition Found"), filepath.Base(doc.RelPath), "info")
+				return
+			}
+			if res.Confidence == engine.NavConfidenceCandidate {
+				choices := res.Choices
+				if len(choices) == 0 && res.Direct != nil {
+					choices = []engine.NavChoice{{Location: *res.Direct, Kind: "def"}}
+				}
+				if len(choices) > 0 {
+					a.openNavChoicesWithMeta(res.Symbol, false, choices, finalAnchor, res.Source, res.FallbackReason)
+					a.statusMsg = fmt.Sprintf(a.tr("发现 %d 个候选位置", "Found %d candidate(s)"), len(choices))
+					return
+				}
+			}
 			if res.IsSelfDeclaration {
+				if res.Source == engine.NavSourceAST && strings.HasSuffix(doc.RelPath, "_test.go") && isGoTestEntrySymbol(res.Symbol) {
+					line0 := doc.Buffer.Pos(max(0, min(offset, doc.Buffer.Len()))).Line
+					var msg string
+					if a.hasGutterRunnerAtLine(curTab, line0) {
+						msg = fmt.Sprintf(a.tr("测试入口 %s · 可点击左侧 ▶ 运行或调试", "Test entry %s · click gutter ▶ to run/debug"), res.Symbol)
+					} else {
+						msg = fmt.Sprintf(a.tr("当前位于测试函数声明 %s", "At test declaration %s"), res.Symbol)
+					}
+					a.statusMsg = msg
+					a.showTransientStatus(msg)
+					return
+				}
 				// GoLand ergonomics: Cmd+B / Cmd+Click at a symbol's own declaration shows Find Usages!
 				// Reuse the already-resolved definition to avoid a redundant LSP Definition round-trip.
 				var knownDefs []engine.LocationInfo
 				if res.Direct != nil {
 					knownDefs = []engine.LocationInfo{*res.Direct}
 				}
-				a.findUsagesAnchoredWithDefs(doc, offset, anchor, knownDefs)
+				a.findUsagesAnchoredWithDefs(doc, offset, finalAnchor, knownDefs)
 				return
 			}
 			if res.Direct != nil {
@@ -2451,11 +2837,20 @@ func (a *App) smartJumpAnchored(doc *engine.Document, offset int, anchor popupAn
 				}
 				a.statusMsg = fmt.Sprintf("%s%s:%d", prefix, res.Direct.RelPath, res.Direct.Line)
 				a.navigateTo(res.Direct.Path, res.Direct.Line, res.Direct.Col)
+				if res.Source == engine.NavSourceAST {
+					a.showTransientStatus(a.formatASTFallbackStatus(res.FallbackReason))
+				}
 				return
 			}
 			if len(res.Choices) > 0 {
-				a.openNavChoices(res.Symbol, false, res.Choices, anchor)
+				a.openNavChoicesWithMeta(res.Symbol, false, res.Choices, finalAnchor, res.Source, res.FallbackReason)
 				a.statusMsg = fmt.Sprintf("发现 %d 个接口实现", len(res.Choices))
+				return
+			}
+			if res.StopReason != "" {
+				a.statusMsg = res.StopReason
+				a.showTransientStatus(res.StopReason)
+				a.notifyToast(a.tr("未能定位定义", "Definition Not Found"), res.StopReason, "info")
 				return
 			}
 			a.statusMsg = "未找到定义或实现"
@@ -2473,7 +2868,11 @@ func (a *App) jumpImplementationsAnchored(doc *engine.Document, offset int, anch
 		return
 	}
 	eng := a.eng
-	ctx, cancel, seq := a.beginNavRequest(doc, "查找实现", "implementations")
+	key, _ := makeNavRequestKey("impl", doc, offset)
+	ctx, cancel, seq, reused := a.beginNavRequestKeyed(key, anchor, "查找实现", "implementations")
+	if reused {
+		return
+	}
 	go func() {
 		defer cancel()
 		res, err := eng.ImplementationChoicesAtOffset(ctx, doc, offset)
@@ -2481,7 +2880,16 @@ func (a *App) jumpImplementationsAnchored(doc *engine.Document, offset int, anch
 			if a.eng != eng || seq != a.navSeq {
 				return
 			}
+			finalAnchor := anchor
+			if a.navPendingAnchor.Valid {
+				finalAnchor = a.navPendingAnchor
+			}
 			a.navCancel = nil
+			a.clearPendingNavState()
+			curTab := a.tabs[doc.AbsPath]
+			if curTab == nil || curTab.doc != doc || doc.Buffer == nil || doc.Buffer.Version() != key.docVer {
+				return
+			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					return
@@ -2510,7 +2918,7 @@ func (a *App) jumpImplementationsAnchored(doc *engine.Document, offset int, anch
 				a.navigateTo(loc.Path, loc.Line, loc.Col)
 				return
 			}
-			a.openNavChoices(res.Symbol, res.IsParentQuery, res.Choices, anchor)
+			a.openNavChoicesWithMeta(res.Symbol, res.IsParentQuery, res.Choices, finalAnchor, engine.NavSourceLSP, "")
 			if res.IsParentQuery {
 				a.statusMsg = fmt.Sprintf("发现 %d 个父级接口", len(res.Choices))
 			} else {
@@ -2521,19 +2929,56 @@ func (a *App) jumpImplementationsAnchored(doc *engine.Document, offset int, anch
 }
 
 func (a *App) jumpRawDefinition(doc *engine.Document, offset int) {
+	a.jumpRawDefinitionAnchored(doc, offset, a.capturePointerAnchor(doc, offset))
+}
+
+func (a *App) jumpRawDefinitionAnchored(doc *engine.Document, offset int, anchor popupAnchor) {
 	if doc == nil || a.eng == nil {
 		return
 	}
 	eng := a.eng
-	ctx, cancel, seq := a.beginNavRequest(doc, "查找声明", "declaration")
+	key, _ := makeNavRequestKey("raw", doc, offset)
+	actionZh, actionEn := "查找声明", "declaration"
+	ctx, cancel, seq, reused := a.beginNavRequestKeyed(key, anchor, actionZh, actionEn)
+	if reused {
+		return
+	}
+	rawDefFn := a.navRawDefFn
+	ctx = engine.WithNavPhaseCallback(ctx, func(phase engine.NavPhase) {
+		a.postUI(func() {
+			if a.eng != eng || seq != a.navSeq || a.navCancel == nil {
+				return
+			}
+			a.navPendingPhase = phase
+			a.navPendingLabel = a.formatPendingNavLabel(doc, phase, actionZh, actionEn)
+			a.statusMsg = a.navPendingLabel
+		})
+	})
 	go func() {
 		defer cancel()
-		locs, err := eng.DefinitionAtOffset(ctx, doc, offset)
+		var (
+			res *engine.SmartNavResult
+			err error
+		)
+		if rawDefFn != nil {
+			res, err = rawDefFn(ctx, eng, doc, offset)
+		} else {
+			res, err = eng.NavigateRawDefinitionAtOffset(ctx, doc, offset)
+		}
 		a.postUI(func() {
 			if a.eng != eng || seq != a.navSeq {
 				return
 			}
+			finalAnchor := anchor
+			if a.navPendingAnchor.Valid {
+				finalAnchor = a.navPendingAnchor
+			}
 			a.navCancel = nil
+			a.clearPendingNavState()
+			curTab := a.tabs[doc.AbsPath]
+			if curTab == nil || curTab.doc != doc || doc.Buffer == nil || doc.Buffer.Version() != key.docVer {
+				return
+			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					return
@@ -2545,15 +2990,57 @@ func (a *App) jumpRawDefinition(doc *engine.Document, offset int) {
 				a.notifyToastSilentLog(a.tr("跳转定义失败", "Definition Lookup Failed"), msg, "warning")
 				return
 			}
-			if len(locs) == 0 {
+			if res == nil {
 				a.statusMsg = "未找到符号声明"
 				a.notifyToast(a.tr("未找到符号声明", "No Declaration Found"), filepath.Base(doc.RelPath), "info")
 				return
 			}
-			a.closeNavChoices()
-			a.pushHistory()
-			a.statusMsg = fmt.Sprintf("跳转到 %s:%d", locs[0].RelPath, locs[0].Line)
-			a.navigateTo(locs[0].Path, locs[0].Line, locs[0].Col)
+			if res.Confidence == engine.NavConfidenceCandidate {
+				choices := res.Choices
+				if len(choices) == 0 && res.Direct != nil {
+					choices = []engine.NavChoice{{Location: *res.Direct, Kind: "def"}}
+				}
+				if len(choices) > 0 {
+					a.openNavChoicesWithMeta(res.Symbol, false, choices, finalAnchor, res.Source, res.FallbackReason)
+					a.statusMsg = fmt.Sprintf(a.tr("发现 %d 个候选位置", "Found %d candidate(s)"), len(choices))
+					return
+				}
+			}
+			if res.IsSelfDeclaration && res.Source == engine.NavSourceAST && strings.HasSuffix(doc.RelPath, "_test.go") && isGoTestEntrySymbol(res.Symbol) {
+				line0 := doc.Buffer.Pos(max(0, min(offset, doc.Buffer.Len()))).Line
+				var msg string
+				if a.hasGutterRunnerAtLine(curTab, line0) {
+					msg = fmt.Sprintf(a.tr("测试入口 %s · 可点击左侧 ▶ 运行或调试", "Test entry %s · click gutter ▶ to run/debug"), res.Symbol)
+				} else {
+					msg = fmt.Sprintf(a.tr("当前位于测试函数声明 %s", "At test declaration %s"), res.Symbol)
+				}
+				a.statusMsg = msg
+				a.showTransientStatus(msg)
+				return
+			}
+			if res.Direct != nil {
+				a.closeNavChoices()
+				a.pushHistory()
+				a.statusMsg = fmt.Sprintf("跳转到 %s:%d", res.Direct.RelPath, res.Direct.Line)
+				a.navigateTo(res.Direct.Path, res.Direct.Line, res.Direct.Col)
+				if res.Source == engine.NavSourceAST {
+					a.showTransientStatus(a.formatASTFallbackStatus(res.FallbackReason))
+				}
+				return
+			}
+			if len(res.Choices) > 0 {
+				a.openNavChoicesWithMeta(res.Symbol, false, res.Choices, finalAnchor, res.Source, res.FallbackReason)
+				a.statusMsg = fmt.Sprintf(a.tr("发现 %d 个候选位置", "Found %d candidate(s)"), len(res.Choices))
+				return
+			}
+			if res.StopReason != "" {
+				a.statusMsg = res.StopReason
+				a.showTransientStatus(res.StopReason)
+				a.notifyToast(a.tr("未能定位定义", "Definition Not Found"), res.StopReason, "info")
+				return
+			}
+			a.statusMsg = "未找到符号声明"
+			a.notifyToast(a.tr("未找到符号声明", "No Declaration Found"), filepath.Base(doc.RelPath), "info")
 		})
 	}()
 }
@@ -2865,6 +3352,12 @@ func (a *App) stopAllTimers() {
 	a.cancelAttachmentPick()
 	a.cancelVoice()
 	a.cancelPendingNav()
+	a.transientStatusSeq++
+	if a.transientStatusTimer != nil {
+		a.transientStatusTimer.Stop()
+		a.transientStatusTimer = nil
+	}
+	a.transientStatusMsg = ""
 	a.resolveLSPMessageRequest("", false)
 	for _, t := range a.tabs {
 		if t != nil {
@@ -2887,11 +3380,7 @@ func (a *App) stopAllTimers() {
 		a.usagesCancel()
 		a.usagesCancel = nil
 	}
-	a.peekDefSeq++
-	if a.peekDefCancel != nil {
-		a.peekDefCancel()
-		a.peekDefCancel = nil
-	}
+	a.cancelPendingPeek()
 	a.searchSeq++
 	if a.searchCancel != nil {
 		a.searchCancel()
@@ -4115,7 +4604,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	// GoLand Quick Definition Peek (⌘Y or ⌥Space)
 	if (triggered(keymap.ActionQuickDefinition) || c.Shortcut(ui.Alt, ui.KeySpace)) && tab != nil {
 		if a.peekDefOpen {
-			a.peekDefOpen = false
+			a.cancelPendingPeek()
 		} else {
 			a.openQuickDefinitionPeek(tab.doc, tab.editor.Cursor())
 		}
@@ -4507,12 +4996,14 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	}
 	if a.gutterRunMenuOpen && c.Shortcut(0, ui.KeyEscape) {
 		a.gutterRunMenuOpen = false
-	}
-	if a.navChoicesOpen && c.Shortcut(0, ui.KeyEscape) {
+	} else if a.navChoicesOpen && c.Shortcut(0, ui.KeyEscape) {
 		a.closeNavChoices()
-	}
-	if a.hasPRModalOpen() && c.Shortcut(0, ui.KeyEscape) {
+	} else if (a.peekDefOpen || a.peekDefCancel != nil) && c.Shortcut(0, ui.KeyEscape) {
+		a.cancelPendingPeek()
+	} else if a.hasPRModalOpen() && c.Shortcut(0, ui.KeyEscape) {
 		a.closeAllPRModals()
+	} else if a.navCancel != nil && !a.findBarOpen && (tab == nil || (!tab.compOpen && !a.hasActiveFIMGhost(tab))) && c.Shortcut(0, ui.KeyEscape) {
+		a.cancelPendingNav()
 	}
 	return tab
 }
@@ -4570,6 +5061,7 @@ func (a *App) jumpTypeDefinition(doc *engine.Document, offset int) {
 				return
 			}
 			a.navCancel = nil
+			a.clearPendingNavState()
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					return
@@ -4747,6 +5239,8 @@ func (a *App) view(c *ui.Context) {
 			a.cmdPaletteOpen = false
 		} else if a.recentFilesOpen && (c.Shortcut(ui.Cmd, ui.KeyE) || c.Shortcut(ui.Cmd|ui.Shift, ui.KeyE)) {
 			a.recentFilesOpen = false
+		} else if (a.peekDefOpen || a.peekDefCancel != nil) && !a.lspMsgReqOpen && (a.eng == nil || a.eng.PendingPermission() == nil) && c.Shortcut(0, ui.KeyEscape) {
+			a.cancelPendingPeek()
 		}
 	}
 
@@ -5054,6 +5548,9 @@ func (a *App) view(c *ui.Context) {
 	if a.navChoicesOpen {
 		a.navChoicesModal(c, p)
 	}
+	if a.navPendingVisible && a.navCancel != nil {
+		a.navPendingPillView(c, p)
+	}
 	if a.branchPickerOpen {
 		a.branchPickerModal(c, p)
 	}
@@ -5181,6 +5678,7 @@ func (a *App) view(c *ui.Context) {
 	if a.pendingFocusEditorAbs != "" && a.activeAbs != a.pendingFocusEditorAbs {
 		a.pendingFocusEditorAbs = ""
 	}
+	a.invalidatePendingNavIfDocChanged()
 }
 
 func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab, effBottomH, bottomMaxSash float32, winHidden bool) {

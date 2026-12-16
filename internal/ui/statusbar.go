@@ -270,6 +270,32 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 		// Right-side single-line cluster (Shrink(0) on every item guarantees zero wrapping!)
 		ui.Row(c.Key("sb-right")).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+			// Live Navigation Progress / Transient AST Status Pill
+			if a.navPendingVisible && a.navCancel != nil {
+				navLbl := a.livePendingNavLabel()
+				navBtn := ui.Row(c.Key("sb-nav-op")).Height(24).Padding(0, 8).Gap(6).AlignItems(ui.Center).
+					Radius(5).Shrink(0).Background(p.Accent.Alpha(0.14)).
+					BorderWidth(1).BorderColor(p.Accent.Alpha(0.32)).Cursor(ui.CursorPointer).
+					Tooltip(navLbl + " · " + a.tr("点击取消 (Esc)", "Click to cancel (Esc)"))
+				if navBtn.Hovered() {
+					navBtn.Background(p.Accent.Alpha(0.24))
+				}
+				navBtn.Children(func() {
+					wincSpinner(c, 11.5, p.Accent)
+					ui.Text(c, navLbl).FontSize(11.5).Bold().TextColor(p.Accent).MaxWidth(240).SingleLine().Ellipsis("…")
+				})
+				if navBtn.Clicked() {
+					a.cancelPendingNav()
+				}
+			} else if a.transientStatusMsg != "" {
+				msg := a.transientStatusMsg
+				ui.Row(c.Key("sb-nav-status")).Height(24).Padding(0, 8).Gap(5).AlignItems(ui.Center).
+					Radius(5).Shrink(0).Background(p.Hover).
+					BorderWidth(1).BorderColor(p.Border).Tooltip(msg).Children(func() {
+					ui.Text(c, msg).FontSize(11.5).TextColor(p.TextMuted).MaxWidth(240).SingleLine().Ellipsis("…")
+				})
+			}
+
 			// Live Git Background Operation Progress Pill (spinner + task name)
 			if ops := a.activeGitOps(); len(ops) > 0 {
 				latest := ops[len(ops)-1]

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -375,13 +374,18 @@ func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 	if doc == nil {
 		return
 	}
-	a.peekDefSeq++
-	seq := a.peekDefSeq
-	if a.peekDefCancel != nil {
-		a.peekDefCancel()
-		a.peekDefCancel = nil
+	key, _ := makeNavRequestKey("peek", doc, offset)
+	if a.peekDefCancel != nil && a.peekDefKey == key && key.doc != nil {
+		a.peekDefOpen = true
+		return
 	}
+	a.cancelPendingPeek()
+	seq := a.peekDefSeq
 
+	docVer := key.docVer
+	anchor := a.captureCaretAnchor(doc, offset)
+
+	a.peekDefKey = key
 	a.peekDefOpen = true
 	a.peekDefLoading = true
 	a.peekDefErr = ""
@@ -390,7 +394,7 @@ func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 	a.peekDefRelPath = ""
 	a.peekDefTitle = "快速定义预览 (Quick Definition)"
 
-	applyResult := func(target *engine.LocationInfo, snippet []string, err error) {
+	applyResult := func(res *engine.SmartNavResult, target *engine.LocationInfo, snippet []string, err error) {
 		a.peekDefLoading = false
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -399,70 +403,125 @@ func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 			a.peekDefErr = a.formatNavError(doc, err)
 			return
 		}
+		if res != nil && res.Confidence == engine.NavConfidenceCandidate {
+			choices := res.Choices
+			if len(choices) == 0 && res.Direct != nil {
+				choices = []engine.NavChoice{{Location: *res.Direct, Kind: "def"}}
+			}
+			if len(choices) > 1 {
+				a.peekDefOpen = false
+				a.openNavChoicesWithMeta(res.Symbol, false, choices, anchor, res.Source, res.FallbackReason)
+				a.statusMsg = fmt.Sprintf(a.tr("发现 %d 个候选位置", "Found %d candidate(s)"), len(choices))
+				return
+			}
+			if len(choices) == 1 && target == nil {
+				loc := choices[0].Location
+				target = &loc
+			}
+		}
 		if target == nil {
-			a.peekDefErr = "未找到光标处符号的定义"
+			if res != nil && res.StopReason != "" {
+				a.peekDefErr = res.StopReason
+			} else {
+				a.peekDefErr = a.tr("未找到光标处符号的定义", "No definition found for symbol at cursor")
+			}
 			return
 		}
 		a.peekDefPath = target.Path
 		a.peekDefRelPath = target.RelPath
 		a.peekDefLine = target.Line
-		a.peekDefTitle = fmt.Sprintf("%s:%d", target.RelPath, target.Line)
+		title := fmt.Sprintf("%s:%d", target.RelPath, target.Line)
+		if res != nil && res.Confidence == engine.NavConfidenceCandidate {
+			title += a.tr(" (⚡ AST 候选)", " (⚡ AST Candidate)")
+		}
+		a.peekDefTitle = title
 		a.peekDefLines = snippet
 	}
 
 	eng := a.eng
 	if eng == nil {
 		a.peekDefLoading = false
+		a.peekDefKey = navRequestKey{}
 		return
 	}
+	smartDefFn := a.navSmartDefFn
+	queryDef := func(ctx context.Context) (*engine.SmartNavResult, *engine.LocationInfo, []string, error) {
+		var (
+			res *engine.SmartNavResult
+			err error
+		)
+		if smartDefFn != nil {
+			res, err = smartDefFn(ctx, eng, doc, offset)
+		} else {
+			res, err = eng.SmartDefinitionAtOffset(ctx, doc, offset)
+		}
+		var target *engine.LocationInfo
+		var snippet []string
+		if err == nil && res != nil {
+			isMultiCandidate := res.Confidence == engine.NavConfidenceCandidate && len(res.Choices) > 1
+			if !isMultiCandidate {
+				if target = peekTargetFromResult(res); target != nil {
+					snippet = readPeekSnippetWithEngine(eng, target.Path, target.Line, 18)
+				}
+			}
+		}
+		return res, target, snippet, err
+	}
+
 	if a.isHeadless() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspPeekTimeout)
 		defer cancel()
-		res, err := eng.SmartDefinitionAtOffset(ctx, doc, offset)
-		var target *engine.LocationInfo
-		var snippet []string
-		if err == nil {
-			if target = peekTargetFromResult(res); target != nil {
-				snippet = readPeekSnippet(target.Path, target.Line, 18)
-			}
+		res, target, snippet, err := queryDef(ctx)
+		a.peekDefKey = navRequestKey{}
+		if doc.Buffer != nil && doc.Buffer.Version() != docVer {
+			a.peekDefLoading = false
+			a.peekDefOpen = false
+			return
 		}
-		applyResult(target, snippet, err)
+		applyResult(res, target, snippet, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), lspPeekTimeout)
 	a.peekDefCancel = cancel
 	go func() {
 		defer cancel()
-		res, err := eng.SmartDefinitionAtOffset(ctx, doc, offset)
-		var target *engine.LocationInfo
-		var snippet []string
-		if err == nil {
-			if target = peekTargetFromResult(res); target != nil {
-				snippet = readPeekSnippet(target.Path, target.Line, 18)
-			}
-		}
+		res, target, snippet, err := queryDef(ctx)
 		a.postUI(func() {
 			if a.eng != eng || seq != a.peekDefSeq {
 				return
 			}
 			a.peekDefCancel = nil
-			applyResult(target, snippet, err)
+			a.peekDefKey = navRequestKey{}
+			curTab := a.tabs[doc.AbsPath]
+			onCodePage := a.page == 0 && a.activeDiffKey == "" && a.plugins.activeTabKey == "" && a.pr.activeTabKey == ""
+			isVisibleDoc := onCodePage && (a.activeAbs == doc.AbsPath || (a.splitOpen && a.splitAbs == doc.AbsPath))
+			if !a.peekDefOpen || curTab == nil || curTab.doc != doc || !isVisibleDoc || doc.Buffer == nil || doc.Buffer.Version() != docVer {
+				a.peekDefLoading = false
+				a.peekDefOpen = false
+				return
+			}
+			applyResult(res, target, snippet, err)
 		})
 	}()
 }
 
+func (a *App) readPeekSnippet(absPath string, oneBasedLine, count int) []string {
+	var eng *engine.Engine
+	if a != nil {
+		eng = a.eng
+	}
+	return readPeekSnippetWithEngine(eng, absPath, oneBasedLine, count)
+}
+
+func readPeekSnippetWithEngine(eng *engine.Engine, absPath string, oneBasedLine, count int) []string {
+	if oneBasedLine < 1 {
+		oneBasedLine = 1
+	}
+	return eng.ReadDocumentLines(absPath, oneBasedLine, count)
+}
+
 func readPeekSnippet(absPath string, oneBasedLine, count int) []string {
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return nil
-	}
-	all := strings.Split(string(data), "\n")
-	start := max(0, oneBasedLine-1)
-	if start >= len(all) {
-		return nil
-	}
-	end := min(len(all), start+count)
-	return all[start:end]
+	return readPeekSnippetWithEngine(nil, absPath, oneBasedLine, count)
 }
 
 func (a *App) quickDefPeekModal(c *ui.Context, p theme.Palette) {
@@ -478,18 +537,18 @@ func (a *App) quickDefPeekModal(c *ui.Context, p theme.Palette) {
 				if a.peekDefPath != "" {
 					if wincPillBtn(c, p, "peek-split", "右屏打开", false) {
 						path := a.peekDefPath
-						a.peekDefOpen = false
+						a.cancelPendingPeek()
 						a.openInSplit(path)
 					}
 					if wincPillBtn(c, p, "peek-jump", "打开并跳转", true) {
 						path, ln := a.peekDefPath, a.peekDefLine
-						a.peekDefOpen = false
+						a.cancelPendingPeek()
 						a.pushHistory()
 						a.navigateTo(path, ln, 1)
 					}
 				}
 				if wincIconBtn(c, p, "peek-close", theme.IconClose, 20, false, false, "关闭 (Esc)") {
-					a.peekDefOpen = false
+					a.cancelPendingPeek()
 				}
 			})
 
@@ -522,4 +581,7 @@ func (a *App) quickDefPeekModal(c *ui.Context, p theme.Palette) {
 			})
 		})
 	})
+	if !a.peekDefOpen && (a.peekDefCancel != nil || a.peekDefLoading || a.peekDefKey.doc != nil) {
+		a.cancelPendingPeek()
+	}
 }

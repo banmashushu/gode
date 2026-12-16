@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/engine"
@@ -624,8 +625,14 @@ func (a *App) filteredNavChoices() []engine.NavChoice {
 	tokens := strings.Fields(strings.ToLower(query))
 	out := make([]engine.NavChoice, 0, len(a.navChoices))
 	for _, ch := range a.navChoices {
-		if filter != "" && filter != "all" && ch.Kind != filter {
-			continue
+		if filter != "" && filter != "all" {
+			if filter == "impl" {
+				if ch.Kind != "impl" && ch.Kind != "" {
+					continue
+				}
+			} else if ch.Kind != filter {
+				continue
+			}
 		}
 		if len(tokens) > 0 && !matchesLocationTokens(ch.Location.RelPath, ch.Location.Preview, tokens) {
 			continue
@@ -668,6 +675,8 @@ func navChoiceCounts(items []engine.NavChoice) (impls, tests, ifaces int) {
 			tests++
 		case "interface":
 			ifaces++
+		case "def":
+			// Generic definition candidate (not an implementation bucket)
 		default:
 			impls++
 		}
@@ -681,6 +690,8 @@ func navChoiceKindStyle(kind string, p theme.Palette) (label string, col ui.Colo
 		return "TEST", p.Warning
 	case "interface":
 		return "IFACE", p.Accent
+	case "def":
+		return "DEF", p.Accent
 	default:
 		return "IMPL", p.GitAdd
 	}
@@ -759,6 +770,8 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 			if sym == "" {
 				if a.navChoicesParent {
 					sym = a.tr("父级接口", "Parent Interfaces")
+				} else if a.navChoicesSource == engine.NavSourceAST {
+					sym = a.tr("候选定义", "Candidate Definitions")
 				} else {
 					sym = a.tr("接口实现", "Implementations")
 				}
@@ -767,11 +780,25 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 			suffix := "个接口实现"
 			if a.navChoicesParent {
 				suffix = "个父级接口"
+			} else if a.navChoicesSource == engine.NavSourceAST {
+				suffix = a.tr("个候选位置", "candidates")
 			}
 			if strings.TrimSpace(a.navChoicesQuery) != "" {
 				ui.Textf(c, "%d/%d %s", len(items), len(a.navChoices), suffix).FontSize(11).TextColor(p.Accent).Shrink(0).SingleLine()
 			} else {
 				ui.Textf(c, "%d %s", len(a.navChoices), suffix).FontSize(11).TextColor(p.TextMuted).Shrink(0).SingleLine()
+			}
+			if a.navChoicesSource == engine.NavSourceAST {
+				tagLabel := a.tr("⚡ 快速 AST 候选", "⚡ AST Candidates")
+				if a.navChoicesFallbackReason == "indexing" {
+					tagLabel = a.tr("⚡ 快速 AST 候选 · 索引中", "⚡ AST Candidates · Indexing")
+				}
+				tagTip := a.tr("基于本地语法保守匹配的候选结果，请选择确认跳转", "Conservative local AST candidates — select a target to jump")
+				ui.Row(c.Key("navc-ast-badge")).Height(19).Padding(0, 6).Center().Radius(4).Shrink(0).
+					Background(p.Accent.Alpha(0.14)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.30)).
+					Tooltip(tagTip).Children(func() {
+					ui.Text(c, tagLabel).FontSize(10).Bold().TextColor(p.Accent).SingleLine()
+				})
 			}
 			ui.Box(c).Grow(1)
 
@@ -990,6 +1017,99 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 	if !a.navChoicesOpen && len(a.navChoices) > 0 {
 		a.closeNavChoices()
 	}
+}
+
+// navPendingPillView renders a lightweight, non-blocking cursor-anchored pill
+// after a navigation lookup exceeds 150ms, showing live phase/indexing progress
+// and a clickable cancel (×) button without stealing editor focus.
+func (a *App) navPendingPillView(c *ui.Context, p theme.Palette) {
+	if !a.navPendingVisible || a.navCancel == nil || a.navChoicesOpen || a.usagesOpen {
+		return
+	}
+	vw, vh := a.viewportSize(c)
+	if vw <= 0 {
+		vw = 1280
+	}
+	if vh <= 0 {
+		vh = 820
+	}
+	topInset := max(float32(12), c.TitleBar().Height+6)
+	bottomInset := max(float32(12), float32(theme.StatusBarHeight+8))
+	const (
+		pillH   float32 = 28
+		sidePad float32 = 12
+	)
+	pillMaxW := min(float32(360), max(float32(180), vw-24))
+
+	label := a.livePendingNavLabel()
+	if label == "" {
+		label = a.tr("正在查找定义...", "Looking up definition...")
+	}
+
+	left := (vw - pillMaxW) * 0.5
+	top := topInset + 10
+	if a.navPendingAnchor.Valid {
+		left = a.navPendingAnchor.X - 18
+		topY := a.navPendingAnchor.TopY
+		bottomY := a.navPendingAnchor.BottomY
+		if bottomY < topY {
+			bottomY = topY
+		}
+		belowY := bottomY + 6
+		aboveY := topY - 6 - pillH
+		if belowY+pillH <= vh-bottomInset {
+			top = belowY
+		} else if aboveY >= topInset {
+			top = aboveY
+		} else {
+			top = vh - bottomInset - pillH
+		}
+	}
+	if left+pillMaxW > vw-sidePad {
+		left = vw - pillMaxW - sidePad
+	}
+	if left < sidePad {
+		left = sidePad
+	}
+	maxTop := vh - bottomInset - pillH
+	if maxTop < topInset {
+		maxTop = max(float32(12), vh-pillH-12)
+	}
+	if top > maxTop {
+		top = maxTop
+	}
+	if top < topInset {
+		top = topInset
+	}
+	hardMaxTop := max(float32(12), vh-pillH-12)
+	if top > hardMaxTop {
+		top = hardMaxTop
+	}
+	if top < 12 {
+		top = 12
+	}
+
+	shadowAlpha := float32(0.32)
+	tintAlpha := float32(0.92)
+	if !p.Dark {
+		shadowAlpha = 0.14
+		tintAlpha = 0.94
+	}
+
+	ui.Overlay(c, func() {
+		ui.Row(c.Key("nav-pending-pill")).Absolute().Left(left).Top(top).Height(pillH).MaxWidth(pillMaxW).
+			Padding(0, 6, 0, 10).Gap(7).AlignItems(ui.Center).Radius(14).
+			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.32}).
+			BorderWidth(1).BorderColor(p.PopupBorder).
+			Shadow(0, 6, 18, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+			Tooltip(label).Children(func() {
+			wincSpinner(c, 12, p.Accent).Shrink(0)
+			ui.Text(c, label).FontSize(11.5).TextColor(p.Text).MinWidth(0).MaxWidth(max(float32(60), pillMaxW-56)).SingleLine().Ellipsis("…")
+			if wincIconBtn(c, p, "nav-pending-cancel", theme.IconClose, 18, false, false, a.tr("取消跳转 (Esc)", "Cancel navigation (Esc)")) {
+				a.cancelPendingNav()
+			}
+		})
+	})
 }
 
 func normalizeSingleLineSnippet(line string) string {

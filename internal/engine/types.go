@@ -47,13 +47,64 @@ type NavChoice struct {
 	Kind     string       `json:"kind"` // "impl", "test", "interface", "def"
 }
 
-// SmartNavResult is returned by SmartDefinitionAtOffset.
+// NavSource identifies which navigation backend produced a definition result.
+type NavSource string
+
+const (
+	NavSourceLSP NavSource = "lsp"
+	NavSourceAST NavSource = "ast"
+)
+
+// NavConfidence indicates whether a navigation result is exact enough to jump
+// directly or must be presented as user-selectable candidates.
+type NavConfidence string
+
+const (
+	NavConfidenceExact     NavConfidence = "exact"
+	NavConfidenceCandidate NavConfidence = "candidate"
+)
+
+// NavPhase describes the current sub-stage of an in-flight navigation request
+// so the UI can show accurate live progress (e.g. "finding implementations").
+type NavPhase string
+
+const (
+	NavPhaseDefinition      NavPhase = "definition"
+	NavPhaseImplementations NavPhase = "implementations"
+	NavPhaseASTFallback     NavPhase = "ast_fallback"
+)
+
+type navPhaseKey struct{}
+
+// WithNavPhaseCallback attaches an optional phase transition observer to ctx.
+// Callbacks may fire from background goroutines and must not touch UI state directly.
+func WithNavPhaseCallback(ctx context.Context, fn func(NavPhase)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, navPhaseKey{}, fn)
+}
+
+func emitNavPhase(ctx context.Context, phase NavPhase) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(navPhaseKey{}).(func(NavPhase)); ok && fn != nil {
+		fn(phase)
+	}
+}
+
+// SmartNavResult is returned by SmartDefinitionAtOffset and NavigateRawDefinitionAtOffset.
 type SmartNavResult struct {
 	Symbol            string        `json:"symbol,omitempty"`
 	Direct            *LocationInfo `json:"direct,omitempty"`
 	Choices           []NavChoice   `json:"choices,omitempty"`
 	ResolvedToImpl    bool          `json:"resolved_to_impl,omitempty"`
 	IsSelfDeclaration bool          `json:"is_self_declaration,omitempty"`
+	Source            NavSource     `json:"source,omitempty"`
+	Confidence        NavConfidence `json:"confidence,omitempty"`
+	FallbackReason    string        `json:"fallback_reason,omitempty"`
+	StopReason        string        `json:"stop_reason,omitempty"`
 }
 
 // ImplChoicesResult is returned by ImplementationChoicesAtOffset, classifying

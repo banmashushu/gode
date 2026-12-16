@@ -142,12 +142,16 @@ type Document struct {
 
 	agentDiff *agentDiff // last pending review, protected by Engine.mu
 
-	metaMu        sync.RWMutex // FileMeta, independent of slow LSP callbacks.
-	sourceStale   atomic.Bool  // Source handoff could not safely reload a replacement.
-	mu            sync.Mutex
-	lspClient     *lsp.Client
-	lspVersion    int
-	lastSyncedVer uint64
+	metaMu          sync.RWMutex // FileMeta & disk stat metadata, independent of slow LSP callbacks.
+	diskSize        int64
+	diskModNano     int64
+	diskSavedVer    uint64
+	hasDiskSavedVer bool
+	sourceStale     atomic.Bool // Source handoff could not safely reload a replacement.
+	mu              sync.Mutex
+	lspClient       *lsp.Client
+	lspVersion      int
+	lastSyncedVer   uint64
 }
 
 // GetRelPath returns the document's workspace-relative path safely across goroutines.
@@ -213,17 +217,121 @@ func (d *Document) Meta() FileMeta {
 }
 
 func (d *Document) setFileMeta(size int64, binary bool) {
+	var savedVer uint64
+	if d.Buffer != nil {
+		savedVer = d.Buffer.Version()
+	}
+	d.setFileMetaWithSavedVer(size, binary, savedVer)
+}
+
+func (d *Document) setFileMetaWithSavedVer(size int64, binary bool, savedVer uint64) {
+	var diskSize, diskModNano int64
+	hasDisk := false
+	if d.AbsPath != "" && d.VirtualURI == "" {
+		if info, err := os.Stat(d.AbsPath); err == nil && !info.IsDir() && info.Size() == size {
+			diskSize = info.Size()
+			diskModNano = info.ModTime().UnixNano()
+			hasDisk = true
+		}
+	}
 	d.metaMu.Lock()
 	d.SizeBytes = size
 	d.LargeFile = IsLargeFile(size)
 	d.BinaryFile = binary
+	if hasDisk {
+		d.diskSize = diskSize
+		d.diskModNano = diskModNano
+	} else {
+		d.diskSize = 0
+		d.diskModNano = 0
+	}
+	d.diskSavedVer = savedVer
+	d.hasDiskSavedVer = !binary
 	d.metaMu.Unlock()
+}
+
+func (d *Document) setDirtyFileMetaAfterSave(curSize, writtenSize int64, savedVer uint64) {
+	var diskSize, diskModNano int64
+	hasDisk := false
+	if d.AbsPath != "" && d.VirtualURI == "" {
+		if info, err := os.Stat(d.AbsPath); err == nil && !info.IsDir() && info.Size() == writtenSize {
+			diskSize = info.Size()
+			diskModNano = info.ModTime().UnixNano()
+			hasDisk = true
+		}
+	}
+	d.metaMu.Lock()
+	d.SizeBytes = curSize
+	d.LargeFile = IsLargeFile(curSize)
+	d.BinaryFile = false
+	if hasDisk {
+		d.diskSize = diskSize
+		d.diskModNano = diskModNano
+	} else {
+		d.diskSize = 0
+		d.diskModNano = 0
+	}
+	d.diskSavedVer = savedVer
+	d.hasDiskSavedVer = true
+	d.metaMu.Unlock()
+}
+
+func (d *Document) setDiskMeta(size, modNano int64) {
+	if d == nil {
+		return
+	}
+	d.metaMu.Lock()
+	d.diskSize = size
+	d.diskModNano = modNano
+	d.metaMu.Unlock()
+}
+
+func (d *Document) diskMeta() (size, modNano int64) {
+	if d == nil {
+		return 0, 0
+	}
+	d.metaMu.RLock()
+	size = d.diskSize
+	modNano = d.diskModNano
+	d.metaMu.RUnlock()
+	return size, modNano
+}
+
+func (d *Document) diskSyncMeta() (size, modNano int64, savedVer uint64, hasSavedVer bool) {
+	if d == nil {
+		return 0, 0, 0, false
+	}
+	d.metaMu.RLock()
+	size = d.diskSize
+	modNano = d.diskModNano
+	savedVer = d.diskSavedVer
+	hasSavedVer = d.hasDiskSavedVer
+	d.metaMu.RUnlock()
+	return size, modNano, savedVer, hasSavedVer
+}
+
+func (d *Document) hasLSPClient() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	has := d.lspClient != nil
+	d.mu.Unlock()
+	return has
 }
 
 func (d *Document) smallText() bool {
 	m := d.Meta()
 	return !m.LargeFile && !m.BinaryFile
 }
+
+type docSyncState int
+
+const (
+	lspSyncNormal docSyncState = iota
+	lspSyncCleanLargeOnDisk
+	lspSyncUnsyncedLarge
+)
 
 // LSPServerState summarizes one configured language server for statusbar & Settings UI.
 type LSPServerState struct {
@@ -353,6 +461,15 @@ type Engine struct {
 	editorCfgParseCount atomic.Int64
 
 	ifaceGutter ifaceGutterCache
+	goASTNav    goASTNavCache
+
+	// Unexported test seams for navigation routing and grace-window race testing.
+	// Zero values use production defaults.
+	navRaceGrace   time.Duration
+	navDefQueryFn  func(ctx context.Context, doc *Document, line, col int) ([]LocationInfo, error)
+	navImplQueryFn func(ctx context.Context, doc *Document, line, col int) ([]LocationInfo, error)
+	navASTFn       func(ctx context.Context, doc *Document, snap editor.Snapshot, docVer uint64, offset int, reason string) *SmartNavResult
+	navLSPStatusFn func(doc *Document) (ready bool, progress string, hasClient bool)
 
 	mcpMu             sync.Mutex
 	guiAttached       bool
@@ -993,7 +1110,7 @@ func (e *Engine) workspaceHasExt(ext string) bool {
 // EnsureLSPForDoc lazily starts the configured LSP server for doc's language
 // and owning workspace root in the background when auto-start is enabled.
 func (e *Engine) EnsureLSPForDoc(doc *Document) {
-	if doc == nil || !doc.smallText() || doc.VirtualURI != "" || editorOwnsBytes(doc) {
+	if doc == nil || !e.isCurrentDoc(doc) || !doc.smallText() || doc.VirtualURI != "" || editorOwnsBytes(doc) {
 		return
 	}
 	e.ensureLSPForLangInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
@@ -1548,6 +1665,7 @@ func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error
 	}
 
 	var text string
+	var diskSize, diskModNano int64
 	if !meta.BinaryFile {
 		data, rErr := os.ReadFile(abs)
 		if rErr != nil {
@@ -1555,6 +1673,10 @@ func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error
 		}
 		meta.SizeBytes = int64(len(data))
 		meta.LargeFile = IsLargeFile(meta.SizeBytes)
+		if info, sErr := os.Stat(abs); sErr == nil && !info.IsDir() && info.Size() == meta.SizeBytes {
+			diskSize = info.Size()
+			diskModNano = info.ModTime().UnixNano()
+		}
 		if IsBinaryBytes(data) {
 			meta.BinaryFile = true
 		} else {
@@ -1580,6 +1702,10 @@ func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error
 		BinaryFile:       meta.BinaryFile,
 		ExternalReadOnly: e.IsExternalPath(abs),
 		SizeBytes:        meta.SizeBytes,
+		diskSize:         diskSize,
+		diskModNano:      diskModNano,
+		diskSavedVer:     buf.Version(),
+		hasDiskSavedVer:  !meta.BinaryFile,
 		Original:         orig,
 		Buffer:           buf,
 	}
@@ -1650,6 +1776,8 @@ func (e *Engine) CloseDocument(absPath string) {
 	client := doc.lspClient
 	uri := doc.URI
 	doc.lspClient = nil
+	doc.lspVersion = 0
+	doc.lastSyncedVer = 0
 	doc.mu.Unlock()
 
 	if client == nil && doc.smallText() {
@@ -2101,38 +2229,163 @@ func (e *Engine) SyncDocument(doc *Document) {
 	e.syncDocToLSP(doc)
 }
 
+// detachDocumentFromLSP clears any attached LSP client state from doc and sends
+// textDocument/didClose so the language server drops any stale in-memory overlay.
+func (e *Engine) detachDocumentFromLSP(doc *Document) {
+	if doc == nil {
+		return
+	}
+	doc.mu.Lock()
+	client := doc.lspClient
+	uri := doc.URI
+	doc.lspClient = nil
+	doc.lspVersion = 0
+	doc.lastSyncedVer = 0
+	doc.mu.Unlock()
+	if client != nil && uri != "" {
+		_ = client.DidClose(uri)
+	}
+}
+
+func (e *Engine) isCurrentDoc(doc *Document) bool {
+	if e == nil || doc == nil {
+		return false
+	}
+	e.mu.RLock()
+	doc.mu.Lock()
+	abs := doc.AbsPath
+	doc.mu.Unlock()
+	cur := e.docs[abs]
+	e.mu.RUnlock()
+	return cur == doc
+}
+
+// docLSPSyncState classifies whether doc is normally synchronized with LSP,
+// a clean on-disk large file safe for read-only disk queries by an existing LSP,
+// or an unsynced large/binary file that must never query stale LSP disk state.
+func (e *Engine) docLSPSyncState(doc *Document) docSyncState {
+	if doc == nil {
+		return lspSyncNormal
+	}
+	meta := doc.Meta()
+	if meta.BinaryFile {
+		return lspSyncUnsyncedLarge
+	}
+	if doc.Buffer == nil {
+		if meta.LargeFile {
+			return lspSyncUnsyncedLarge
+		}
+		return lspSyncNormal
+	}
+	curLen := int64(doc.Buffer.Len())
+	isLarge := meta.LargeFile || IsLargeFile(curLen)
+	if !isLarge {
+		return lspSyncNormal
+	}
+	if doc.Buffer.Modified() || doc.hasLSPClient() || doc.VirtualURI != "" {
+		return lspSyncUnsyncedLarge
+	}
+	diskSize, diskModNano, diskSavedVer, hasDiskSavedVer := doc.diskSyncMeta()
+	if hasDiskSavedVer && doc.Buffer.Version() != diskSavedVer {
+		return lspSyncUnsyncedLarge
+	}
+	info, err := os.Stat(doc.AbsPath)
+	if err != nil || info.IsDir() {
+		return lspSyncUnsyncedLarge
+	}
+	if diskModNano != 0 {
+		if info.Size() == diskSize && info.ModTime().UnixNano() == diskModNano {
+			return lspSyncCleanLargeOnDisk
+		}
+		return lspSyncUnsyncedLarge
+	}
+	if info.Size() == curLen {
+		return lspSyncCleanLargeOnDisk
+	}
+	return lspSyncUnsyncedLarge
+}
+
 func (e *Engine) syncDocToLSP(doc *Document) {
-	if doc == nil || !doc.smallText() || doc.VirtualURI != "" || editorOwnsBytes(doc) {
+	if doc == nil || !e.isCurrentDoc(doc) || doc.VirtualURI != "" || editorOwnsBytes(doc) {
+		return
+	}
+	meta := doc.Meta()
+	if meta.BinaryFile {
+		e.detachDocumentFromLSP(doc)
 		return
 	}
 	if doc.Buffer != nil {
-		if n := int64(doc.Buffer.Len()); n > MaxLSPFileBytes {
+		n := int64(doc.Buffer.Len())
+		if IsLargeFile(n) {
 			doc.SetFileMeta(n, true)
+			e.detachDocumentFromLSP(doc)
 			return
 		}
+		if meta.LargeFile {
+			// Document shrank back within MaxLSPFileBytes; resume normal LSP sync.
+			doc.SetFileMeta(n, false)
+		}
+	}
+	if !doc.smallText() {
+		e.detachDocumentFromLSP(doc)
+		return
+	}
+	if doc.Buffer == nil {
+		return
 	}
 	client := e.getLSPForDoc(doc)
 	if client == nil {
 		return
 	}
 
+	e.mu.RLock()
 	doc.mu.Lock()
-	defer doc.mu.Unlock()
+	if e.docs[doc.AbsPath] != doc {
+		doc.mu.Unlock()
+		e.mu.RUnlock()
+		return
+	}
+	snap := doc.Buffer.Snapshot()
+	if n := int64(snap.Len()); IsLargeFile(n) {
+		doc.SetFileMeta(n, true)
+		prevClient := doc.lspClient
+		uri := doc.URI
+		doc.lspClient = nil
+		doc.lspVersion = 0
+		doc.lastSyncedVer = 0
+		doc.mu.Unlock()
+		e.mu.RUnlock()
+		if prevClient != nil && uri != "" {
+			_ = prevClient.DidClose(uri)
+		}
+		return
+	}
 
-	ver := doc.Buffer.Version()
+	ver := snap.Version()
 	if doc.lspClient != client {
 		doc.lspVersion = 1
 		doc.lastSyncedVer = ver
 		doc.lspClient = client
-		_ = client.DidOpen(doc.URI, doc.LanguageID, doc.lspVersion, doc.Buffer.String())
+		uri := doc.URI
+		langID := doc.LanguageID
+		lspVer := doc.lspVersion
+		e.mu.RUnlock()
+		defer doc.mu.Unlock()
+		_ = client.DidOpen(uri, langID, lspVer, snap.String())
 		return
 	}
 	if ver == doc.lastSyncedVer {
+		doc.mu.Unlock()
+		e.mu.RUnlock()
 		return
 	}
 	doc.lspVersion++
 	doc.lastSyncedVer = ver
-	_ = client.DidChange(doc.URI, doc.lspVersion, doc.Buffer.String())
+	uri := doc.URI
+	lspVer := doc.lspVersion
+	e.mu.RUnlock()
+	defer doc.mu.Unlock()
+	_ = client.DidChange(uri, lspVer, snap.String())
 }
 
 // EditorDiagnostics converts cached LSP diagnostics for a document into
@@ -2232,12 +2485,34 @@ func (e *Engine) Complete(ctx context.Context, doc *Document, offset int) ([]edi
 
 // HoverAtOffset queries the document's LSP server hover at a byte offset for GUI display.
 func (e *Engine) HoverAtOffset(ctx context.Context, doc *Document, offset int) (text string, start, end int, err error) {
+	if doc == nil || doc.Buffer == nil {
+		return "", 0, 0, errors.New("document is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", 0, 0, err
+		}
+	}
+	if !e.isCurrentDoc(doc) {
+		return "", 0, 0, context.Canceled
+	}
+	if e.docLSPSyncState(doc) == lspSyncUnsyncedLarge {
+		if doc.Meta().BinaryFile {
+			return "", 0, 0, fmt.Errorf("LSP hover is unavailable for binary file %s", doc.GetRelPath())
+		}
+		if IsLargeFile(int64(doc.Buffer.Len())) {
+			doc.SetFileMeta(int64(doc.Buffer.Len()), true)
+		}
+		e.detachDocumentFromLSP(doc)
+		return "", 0, 0, fmt.Errorf("file %s exceeds %d MiB and has unsynced edits; save before querying LSP", doc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+	}
 	client := e.getLSPForDoc(doc)
 	if client == nil {
 		return "", 0, 0, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
-	pos := offsetToLSPPos(doc.Buffer, offset)
+	snap := doc.Buffer.Snapshot()
+	pos := offsetToLSPPosSnapshot(snap, offset)
 	h, err := client.Hover(ctx, doc.URI, pos)
 	if err != nil || h == nil {
 		return "", 0, 0, err
@@ -2247,35 +2522,156 @@ func (e *Engine) HoverAtOffset(ctx context.Context, doc *Document, offset int) (
 		return "", 0, 0, nil
 	}
 	if h.Range != nil {
-		start = lspPosToOffset(doc.Buffer, h.Range.Start)
-		end = lspPosToOffset(doc.Buffer, h.Range.End)
+		start = lspPosToOffsetSnapshot(snap, h.Range.Start)
+		end = lspPosToOffsetSnapshot(snap, h.Range.End)
 	} else {
-		start, end = offset, min(offset+1, doc.Buffer.Len())
+		start, end = offset, min(offset+1, snap.Len())
 	}
 	return txt, start, end, nil
 }
 
-// DefinitionAtOffset queries gopls definition at a byte offset for Cmd+Click/F12.
+// DefinitionAtOffset queries gopls definition at a byte offset for exact LSP
+// consumers (e.g. symbol rename / struct tag sync). It never returns heuristic
+// AST fallback candidates.
 func (e *Engine) DefinitionAtOffset(ctx context.Context, doc *Document, offset int) ([]LocationInfo, error) {
-	pos := offsetToLSPPos(doc.Buffer, offset)
-	return e.Definition(ctx, doc.AbsPath, pos.Line+1, pos.Character+1)
+	if doc == nil || doc.Buffer == nil {
+		return nil, errors.New("document is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if !e.isCurrentDoc(doc) {
+		return nil, context.Canceled
+	}
+	pos := offsetToLSPPosSnapshot(doc.Buffer.Snapshot(), offset)
+	return e.queryDocLocations(ctx, doc, pos.Line+1, pos.Character+1, func(c *lsp.Client, uri string, pos lsp.Position) ([]lsp.Location, error) {
+		return c.Definition(ctx, uri, pos)
+	})
+}
+
+// NavigateRawDefinitionAtOffset resolves a raw declaration target for explicit
+// navigation UI (Cmd+Click when SmartJumpImpl is off, or context-menu View
+// Declaration), supporting sync-aware routing and conservative Go AST fallback.
+func (e *Engine) NavigateRawDefinitionAtOffset(ctx context.Context, doc *Document, offset int) (*SmartNavResult, error) {
+	return e.navigateDefinitionAtOffset(ctx, doc, offset, false)
+}
+
+// ReadDocumentLines returns up to count lines starting at 1-based line
+// oneBasedLine for absPath, preferring an open in-memory document snapshot over
+// reading from disk so Quick Definition reflects unsaved edits and handles large
+// files without loading the entire file into memory.
+func (e *Engine) ReadDocumentLines(absPath string, oneBasedLine, count int) []string {
+	if count <= 0 || oneBasedLine < 1 {
+		return nil
+	}
+	clean := cleanDocKey(absPath)
+	if clean == "" {
+		return nil
+	}
+	if e != nil {
+		e.mu.RLock()
+		doc := e.docs[clean]
+		e.mu.RUnlock()
+		if doc != nil && doc.Buffer != nil {
+			if doc.Meta().BinaryFile {
+				return nil
+			}
+			snap := doc.Buffer.Snapshot()
+			total := snap.LineCount()
+			start := oneBasedLine - 1
+			if start >= total {
+				return nil
+			}
+			end := min(total, start+count)
+			out := make([]string, 0, end-start)
+			for i := start; i < end; i++ {
+				out = append(out, strings.TrimRight(snap.Line(i), "\r"))
+			}
+			return out
+		}
+	}
+	info, err := os.Stat(clean)
+	if err != nil || info.IsDir() {
+		return nil
+	}
+	f, err := os.Open(clean)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 32*1024)
+	if probeLen := int(min(info.Size(), int64(binaryProbeBytes))); probeLen > 0 {
+		if probe, pErr := br.Peek(probeLen); len(probe) > 0 && (pErr == nil || errors.Is(pErr, io.EOF)) {
+			if IsBinaryBytes(probe) {
+				return nil
+			}
+		}
+	}
+	out := make([]string, 0, count)
+	lineNo := 1
+	endLine := oneBasedLine + count
+	for lineNo < endLine {
+		raw, rErr := br.ReadString('\n')
+		if len(raw) == 0 && rErr != nil {
+			break
+		}
+		if lineNo >= oneBasedLine {
+			line := strings.TrimSuffix(raw, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			out = append(out, line)
+		}
+		lineNo++
+		if rErr != nil {
+			break
+		}
+	}
+	return out
 }
 
 // ImplementationsAtOffset queries gopls implementations at a byte offset.
 func (e *Engine) ImplementationsAtOffset(ctx context.Context, doc *Document, offset int) ([]LocationInfo, error) {
-	pos := offsetToLSPPos(doc.Buffer, offset)
-	return e.Implementations(ctx, doc.AbsPath, pos.Line+1, pos.Character+1)
+	if doc == nil || doc.Buffer == nil {
+		return nil, errors.New("document is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if !e.isCurrentDoc(doc) {
+		return nil, context.Canceled
+	}
+	pos := offsetToLSPPosSnapshot(doc.Buffer.Snapshot(), offset)
+	return e.queryDocLocations(ctx, doc, pos.Line+1, pos.Character+1, func(c *lsp.Client, uri string, pos lsp.Position) ([]lsp.Location, error) {
+		return c.Implementation(ctx, uri, pos)
+	})
 }
 
 // ImplementationChoicesAtOffset queries LSP implementations at offset, populates
 // single-line code previews, and classifies each target as "interface" (parent
 // interface), "test" (test/mock implementation), or "impl" (production impl).
 func (e *Engine) ImplementationChoicesAtOffset(ctx context.Context, doc *Document, offset int) (*ImplChoicesResult, error) {
-	pos := offsetToLSPPos(doc.Buffer, offset)
+	if doc == nil || doc.Buffer == nil {
+		return nil, errors.New("document is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if !e.isCurrentDoc(doc) {
+		return nil, context.Canceled
+	}
+	snap := doc.Buffer.Snapshot()
+	pos := offsetToLSPPosSnapshot(snap, offset)
 	line, col := pos.Line+1, pos.Character+1
-	sym := wordAtBufferOffset(doc.Buffer, offset)
+	_, _, sym := IdentifierRangeAtSnapshot(snap, offset)
 
-	locs, err := e.Implementations(ctx, doc.AbsPath, line, col)
+	locs, err := e.queryDocLocations(ctx, doc, line, col, func(c *lsp.Client, uri string, pos lsp.Position) ([]lsp.Location, error) {
+		return c.Implementation(ctx, uri, pos)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -2320,37 +2716,376 @@ func (e *Engine) ImplementationChoicesAtOffset(ctx context.Context, doc *Documen
 	return res, nil
 }
 
+const defaultNavRaceGrace = 600 * time.Millisecond
+
+func navResultHasHit(res *SmartNavResult) bool {
+	return res != nil && (res.Direct != nil || len(res.Choices) > 0 || res.IsSelfDeclaration)
+}
+
+func navResultIsExactHit(res *SmartNavResult) bool {
+	return res != nil && res.Confidence == NavConfidenceExact && (res.Direct != nil || res.IsSelfDeclaration)
+}
+
+func (e *Engine) lspStatusForNav(doc *Document) (ready bool, progress string, hasClient bool, starting bool, unavailable bool) {
+	if e.navLSPStatusFn != nil {
+		ready, progress, hasClient = e.navLSPStatusFn(doc)
+		return ready, progress, hasClient, false, false
+	}
+	hasClient = e.getLSPForDoc(doc) != nil
+	ready = e.IsLSPReadyForDoc(doc)
+	if hasClient {
+		progress = e.LSPProgressForDoc(doc)
+	}
+	starting = e.isLSPStartingForDoc(doc)
+	_, status := e.LSPStatusForDoc(doc)
+	if strings.HasPrefix(status, "not installed") || strings.HasPrefix(status, "unavailable:") || e.serverKeyForLang(doc.LanguageID) == "" {
+		unavailable = true
+	}
+	return ready, progress, hasClient, starting, unavailable
+}
+
 // SmartDefinitionAtOffset performs Winc/GoLand-style smart navigation:
-//   - For concrete funcs/methods/types/vars: jumps directly to definition.
-//   - For Go interface types or interface methods: queries implementations,
-//     filters out the interface declaration itself, prioritizes production
-//     implementations over *_test.go / mocks, and jumps straight to the
+//   - Respects large-file LSP sync state (never querying stale disk copies for unsaved >2 MiB docs).
+//   - Falls back conservatively to snapshot-based Go AST navigation while LSP is starting/indexing,
+//     on large files, or when Phase 1 Definition exceeds the 600ms grace window.
+//   - For Go interface types or interface methods: queries implementations without AST preemption,
+//     prioritizes production implementations over *_test.go / mocks, and jumps straight to the
 //     implementation when unambiguous (or returns Choices when multiple exist).
 func (e *Engine) SmartDefinitionAtOffset(ctx context.Context, doc *Document, offset int) (*SmartNavResult, error) {
-	pos := offsetToLSPPos(doc.Buffer, offset)
-	line, col := pos.Line+1, pos.Character+1
-	sym := wordAtBufferOffset(doc.Buffer, offset)
+	return e.navigateDefinitionAtOffset(ctx, doc, offset, true)
+}
 
-	defs, err := e.Definition(ctx, doc.AbsPath, line, col)
-	if err != nil {
+func (e *Engine) navigateDefinitionAtOffset(ctx context.Context, doc *Document, offset int, smartImpl bool) (*SmartNavResult, error) {
+	if doc == nil || doc.Buffer == nil {
+		return nil, errors.New("document is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(defs) == 0 {
-		return &SmartNavResult{Symbol: sym}, nil
+	if !e.isCurrentDoc(doc) {
+		return nil, context.Canceled
 	}
 
-	def := defs[0]
-	isSelfDef := filepath.Clean(def.Path) == filepath.Clean(doc.AbsPath) && def.Line == line
-	if doc.LanguageID != "go" || !e.isGoInterfaceLocation(def.Path, def.Line) {
-		return &SmartNavResult{Symbol: sym, Direct: &def, IsSelfDeclaration: isSelfDef}, nil
+	snap := doc.Buffer.Snapshot()
+	docVer := snap.Version()
+	pos := offsetToLSPPosSnapshot(snap, offset)
+	line, col := pos.Line+1, pos.Character+1
+	identStart, identEnd, sym := IdentifierRangeAtSnapshot(snap, offset)
+	var identStartCol, identEndCol int
+	if identEnd > identStart {
+		sp := snap.Pos(identStart)
+		ep := snap.Pos(identEnd)
+		if sp.Line == pos.Line && ep.Line == pos.Line {
+			identStartCol = sp.Col + 1
+			identEndCol = ep.Col
+		}
 	}
 
-	impls, implErr := e.Implementations(ctx, doc.AbsPath, line, col)
+	// If an edit pushed this document above MaxLSPFileBytes before the debounced
+	// sync ran, update metadata and detach any stale LSP overlay right away.
+	if n := int64(snap.Len()); IsLargeFile(n) {
+		if !doc.IsLargeFile() {
+			doc.SetFileMeta(n, true)
+		}
+		if doc.hasLSPClient() {
+			e.detachDocumentFromLSP(doc)
+		}
+	}
+
+	defQueryFn := e.navDefQueryFn
+	if defQueryFn == nil {
+		defQueryFn = func(qCtx context.Context, d *Document, l, c int) ([]LocationInfo, error) {
+			return e.queryDocLocations(qCtx, d, l, c, func(client *lsp.Client, uri string, p lsp.Position) ([]lsp.Location, error) {
+				return client.Definition(qCtx, uri, p)
+			})
+		}
+	}
+	implQueryFn := e.navImplQueryFn
+	if implQueryFn == nil {
+		implQueryFn = func(qCtx context.Context, d *Document, l, c int) ([]LocationInfo, error) {
+			return e.queryDocLocations(qCtx, d, l, c, func(client *lsp.Client, uri string, p lsp.Position) ([]lsp.Location, error) {
+				return client.Implementation(qCtx, uri, p)
+			})
+		}
+	}
+	astQueryFn := e.navASTFn
+	if astQueryFn == nil {
+		astQueryFn = e.astNavigateAtOffset
+	}
+	grace := e.navRaceGrace
+	if grace <= 0 {
+		grace = defaultNavRaceGrace
+	}
+
+	runAST := func(astCtx context.Context, reason string) *SmartNavResult {
+		if doc.LanguageID != "go" || astCtx.Err() != nil {
+			return nil
+		}
+		raw := astQueryFn(astCtx, doc, snap, docVer, offset, reason)
+		if raw == nil {
+			return &SmartNavResult{Symbol: sym, Source: NavSourceAST, FallbackReason: reason}
+		}
+		res := *raw
+		if res.Symbol == "" {
+			res.Symbol = sym
+		}
+		if res.Source == "" {
+			res.Source = NavSourceAST
+		}
+		if res.FallbackReason == "" {
+			res.FallbackReason = reason
+		}
+		return &res
+	}
+
+	syncState := e.docLSPSyncState(doc)
+	switch syncState {
+	case lspSyncUnsyncedLarge:
+		res := runAST(ctx, "unsaved_large_file")
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if res == nil {
+			res = &SmartNavResult{Symbol: sym, Source: NavSourceAST, FallbackReason: "unsaved_large_file"}
+		}
+		if !navResultHasHit(res) && res.StopReason == "" {
+			res.StopReason = "未在未保存的大文件中定位到符号定义（大文件未同步至 LSP）"
+		}
+		return res, nil
+
+	case lspSyncCleanLargeOnDisk:
+		ready, progress, hasClient, _, _ := e.lspStatusForNav(doc)
+		if !hasClient {
+			res := runAST(ctx, "large_file")
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if res == nil {
+				res = &SmartNavResult{Symbol: sym, Source: NavSourceAST, FallbackReason: "large_file"}
+			}
+			if !navResultHasHit(res) && res.StopReason == "" {
+				res.StopReason = "大文件已关闭 LSP，且本地快速解析未定位到该符号定义"
+			}
+			return res, nil
+		}
+		if doc.LanguageID == "go" && (!ready || progress != "") {
+			astRes := runAST(ctx, "large_file")
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if navResultIsExactHit(astRes) || (astRes != nil && len(astRes.Choices) > 0) {
+				return astRes, nil
+			}
+			return e.runLSPNavWithRace(ctx, doc, line, col, identStartCol, identEndCol, sym, smartImpl, false, true, astRes, grace, "large_file", "large_file", defQueryFn, implQueryFn, runAST)
+		}
+		return e.runLSPNavWithRace(ctx, doc, line, col, identStartCol, identEndCol, sym, smartImpl, doc.LanguageID == "go", false, nil, grace, "lsp_slow", "large_file", defQueryFn, implQueryFn, runAST)
+	}
+
+	// lspSyncNormal
+	ready, progress, hasClient, starting, unavailable := e.lspStatusForNav(doc)
+	astTried := false
+	var priorAST *SmartNavResult
+	if doc.LanguageID == "go" && (!ready || progress != "") {
+		if e.navLSPStatusFn == nil {
+			e.EnsureLSPForDoc(doc)
+			ready, progress, hasClient, starting, unavailable = e.lspStatusForNav(doc)
+		}
+		reason := "lsp_unavailable"
+		if progress != "" {
+			reason = "indexing"
+		} else if starting || hasClient || (e.navLSPStatusFn != nil && e.navDefQueryFn != nil) {
+			reason = "starting"
+		}
+		astRes := runAST(ctx, reason)
+		astTried = true
+		priorAST = astRes
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if navResultIsExactHit(astRes) || (astRes != nil && len(astRes.Choices) > 0) {
+			return astRes, nil
+		}
+		if e.navDefQueryFn == nil && (unavailable || (!hasClient && !starting)) {
+			return nil, e.lspNotReadyError(doc)
+		}
+	}
+
+	enableGraceRace := doc.LanguageID == "go" && !astTried
+	return e.runLSPNavWithRace(ctx, doc, line, col, identStartCol, identEndCol, sym, smartImpl, enableGraceRace, astTried, priorAST, grace, "lsp_slow", "", defQueryFn, implQueryFn, runAST)
+}
+
+func (e *Engine) runLSPNavWithRace(
+	ctx context.Context,
+	doc *Document,
+	line, col int,
+	identStartCol, identEndCol int,
+	sym string,
+	smartImpl bool,
+	enableGraceRace bool,
+	astAlreadyTried bool,
+	priorAST *SmartNavResult,
+	grace time.Duration,
+	raceReason string,
+	emptyReason string,
+	defQueryFn func(ctx context.Context, doc *Document, line, col int) ([]LocationInfo, error),
+	implQueryFn func(ctx context.Context, doc *Document, line, col int) ([]LocationInfo, error),
+	runAST func(astCtx context.Context, reason string) *SmartNavResult,
+) (*SmartNavResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	emitNavPhase(ctx, NavPhaseDefinition)
+
+	defCtx, cancelDef := context.WithCancel(ctx)
+	defer cancelDef()
+
+	type defOutcome struct {
+		defs []LocationInfo
+		err  error
+	}
+	defCh := make(chan defOutcome, 1)
+	go func() {
+		defs, err := defQueryFn(defCtx, doc, line, col)
+		defCh <- defOutcome{defs: defs, err: err}
+	}()
+
+	var outcome defOutcome
+	backupAST := priorAST
+
+	if !enableGraceRace {
+		select {
+		case <-ctx.Done():
+			cancelDef()
+			return nil, ctx.Err()
+		case outcome = <-defCh:
+		}
+	} else {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+
+		select {
+		case <-ctx.Done():
+			cancelDef()
+			return nil, ctx.Err()
+		case outcome = <-defCh:
+			timer.Stop()
+		case <-timer.C:
+			if err := ctx.Err(); err != nil {
+				cancelDef()
+				return nil, err
+			}
+			// Grace window elapsed while Phase 1 Definition is still pending:
+			// run backup Go AST concurrently WITHOUT canceling defCtx yet.
+			emitNavPhase(ctx, NavPhaseASTFallback)
+			astCtx, cancelAST := context.WithCancel(ctx)
+			astCh := make(chan *SmartNavResult, 1)
+			go func() {
+				astCh <- runAST(astCtx, raceReason)
+			}()
+
+			select {
+			case <-ctx.Done():
+				cancelDef()
+				cancelAST()
+				return nil, ctx.Err()
+			case outcome = <-defCh:
+				cancelAST()
+			case astRes := <-astCh:
+				cancelAST()
+				if err := ctx.Err(); err != nil {
+					cancelDef()
+					return nil, err
+				}
+				if navResultIsExactHit(astRes) {
+					out := *astRes
+					out.FallbackReason = raceReason
+					cancelDef()
+					return &out, nil
+				}
+				// Candidate or empty AST never preempts LSP; restore Definition
+				// phase so the UI reflects that we are back waiting on LSP.
+				backupAST = astRes
+				emitNavPhase(ctx, NavPhaseDefinition)
+				select {
+				case <-ctx.Done():
+					cancelDef()
+					return nil, ctx.Err()
+				case outcome = <-defCh:
+				}
+			}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if errors.Is(outcome.err, context.Canceled) {
+		return nil, context.Canceled
+	}
+
+	if outcome.err != nil || len(outcome.defs) == 0 {
+		if backupAST == nil && !astAlreadyTried && doc.LanguageID == "go" {
+			fbReason := emptyReason
+			if fbReason == "" {
+				if outcome.err != nil {
+					fbReason = "lsp_unavailable"
+				} else {
+					fbReason = "lsp_empty"
+				}
+			}
+			backupAST = runAST(ctx, fbReason)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if navResultHasHit(backupAST) {
+			return backupAST, nil
+		}
+		if outcome.err != nil {
+			return nil, outcome.err
+		}
+		emptyRes := &SmartNavResult{Symbol: sym, Source: NavSourceLSP}
+		if backupAST != nil && backupAST.StopReason != "" {
+			emptyRes.StopReason = backupAST.StopReason
+			emptyRes.FallbackReason = backupAST.FallbackReason
+		} else if emptyReason == "large_file" {
+			emptyRes.FallbackReason = "large_file"
+			emptyRes.StopReason = "LSP 与本地快速解析均未在大文件中定位到该符号定义"
+		}
+		return emptyRes, nil
+	}
+
+	def := outcome.defs[0]
+	isSelfDef := filepath.Clean(def.Path) == filepath.Clean(doc.AbsPath) &&
+		def.Line == line &&
+		(def.Col <= 0 || identStartCol <= 0 || (def.Col >= identStartCol && def.Col <= identEndCol))
+	if !smartImpl || doc.LanguageID != "go" || !e.isGoInterfaceLocation(def.Path, def.Line) {
+		return &SmartNavResult{
+			Symbol:            sym,
+			Direct:            &def,
+			IsSelfDeclaration: isSelfDef,
+			Source:            NavSourceLSP,
+			Confidence:        NavConfidenceExact,
+		}, nil
+	}
+
+	// Phase 2: Go interface implementations lookup — strictly protected against AST preemption.
+	emitNavPhase(ctx, NavPhaseImplementations)
+	impls, implErr := implQueryFn(ctx, doc, line, col)
 	if errors.Is(implErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 		return nil, context.Canceled
 	}
 	if implErr != nil || len(impls) == 0 {
-		return &SmartNavResult{Symbol: sym, Direct: &def, IsSelfDeclaration: isSelfDef}, nil
+		return &SmartNavResult{
+			Symbol:            sym,
+			Direct:            &def,
+			IsSelfDeclaration: isSelfDef,
+			Source:            NavSourceLSP,
+			Confidence:        NavConfidenceExact,
+		}, nil
 	}
 
 	var prodImpls []LocationInfo
@@ -2379,16 +3114,34 @@ func (e *Engine) SmartDefinitionAtOffset(ctx context.Context, doc *Document, off
 	// Single unambiguous production implementation -> jump directly!
 	if len(prodImpls) == 1 {
 		target := prodImpls[0]
-		return &SmartNavResult{Symbol: sym, Direct: &target, ResolvedToImpl: true}, nil
+		return &SmartNavResult{
+			Symbol:         sym,
+			Direct:         &target,
+			ResolvedToImpl: true,
+			Source:         NavSourceLSP,
+			Confidence:     NavConfidenceExact,
+		}, nil
 	}
 	// No production impls, single test impl -> jump directly!
 	if len(prodImpls) == 0 && len(testImpls) == 1 {
 		target := testImpls[0]
-		return &SmartNavResult{Symbol: sym, Direct: &target, ResolvedToImpl: true}, nil
+		return &SmartNavResult{
+			Symbol:         sym,
+			Direct:         &target,
+			ResolvedToImpl: true,
+			Source:         NavSourceLSP,
+			Confidence:     NavConfidenceExact,
+		}, nil
 	}
 	// No concrete implementations found -> fall back to interface definition.
 	if len(prodImpls) == 0 && len(testImpls) == 0 {
-		return &SmartNavResult{Symbol: sym, Direct: &def}, nil
+		return &SmartNavResult{
+			Symbol:            sym,
+			Direct:            &def,
+			IsSelfDeclaration: isSelfDef,
+			Source:            NavSourceLSP,
+			Confidence:        NavConfidenceExact,
+		}, nil
 	}
 
 	// Multiple implementations -> return ordered choices for picker UI.
@@ -2400,7 +3153,13 @@ func (e *Engine) SmartDefinitionAtOffset(ctx context.Context, doc *Document, off
 		choices = append(choices, NavChoice{Location: loc, Kind: "test"})
 	}
 	choices = append(choices, NavChoice{Location: def, Kind: "interface"})
-	return &SmartNavResult{Symbol: sym, Choices: choices, ResolvedToImpl: true}, nil
+	return &SmartNavResult{
+		Symbol:         sym,
+		Choices:        choices,
+		ResolvedToImpl: true,
+		Source:         NavSourceLSP,
+		Confidence:     NavConfidenceExact,
+	}, nil
 }
 
 const maxGoIfaceCacheEntries = 64
@@ -2981,8 +3740,10 @@ func (e *Engine) saveDocumentInTurn(doc *Document, cp *TurnCheckpoint) error {
 	if doc.Meta().BinaryFile {
 		return fmt.Errorf("cannot save binary file %s as text", doc.GetRelPath())
 	}
+	snap := doc.Buffer.Snapshot()
+	savedVer := snap.Version()
 	var sb strings.Builder
-	if _, err := doc.Buffer.WriteTo(&sb); err != nil {
+	if _, err := snap.WriteTo(&sb); err != nil {
 		return err
 	}
 	data := []byte(sb.String())
@@ -2990,15 +3751,47 @@ func (e *Engine) saveDocumentInTurn(doc *Document, cp *TurnCheckpoint) error {
 		return fmt.Errorf("write %s: %w", doc.GetRelPath(), err)
 	}
 	e.recordCheckpointSave(cp, doc.AbsPath, data)
-	doc.Buffer.MarkSaved()
-	doc.Original.Reset(sb.String())
-	doc.setFileMeta(int64(len(data)), false)
+	savedClean := false
+	if doc.Buffer.Version() == savedVer {
+		doc.Buffer.MarkSaved()
+		if doc.Buffer.Version() == savedVer {
+			savedClean = true
+			doc.Original.Reset(sb.String())
+		}
+	}
+	if savedClean {
+		doc.setFileMetaWithSavedVer(int64(len(data)), false, savedVer)
+	} else {
+		doc.setDirtyFileMetaAfterSave(int64(doc.Buffer.Len()), int64(len(data)), savedVer)
+	}
 	if strings.EqualFold(filepath.Base(doc.AbsPath), ".editorconfig") {
 		e.invalidateEditorConfigCache()
 	}
-	if !IsLargeFile(int64(len(data))) {
-		if client := e.getLSPForDoc(doc); client != nil {
-			_ = client.DidSave(doc.URI, sb.String())
+	writtenLarge := IsLargeFile(int64(len(data)))
+	currentLarge := IsLargeFile(int64(doc.Buffer.Len()))
+	if writtenLarge || currentLarge {
+		if currentLarge || savedClean {
+			e.detachDocumentFromLSP(doc)
+		}
+		if writtenLarge && doc.VirtualURI == "" && doc.URI != "" {
+			if client := e.getLSPForDoc(doc); client != nil {
+				_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
+					URI:  doc.URI,
+					Type: lsp.FileChanged,
+				}})
+			}
+		}
+		if !currentLarge && !savedClean {
+			e.EnsureLSPForDoc(doc)
+			e.syncDocToLSP(doc)
+		}
+	} else {
+		e.EnsureLSPForDoc(doc)
+		e.syncDocToLSP(doc)
+		if savedClean && doc.VirtualURI == "" {
+			if client := e.getLSPForDoc(doc); client != nil {
+				_ = client.DidSave(doc.URI, sb.String())
+			}
 		}
 	}
 	return nil
@@ -3137,18 +3930,67 @@ func (e *Engine) Implementations(ctx context.Context, path string, line, col int
 }
 
 func (e *Engine) queryLocations(ctx context.Context, path string, line, col int, fn func(*lsp.Client, string, lsp.Position) ([]lsp.Location, error)) ([]LocationInfo, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	doc, err := e.GetOrOpenDocument(path)
 	if err != nil {
 		return nil, err
 	}
-	client := e.waitForLSP(ctx, doc)
-	if client == nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return nil, ctx.Err()
+	return e.queryDocLocations(ctx, doc, line, col, fn)
+}
+
+func (e *Engine) queryDocLocations(ctx context.Context, doc *Document, line, col int, fn func(*lsp.Client, string, lsp.Position) ([]lsp.Location, error)) ([]LocationInfo, error) {
+	if doc == nil {
+		return nil, errors.New("document is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+	}
+	if !e.isCurrentDoc(doc) {
+		return nil, context.Canceled
+	}
+	syncState := e.docLSPSyncState(doc)
+	if syncState == lspSyncUnsyncedLarge {
+		if doc.Meta().BinaryFile {
+			return nil, fmt.Errorf("LSP queries are unavailable for binary file %s", doc.GetRelPath())
+		}
+		if doc.Buffer != nil && IsLargeFile(int64(doc.Buffer.Len())) {
+			doc.SetFileMeta(int64(doc.Buffer.Len()), true)
+		}
+		e.detachDocumentFromLSP(doc)
+		return nil, fmt.Errorf("file %s exceeds %d MiB and has unsynced edits; save before querying LSP", doc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+	}
+	var client *lsp.Client
+	if syncState == lspSyncCleanLargeOnDisk {
+		client = e.getLSPForDoc(doc)
+	} else {
+		client = e.waitForLSP(ctx, doc)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if !e.isCurrentDoc(doc) {
+		return nil, context.Canceled
+	}
+	if client == nil {
 		return nil, e.lspNotReadyError(doc)
 	}
-	e.syncDocToLSP(doc)
+	if syncState == lspSyncNormal {
+		e.syncDocToLSP(doc)
+		if !e.isCurrentDoc(doc) {
+			return nil, context.Canceled
+		}
+		if e.docLSPSyncState(doc) == lspSyncUnsyncedLarge {
+			return nil, fmt.Errorf("file %s exceeds %d MiB and has unsynced edits; save before querying LSP", doc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+		}
+	}
 	pos := lsp.Position{Line: max(0, line-1), Character: max(0, col-1)}
 	locs, err := fn(client, doc.URI, pos)
 	if err != nil {
@@ -3158,12 +4000,17 @@ func (e *Engine) queryLocations(ctx context.Context, path string, line, col int,
 	fileLines := make(map[string][]string)
 	for _, l := range locs {
 		abs := filepath.Clean(lsp.URIToPath(l.URI))
+		rawLine, ok := e.readRawLineCached(fileLines, abs, l.Range.Start.Line)
+		byteCol := l.Range.Start.Character + 1
+		if ok {
+			byteCol = utf16UnitsToByteCol(rawLine, l.Range.Start.Character) + 1
+		}
 		out = append(out, LocationInfo{
 			Path:    abs,
 			RelPath: e.VirtualRelPath(abs),
 			Line:    l.Range.Start.Line + 1,
-			Col:     l.Range.Start.Character + 1,
-			Preview: e.readLinePreviewCached(fileLines, abs, l.Range.Start.Line),
+			Col:     byteCol,
+			Preview: strings.TrimSpace(rawLine),
 		})
 	}
 	return out, nil
@@ -4909,8 +5756,16 @@ func readLinePreview(absPath string, zeroLine int) string {
 }
 
 func (e *Engine) readLinePreviewCached(cache map[string][]string, absPath string, zeroLine int) string {
-	if zeroLine < 0 || strings.TrimSpace(absPath) == "" {
+	raw, ok := e.readRawLineCached(cache, absPath, zeroLine)
+	if !ok {
 		return ""
+	}
+	return strings.TrimSpace(raw)
+}
+
+func (e *Engine) readRawLineCached(cache map[string][]string, absPath string, zeroLine int) (string, bool) {
+	if zeroLine < 0 || strings.TrimSpace(absPath) == "" {
+		return "", false
 	}
 	clean := filepath.Clean(absPath)
 
@@ -4920,22 +5775,22 @@ func (e *Engine) readLinePreviewCached(cache map[string][]string, absPath string
 	e.mu.RUnlock()
 	if isOpen && doc != nil && doc.Buffer != nil {
 		if doc.Meta().BinaryFile {
-			return ""
+			return "", false
 		}
 		snap := doc.Buffer.Snapshot()
 		if zeroLine >= snap.LineCount() {
-			return ""
+			return "", false
 		}
-		return strings.TrimSpace(strings.TrimRight(snap.Line(zeroLine), "\r"))
+		return strings.TrimRight(snap.Line(zeroLine), "\r"), true
 	}
 
 	if cache != nil {
 		if lines, ok := cache[clean]; ok {
 			if zeroLine < len(lines) {
-				return strings.TrimSpace(strings.TrimRight(lines[zeroLine], "\r"))
+				return strings.TrimRight(lines[zeroLine], "\r"), true
 			}
 			if _, eof := cache[closedLinePreviewEOFKeyPrefix+clean]; eof {
-				return ""
+				return "", false
 			}
 		}
 	}
@@ -4953,9 +5808,9 @@ func (e *Engine) readLinePreviewCached(cache map[string][]string, absPath string
 		}
 	}
 	if zeroLine >= len(lines) {
-		return ""
+		return "", false
 	}
-	return strings.TrimSpace(strings.TrimRight(lines[zeroLine], "\r"))
+	return strings.TrimRight(lines[zeroLine], "\r"), true
 }
 
 func readClosedFileLinesUpTo(absPath string, maxLines int) ([]string, bool) {
@@ -5176,22 +6031,45 @@ func mapCompletionKind(k int) editor.CompletionKind {
 // lspPosToOffset converts an LSP (0-based line, UTF-16 code units) position to a
 // UTF-8 byte offset inside buf.
 func lspPosToOffset(buf *editor.Buffer, pos lsp.Position) int {
-	lineCount := buf.LineCount()
+	if buf == nil {
+		return 0
+	}
+	return lspPosToOffsetSnapshot(buf.Snapshot(), pos)
+}
+
+func lspPosToOffsetSnapshot(snap editor.Snapshot, pos lsp.Position) int {
+	lineCount := snap.LineCount()
 	if lineCount == 0 {
 		return 0
 	}
 	line := max(0, min(pos.Line, lineCount-1))
-	lineText := buf.Line(line)
+	lineText := snap.Line(line)
 	colBytes := utf16UnitsToByteCol(lineText, pos.Character)
-	return buf.Offset(editor.Pos{Line: line, Col: colBytes})
+	return snap.Offset(editor.Pos{Line: line, Col: colBytes})
+}
+
+// offsetToLSPPosSnapshot converts a UTF-8 byte offset inside snap into an LSP
+// Position without racing concurrent edits on the live editor.Buffer.
+func offsetToLSPPosSnapshot(snap editor.Snapshot, offset int) lsp.Position {
+	n := snap.Len()
+	if n == 0 || snap.LineCount() == 0 {
+		return lsp.Position{}
+	}
+	p := snap.Pos(max(0, min(offset, n)))
+	if p.Line < 0 || p.Line >= snap.LineCount() {
+		return lsp.Position{}
+	}
+	lineText := snap.Line(p.Line)
+	u16 := byteColToUTF16Units(lineText, p.Col)
+	return lsp.Position{Line: p.Line, Character: u16}
 }
 
 // offsetToLSPPos converts a UTF-8 byte offset inside buf into an LSP Position.
 func offsetToLSPPos(buf *editor.Buffer, offset int) lsp.Position {
-	p := buf.Pos(max(0, min(offset, buf.Len())))
-	lineText := buf.Line(p.Line)
-	u16 := byteColToUTF16Units(lineText, p.Col)
-	return lsp.Position{Line: p.Line, Character: u16}
+	if buf == nil {
+		return lsp.Position{}
+	}
+	return offsetToLSPPosSnapshot(buf.Snapshot(), offset)
 }
 
 func utf16UnitsToByteCol(line string, u16Col int) int {

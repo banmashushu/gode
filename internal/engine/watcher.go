@@ -669,10 +669,31 @@ func (e *Engine) hotReloadCleanBuffer(absPath string) string {
 	if normDisk == doc.Buffer.String() {
 		return ""
 	}
-	doc.setFileMeta(int64(len(data)), false)
+	wasLarge := doc.IsLargeFile()
 	doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: diskText})
-	doc.Buffer.MarkSaved()
-	doc.Original.Reset(diskText)
-	e.syncDocToLSP(doc)
+	reloadedVer := doc.Buffer.Version()
+	if doc.Buffer.Version() == reloadedVer {
+		doc.Buffer.MarkSaved()
+		if doc.Buffer.Version() == reloadedVer {
+			doc.Original.Reset(diskText)
+		}
+	}
+	doc.setFileMetaWithSavedVer(int64(len(data)), false, reloadedVer)
+	if IsLargeFile(int64(len(data))) {
+		e.detachDocumentFromLSP(doc)
+		if doc.VirtualURI == "" && doc.URI != "" {
+			if client := e.getLSPForDoc(doc); client != nil {
+				_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
+					URI:  doc.URI,
+					Type: lsp.FileChanged,
+				}})
+			}
+		}
+	} else {
+		if wasLarge {
+			e.EnsureLSPForDoc(doc)
+		}
+		e.syncDocToLSP(doc)
+	}
 	return doc.GetRelPath()
 }

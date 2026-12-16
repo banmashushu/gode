@@ -30,12 +30,43 @@ type CodeActionInfo struct {
 // PrepareRenameAtOffset validates whether the symbol at byte offset can be renamed
 // and returns its current identifier text.
 func (e *Engine) PrepareRenameAtOffset(ctx context.Context, doc *Document, offset int) (string, error) {
+	if doc == nil || doc.Buffer == nil {
+		return "", errors.New("document is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	if !e.isCurrentDoc(doc) {
+		return "", context.Canceled
+	}
+	syncState := e.docLSPSyncState(doc)
+	if syncState == lspSyncUnsyncedLarge {
+		if doc.Meta().BinaryFile {
+			return "", fmt.Errorf("LSP rename is unavailable for binary file %s", doc.GetRelPath())
+		}
+		if IsLargeFile(int64(doc.Buffer.Len())) {
+			doc.SetFileMeta(int64(doc.Buffer.Len()), true)
+		}
+		e.detachDocumentFromLSP(doc)
+		return "", fmt.Errorf("file %s exceeds %d MiB and has unsynced edits; save before renaming", doc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+	}
 	client := e.getLSPForDoc(doc)
 	if client == nil {
 		return "", e.lspNotReadyError(doc)
 	}
-	e.syncDocToLSP(doc)
-	pos := offsetToLSPPos(doc.Buffer, offset)
+	if syncState == lspSyncNormal {
+		e.syncDocToLSP(doc)
+		if !e.isCurrentDoc(doc) {
+			return "", context.Canceled
+		}
+		if e.docLSPSyncState(doc) == lspSyncUnsyncedLarge {
+			return "", fmt.Errorf("file %s exceeds %d MiB and has unsynced edits; save before renaming", doc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+		}
+	}
+	snap := doc.Buffer.Snapshot()
+	pos := offsetToLSPPosSnapshot(snap, offset)
 	res, err := client.PrepareRename(ctx, doc.URI, pos)
 	if err != nil {
 		return "", err
@@ -44,15 +75,14 @@ func (e *Engine) PrepareRenameAtOffset(ctx context.Context, doc *Document, offse
 		return res.Placeholder, nil
 	}
 	if res != nil && res.Range.End != res.Range.Start {
-		s := lspPosToOffset(doc.Buffer, res.Range.Start)
-		end := lspPosToOffset(doc.Buffer, res.Range.End)
-		txt := doc.Buffer.String()
-		if s >= 0 && end <= len(txt) && end > s {
-			return txt[s:end], nil
+		s := lspPosToOffsetSnapshot(snap, res.Range.Start)
+		end := lspPosToOffsetSnapshot(snap, res.Range.End)
+		if s >= 0 && end <= snap.Len() && end > s {
+			return snap.Slice(s, end), nil
 		}
 	}
 	// Fallback: extract identifier under cursor
-	if ident := identifierAtOffset(doc.Buffer.String(), offset); ident != "" {
+	if _, _, ident := IdentifierRangeAtSnapshot(snap, offset); ident != "" {
 		return ident, nil
 	}
 	return "", errors.New("当前光标位置不支持符号重命名")
@@ -65,12 +95,42 @@ func (e *Engine) RenameAtOffset(ctx context.Context, doc *Document, offset int, 
 	if newName == "" {
 		return nil, errors.New("新符号名不能为空")
 	}
+	if doc == nil || doc.Buffer == nil {
+		return nil, errors.New("document is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if !e.isCurrentDoc(doc) {
+		return nil, context.Canceled
+	}
+	syncState := e.docLSPSyncState(doc)
+	if syncState == lspSyncUnsyncedLarge {
+		if doc.Meta().BinaryFile {
+			return nil, fmt.Errorf("LSP rename is unavailable for binary file %s", doc.GetRelPath())
+		}
+		if IsLargeFile(int64(doc.Buffer.Len())) {
+			doc.SetFileMeta(int64(doc.Buffer.Len()), true)
+		}
+		e.detachDocumentFromLSP(doc)
+		return nil, fmt.Errorf("file %s exceeds %d MiB and has unsynced edits; save before renaming", doc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+	}
 	client := e.getLSPForDoc(doc)
 	if client == nil {
 		return nil, e.lspNotReadyError(doc)
 	}
-	e.syncDocToLSP(doc)
-	pos := offsetToLSPPos(doc.Buffer, offset)
+	if syncState == lspSyncNormal {
+		e.syncDocToLSP(doc)
+		if !e.isCurrentDoc(doc) {
+			return nil, context.Canceled
+		}
+		if e.docLSPSyncState(doc) == lspSyncUnsyncedLarge {
+			return nil, fmt.Errorf("file %s exceeds %d MiB and has unsynced edits; save before renaming", doc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+		}
+	}
+	pos := offsetToLSPPosSnapshot(doc.Buffer.Snapshot(), offset)
 	wsEdit, err := client.Rename(ctx, doc.URI, pos, newName)
 	if err != nil {
 		return nil, err
@@ -89,16 +149,47 @@ func (e *Engine) CodeActionsAtOffset(ctx context.Context, doc *Document, offset 
 // CodeActionsForRange queries the document's LSP for Quick Fixes and selection-aware refactors
 // across the selected byte range [startOffset, endOffset].
 func (e *Engine) CodeActionsForRange(ctx context.Context, doc *Document, startOffset, endOffset int) ([]CodeActionInfo, error) {
+	if doc == nil || doc.Buffer == nil {
+		return nil, errors.New("document is nil")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if !e.isCurrentDoc(doc) {
+		return nil, context.Canceled
+	}
+	syncState := e.docLSPSyncState(doc)
+	if syncState == lspSyncUnsyncedLarge {
+		if doc.Meta().BinaryFile {
+			return nil, fmt.Errorf("LSP code actions are unavailable for binary file %s", doc.GetRelPath())
+		}
+		if IsLargeFile(int64(doc.Buffer.Len())) {
+			doc.SetFileMeta(int64(doc.Buffer.Len()), true)
+		}
+		e.detachDocumentFromLSP(doc)
+		return nil, fmt.Errorf("file %s exceeds %d MiB and has unsynced edits; save before querying LSP", doc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+	}
 	client := e.getLSPForDoc(doc)
 	if client == nil {
 		return nil, e.lspNotReadyError(doc)
 	}
-	e.syncDocToLSP(doc)
+	if syncState == lspSyncNormal {
+		e.syncDocToLSP(doc)
+		if !e.isCurrentDoc(doc) {
+			return nil, context.Canceled
+		}
+		if e.docLSPSyncState(doc) == lspSyncUnsyncedLarge {
+			return nil, fmt.Errorf("file %s exceeds %d MiB and has unsynced edits; save before querying LSP", doc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+		}
+	}
 	if startOffset > endOffset {
 		startOffset, endOffset = endOffset, startOffset
 	}
-	startPos := offsetToLSPPos(doc.Buffer, startOffset)
-	endPos := offsetToLSPPos(doc.Buffer, endOffset)
+	snap := doc.Buffer.Snapshot()
+	startPos := offsetToLSPPosSnapshot(snap, startOffset)
+	endPos := offsetToLSPPosSnapshot(snap, endOffset)
 	rng := lsp.Range{Start: startPos, End: endPos}
 
 	// Collect diagnostics overlapping the selected line range so gopls offers targeted quick fixes!
@@ -242,18 +333,43 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		return nil, nil
 	}
 	// Check all destinations before a multi-file edit changes any buffers or files.
+	checkTargetSync := func(absPath string) error {
+		e.mu.RLock()
+		targetDoc := e.docs[absPath]
+		e.mu.RUnlock()
+		if targetDoc != nil && e.docLSPSyncState(targetDoc) == lspSyncUnsyncedLarge {
+			if targetDoc.Meta().BinaryFile {
+				return fmt.Errorf("refusing workspace edit: binary file %s cannot be edited by LSP", targetDoc.GetRelPath())
+			}
+			if targetDoc.Buffer != nil && IsLargeFile(int64(targetDoc.Buffer.Len())) {
+				targetDoc.SetFileMeta(int64(targetDoc.Buffer.Len()), true)
+			}
+			e.detachDocumentFromLSP(targetDoc)
+			return fmt.Errorf("refusing workspace edit: file %s exceeds %d MiB and has unsynced edits; save before applying LSP edits", targetDoc.GetRelPath(), MaxLSPFileBytes/(1<<20))
+		}
+		return nil
+	}
 	paths := make([]string, 0, len(fileEdits))
 	for uri := range fileEdits {
-		if err := e.CheckWorkspaceFileWrite(lsp.URIToPath(uri)); err != nil {
+		absPath := filepath.Clean(lsp.URIToPath(uri))
+		if err := e.CheckWorkspaceFileWrite(absPath); err != nil {
 			return nil, fmt.Errorf("refusing workspace edit (%s): %w", uri, err)
 		}
-		paths = append(paths, filepath.Clean(lsp.URIToPath(uri)))
+		if err := checkTargetSync(absPath); err != nil {
+			return nil, err
+		}
+		paths = append(paths, absPath)
 	}
 	release, err := e.reserveSourceWrite(paths...)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	for _, absPath := range paths {
+		if err := checkTargetSync(absPath); err != nil {
+			return nil, err
+		}
+	}
 	cp, err := e.reserveCheckpointPaths(ctx, paths...)
 	if err != nil {
 		return nil, err
@@ -518,35 +634,21 @@ func (e *Engine) InlayHintsForRange(ctx context.Context, doc *Document, startLin
 
 // TypeDefinitionAtOffset jumps to the type definition of the expression at offset.
 func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offset int) ([]LocationInfo, error) {
-	if doc == nil {
+	if doc == nil || doc.Buffer == nil {
 		return nil, e.lspNotReadyError(doc)
 	}
-	client := e.waitForLSP(ctx, doc)
-	if client == nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return nil, ctx.Err()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		return nil, e.lspNotReadyError(doc)
 	}
-	e.syncDocToLSP(doc)
-	pos := offsetToLSPPos(doc.Buffer, offset)
-	locs, err := client.TypeDefinition(ctx, doc.URI, pos)
-	if err != nil {
-		return nil, err
+	if !e.isCurrentDoc(doc) {
+		return nil, context.Canceled
 	}
-	out := make([]LocationInfo, 0, len(locs))
-	fileLines := make(map[string][]string)
-	for _, l := range locs {
-		p := filepath.Clean(lsp.URIToPath(l.URI))
-		out = append(out, LocationInfo{
-			Path:    p,
-			RelPath: e.VirtualRelPath(p),
-			Line:    l.Range.Start.Line + 1,
-			Col:     l.Range.Start.Character + 1,
-			Preview: e.readLinePreviewCached(fileLines, p, l.Range.Start.Line),
-		})
-	}
-	return out, nil
+	pos := offsetToLSPPosSnapshot(doc.Buffer.Snapshot(), offset)
+	return e.queryDocLocations(ctx, doc, pos.Line+1, pos.Character+1, func(c *lsp.Client, uri string, p lsp.Position) ([]lsp.Location, error) {
+		return c.TypeDefinition(ctx, uri, p)
+	})
 }
 
 // WorkspaceSymbols searches symbols across all active workspace language servers.

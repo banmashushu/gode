@@ -603,7 +603,7 @@ func (a *App) largeFileBanner(c *ui.Context, p theme.Palette, tab *editorTab) {
 		ui.Textf(c, "%s (%s) · %s",
 			a.tr("大文件 (>2MB)", "Large file (>2MB)"),
 			humanFileSize(tab.doc.Meta().SizeBytes),
-			a.tr("已自动关闭 LSP 以保持流畅", "LSP disabled automatically for smooth performance"),
+			a.tr("已关闭 LSP 以保持流畅（Cmd+Click 使用本地快速跳转）", "LSP disabled for smooth performance (Cmd+Click uses fast local jump)"),
 		).FontSize(11).TextColor(p.Warning).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 	})
 }
@@ -811,6 +811,7 @@ func (a *App) finishManifestSyncOnUI(cleanPath, modDir, provID, baseName, diskTe
 			}
 		}
 		tab.lastVersion = tab.doc.Buffer.Version()
+		a.cancelPendingNavIfDocVersionChanged(tab.doc, tab.lastVersion)
 	}
 	a.refreshDepsAfterManifestSync(cleanPath, modDir, provID)
 	a.statusMsg = a.tr("依赖同步完成: ", "Dependencies synced: ") + baseName
@@ -1144,6 +1145,7 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 
 	if ver := tab.doc.Buffer.Version(); ver != tab.lastVersion {
 		tab.lastVersion = ver
+		a.cancelPendingNavIfDocVersionChanged(tab.doc, ver)
 		if a.provisionalAbs == tab.doc.AbsPath {
 			a.provisionalAbs = ""
 		}
@@ -2405,6 +2407,20 @@ func (a *App) collectGutterRunnables(tab *editorTab) []gutterRunnable {
 	return out
 }
 
+// hasGutterRunnerAtLine reports whether the editor renders a runnable gutter ▶
+// play button at 0-based line line0 in tab.
+func (a *App) hasGutterRunnerAtLine(tab *editorTab, line0 int) bool {
+	if tab == nil || line0 < 0 {
+		return false
+	}
+	for _, item := range a.collectGutterRunnables(tab) {
+		if item.Line0 == line0 {
+			return true
+		}
+	}
+	return false
+}
+
 // editorVisibleLineCullWindow returns a conservative [lo, hi] 0-based line
 // window aligned with the current viewport so gutter overlays can skip off-screen
 // items in O(1) before calling st.Rect(off).
@@ -3327,6 +3343,7 @@ func (a *App) applyPostfixCompletion(tab *editorTab, st *editor.State, compVer u
 	caretOff := max(0, min(cand.ExprStart+importDelta+cand.CaretDelta, buf.Len()))
 	st.Select(caretOff, caretOff)
 	tab.lastVersion = buf.Version()
+	a.cancelPendingNavIfDocVersionChanged(tab.doc, tab.lastVersion)
 	a.scheduleLSPSync(tab.doc)
 	if cand.AutoImportPkg != "" && importDelta != 0 {
 		a.statusMsg = fmt.Sprintf(a.tr("已展开 .%s 并自动导入 %q", "Expanded .%s and imported %q"), cand.Suffix, cand.AutoImportPkg)
@@ -4429,6 +4446,7 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 	}
 	if ver := splitTab.doc.Buffer.Version(); ver != splitTab.lastVersion {
 		splitTab.lastVersion = ver
+		a.cancelPendingNavIfDocVersionChanged(splitTab.doc, ver)
 		if splitTab.doc.AbsPath != a.activeAbs && splitTab.compOpen && splitTab.compSelLabel != "" && (!splitTab.compSeenThisTick || ver != splitTab.compVer) {
 			lbl, det, compVer := splitTab.compSelLabel, splitTab.compSelDetail, splitTab.compVer
 			splitTab.compOpen = false
