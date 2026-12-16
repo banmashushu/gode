@@ -850,10 +850,14 @@ func buildClaudeStreamJSONUserInput(req TurnRequest) string {
 		"type": "text",
 		"text": claudeChatPrompt(textReq),
 	})
+	return claudeStreamUserLine(req.CLISessionID, blocks)
+}
+
+func claudeStreamUserLine(sessionID string, blocks []map[string]any) string {
 	raw, _ := json.Marshal(map[string]any{
 		"type":               "user",
 		"parent_tool_use_id": nil,
-		"session_id":         strings.TrimSpace(req.CLISessionID),
+		"session_id":         strings.TrimSpace(sessionID),
 		"message": map[string]any{
 			"role":    "user",
 			"content": blocks,
@@ -1148,7 +1152,11 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 	return proc, false, nil
 }
 
-func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, req TurnRequest, emit func(Event)) error {
+func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string, req TurnRequest, parser *claudeStreamParser, recovery bool) error {
+	emit := parser.emit
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	proc, reused, err := b.ensurePersistentProc(ctx, bin, req)
 	if err != nil {
 		emit(Event{Kind: EventError, Err: err.Error()})
@@ -1156,8 +1164,16 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 	}
 
 	sendUser := func(p *claudeSessionProc, isReused bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if req.bindReviewSource != nil {
 			req.bindReviewSource(p.reviewSource)
+		}
+		if recovery {
+			// Continue the same CLI session. Never replay user input, attachments,
+			// a command, or a previous approval response.
+			return p.writeLine(claudeStreamUserLine(req.CLISessionID, []map[string]any{{"type": "text", "text": claudeRecoveryPrompt}}))
 		}
 		if isReused {
 			p.drainIdleLines()
@@ -1176,7 +1192,7 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 	}
 
 	if err := sendUser(proc, reused); err != nil {
-		if reused {
+		if reused && !recovery && ctx.Err() == nil {
 			// Idle persistent process died before write; transparently respawn with --resume.
 			prevSID := proc.getCLISessionID()
 			b.dropSessionProc(req.SessionID, proc)
@@ -1199,11 +1215,25 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 
 	permissions := &claudePermissions{ctx: ctx, req: req, broker: b.Broker, requests: make(map[string]context.CancelFunc), seen: make(map[string]bool), answers: make(chan claudePermissionAnswer)}
 	defer permissions.cancelAll()
-	parser := newClaudeStreamParser(emit)
 	parser.permissions = permissions
+	if !req.interactiveAt.IsZero() {
+		parser.background = &claudeBackground{}
+	}
 	parser.observeModel(b.ResolveContextModel(req.Model))
+	var resumeDeadline <-chan time.Time
+	if recovery {
+		if !reused {
+			parser.lastCost = 0
+		}
+		parser.background.paused = true
+		resumeDeadline = time.After(claudeResumeGrace)
+	}
 	for {
 		select {
+		case <-resumeDeadline:
+			// A late answer must not be mistaken for the next user prompt.
+			b.dropSessionProc(req.SessionID, proc)
+			return errClaudeNoSummary
 		case <-ctx.Done():
 			// Try graceful stream-json interrupt before terminating the process group.
 			intLine, _ := json.Marshal(map[string]any{
@@ -1229,6 +1259,13 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 				waitErr := proc.waitErr
 				proc.mu.Unlock()
 				stderrMsg := strings.TrimSpace(proc.stderr.String())
+				select {
+				case <-proc.stopCh:
+					// The owner deliberately closed this session or workspace.
+					emit(Event{Kind: EventDone, StopReason: "cancelled"})
+					return context.Canceled
+				default:
+				}
 				b.dropSessionProc(req.SessionID, proc)
 
 				if ctx.Err() != nil {
@@ -1238,6 +1275,14 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 				if scanErr != nil && !parser.sawDone {
 					emit(Event{Kind: EventError, Err: scanErr.Error()})
 					return scanErr
+				}
+				if bg := parser.background; bg != nil && len(bg.tasks) > 0 {
+					if bg.running() {
+						return errClaudeBackgroundDisconnected
+					}
+					if bg.paused {
+						return errClaudeNoSummary
+					}
 				}
 				if waitErr != nil && !parser.sawError && !parser.sawDone {
 					msg := stderrMsg
@@ -1253,6 +1298,13 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 				return nil
 			}
 			parser.FeedLine(line)
+			if bg := parser.background; bg != nil && bg.paused && !bg.running() {
+				if resumeDeadline == nil {
+					resumeDeadline = time.After(claudeResumeGrace)
+				}
+			} else {
+				resumeDeadline = nil
+			}
 			if parser.lastSessionID != "" {
 				proc.setCLISessionID(parser.lastSessionID)
 			}
@@ -1369,6 +1421,8 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 
 type claudeStreamParser struct {
 	permissions *claudePermissions
+	background  *claudeBackground
+	lastCost    float64
 	emit        func(Event)
 	progress    claudeProgress
 	answer      claudeAnswer
@@ -1389,8 +1443,10 @@ type claudeStreamParser struct {
 	lastContextUsed   int
 	lastContextWindow int
 
-	sawDone  bool
-	sawError bool
+	sawDone      bool
+	sawError     bool
+	turnLimit    bool
+	systemKilled bool
 }
 
 type claudeUsagePayload struct {
@@ -1460,35 +1516,45 @@ func newClaudeStreamParser(emit func(Event)) *claudeStreamParser {
 
 func (p *claudeStreamParser) FeedLine(line string) {
 	var env struct {
-		Type          string                             `json:"type"`
-		Subtype       string                             `json:"subtype"`
-		UUID          string                             `json:"uuid"`
-		Supersedes    []string                           `json:"supersedes"`
-		ParentID      string                             `json:"parent_tool_use_id"`
-		AgentID       string                             `json:"agent_id"`
-		ToolUseResult json.RawMessage                    `json:"tool_use_result"`
-		SessionID     string                             `json:"session_id"`
-		Model         string                             `json:"model"`
-		SlashCommands []string                           `json:"slash_commands"`
-		Skills        []string                           `json:"skills"`
-		IsError       bool                               `json:"is_error"`
-		Result        string                             `json:"result"`
-		Errors        []string                           `json:"errors"`
-		Suggestion    string                             `json:"suggestion"`
-		Text          string                             `json:"text"`
-		TotalCost     float64                            `json:"total_cost_usd"`
-		StopReason    string                             `json:"stop_reason"`
-		Event         json.RawMessage                    `json:"event"`
-		Message       json.RawMessage                    `json:"message"`
-		Usage         claudeUsagePayload                 `json:"usage"`
-		ModelUsage    map[string]claudeModelUsagePayload `json:"modelUsage"`
+		Type              string            `json:"type"`
+		Subtype           string            `json:"subtype"`
+		Status            string            `json:"status"`
+		UUID              string            `json:"uuid"`
+		Supersedes        []string          `json:"supersedes"`
+		ParentID          string            `json:"parent_tool_use_id"`
+		AgentID           string            `json:"agent_id"`
+		ToolUseResult     json.RawMessage   `json:"tool_use_result"`
+		Tasks             []claudeTaskEvent `json:"tasks"`
+		SessionID         string            `json:"session_id"`
+		Model             string            `json:"model"`
+		SlashCommands     []string          `json:"slash_commands"`
+		Skills            []string          `json:"skills"`
+		IsError           bool              `json:"is_error"`
+		PermissionDenials []json.RawMessage `json:"permission_denials"`
+		AgentStats        struct {
+			Killed struct {
+				User   int `json:"user"`
+				Parent int `json:"parent"`
+				System int `json:"system"`
+			} `json:"killed"`
+		} `json:"subagent_stats"`
+		Result     string                             `json:"result"`
+		Errors     []string                           `json:"errors"`
+		Suggestion string                             `json:"suggestion"`
+		Text       string                             `json:"text"`
+		TotalCost  float64                            `json:"total_cost_usd"`
+		StopReason string                             `json:"stop_reason"`
+		Event      json.RawMessage                    `json:"event"`
+		Message    json.RawMessage                    `json:"message"`
+		Usage      claudeUsagePayload                 `json:"usage"`
+		ModelUsage map[string]claudeModelUsagePayload `json:"modelUsage"`
 	}
 	if err := json.Unmarshal([]byte(line), &env); err != nil {
 		return
 	}
 	if env.Type == "control_request" || env.Type == "control_cancel_request" {
-		if p.permissions != nil {
-			p.permissions.control(line)
+		if p.permissions != nil && p.permissions.control(line) {
+			p.background.resume()
 		}
 		return
 	}
@@ -1507,6 +1573,15 @@ func (p *claudeStreamParser) FeedLine(line string) {
 
 	switch env.Type {
 	case "system":
+		if env.Subtype == "background_tasks_changed" {
+			p.backgroundSnapshot(env.Tasks)
+			return
+		}
+		// A resumed process may initialize and then never request a reply.
+		// Only an active provider request or real content ends the quiet gap.
+		if env.Subtype == "status" && env.Status == "requesting" {
+			p.background.resume()
+		}
 		if strings.HasPrefix(env.Subtype, "task_") {
 			p.handleClaudeProgress(env.Subtype, line)
 			return
@@ -1551,6 +1626,16 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		if p.sawDone {
 			return
 		}
+		if env.Subtype == "error_max_turns" {
+			p.turnLimit = true
+		}
+		killed := env.AgentStats.Killed
+		if killed.System > 0 && killed.User == 0 && killed.Parent == 0 {
+			p.systemKilled = true
+		}
+		if p.permissions != nil && (len(env.PermissionDenials) > 0 || env.AgentStats.Killed.User > 0) {
+			p.permissions.denied = true
+		}
 		if env.SessionID != "" {
 			p.lastSessionID = env.SessionID
 			p.emit(Event{Kind: EventSessionInit, CLISessionID: env.SessionID})
@@ -1568,6 +1653,13 @@ func (p *claudeStreamParser) FeedLine(line string) {
 			ctxUsed = env.Usage.contextTokens()
 		}
 		if env.Usage.InputTokens > 0 || env.Usage.OutputTokens > 0 || ctxUsed > 0 || env.TotalCost > 0 || !estimated {
+			cost := env.TotalCost
+			if cost >= p.lastCost {
+				cost -= p.lastCost
+			}
+			if env.TotalCost > 0 {
+				p.lastCost = env.TotalCost
+			}
 			p.emit(Event{
 				Kind:            EventUsage,
 				InputTokens:     env.Usage.InputTokens,
@@ -1575,7 +1667,7 @@ func (p *claudeStreamParser) FeedLine(line string) {
 				ContextUsed:     ctxUsed,
 				ContextWindow:   ctxWin,
 				WindowEstimated: estimated,
-				CostUSD:         env.TotalCost,
+				CostUSD:         cost,
 				ManagedByCLI:    true,
 			})
 		}
@@ -1591,6 +1683,9 @@ func (p *claudeStreamParser) FeedLine(line string) {
 			p.emit(Event{Kind: EventError, Err: msg})
 		} else {
 			p.finalAnswer(env.Result)
+			if p.holdBackgroundResult(env.StopReason) {
+				return
+			}
 		}
 		p.sawDone = true
 		reason := env.StopReason
@@ -1631,6 +1726,7 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 
 	switch ev.Type {
 	case "message_start":
+		p.background.resume()
 		if ev.Message.Model != "" && !strings.HasPrefix(ev.Message.Model, "<") {
 			p.observeModel(ev.Message.Model)
 		}
@@ -1652,7 +1748,8 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 			p.blockToolIDs[ev.Index] = ev.ContentBlock.ID
 			p.blockToolNames[ev.Index] = ev.ContentBlock.Name
 			p.blockToolInput[ev.Index] = &strings.Builder{}
-			if !p.emittedTools[ev.ContentBlock.ID] {
+			if ev.ContentBlock.ID != "" && !p.emittedTools[ev.ContentBlock.ID] {
+				p.background.resume()
 				p.startedTools[ev.ContentBlock.ID] = claudeToolState{
 					name:      ev.ContentBlock.Name,
 					startedAt: time.Now(),
@@ -1666,6 +1763,7 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 			p.streamText(ev.Index, ev.Delta.Text)
 		case "thinking_delta":
 			if ev.Delta.Thinking != "" {
+				p.background.resume()
 				p.streamedThinkingThisMsg = true
 				p.emit(Event{Kind: EventThinkingDelta, Text: ev.Delta.Thinking})
 			}
@@ -1711,14 +1809,18 @@ func (p *claudeStreamParser) handleAssistantMessage(raw json.RawMessage, uuid st
 		p.observeModel(msg.Model)
 	}
 	p.emitLiveContextUsage(msg.Usage)
+	// A replayed UUID or an empty envelope doesn't start a continuation.
+	// Only resume after deduplication and accepting actual content.
 	for index, blk := range msg.Content {
 		switch blk.Type {
 		case "thinking":
 			if !p.streamedThinkingThisMsg && blk.Thinking != "" {
+				p.background.resume()
 				p.emit(Event{Kind: EventThinkingDelta, Text: blk.Thinking})
 			}
 		case "text":
 			if blk.Text != "" {
+				p.background.resume()
 				p.assistantText(uuid, index, len(msg.Content) == 1, blk.Text)
 			}
 		case "tool_use":
@@ -1733,6 +1835,7 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 	if id == "" || p.emittedTools[id] {
 		return
 	}
+	p.background.resume()
 	p.emittedTools[id] = true
 	p.answer.firstText = 0
 	st, ok := p.startedTools[id]
@@ -1799,6 +1902,9 @@ func (p *claudeStreamParser) handleUserToolResults(raw, result json.RawMessage) 
 		}
 		st.finished = true
 		p.startedTools[blk.ToolUseID] = st
+		if !blk.IsError {
+			p.backgroundLaunch(blk.ToolUseID, st, result)
+		}
 		if st.name == "Agent" || st.name == "Task" {
 			p.finishClaudeAgent(blk.ToolUseID, blk.Content, result, blk.IsError)
 			continue

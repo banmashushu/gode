@@ -23,8 +23,9 @@ type claudeControl struct {
 }
 
 type claudePermissionAnswer struct {
-	id   string
-	line string
+	id     string
+	line   string
+	denied bool
 }
 
 // All maps and writes belong to the stream reader. Waiting in a separate
@@ -36,6 +37,7 @@ type claudePermissions struct {
 	requests map[string]context.CancelFunc
 	seen     map[string]bool
 	answers  chan claudePermissionAnswer
+	denied   bool
 }
 
 func (p *claudePermissions) cancelAll() {
@@ -46,21 +48,23 @@ func (p *claudePermissions) cancelAll() {
 	}
 }
 
-func (p *claudePermissions) control(line string) {
+// Report only fresh permission requests that can pause a live response.
+func (p *claudePermissions) control(line string) bool {
 	var msg claudeControl
 	if json.Unmarshal([]byte(line), &msg) != nil || msg.ID == "" {
-		return
+		return false
 	}
 	cancel, seen := p.requests[msg.ID]
 	if msg.Type == "control_cancel_request" {
+		p.denied = true
 		if cancel != nil {
 			cancel()
 		}
 		p.requests[msg.ID] = nil
-		return
+		return false
 	}
 	if seen {
-		return
+		return false
 	}
 	ctx, cancel := context.WithCancel(p.ctx)
 	p.requests[msg.ID] = cancel
@@ -68,13 +72,16 @@ func (p *claudePermissions) control(line string) {
 	if r.ToolID != "" {
 		p.seen[r.ToolID] = true
 	}
+	valid := r.Subtype == "can_use_tool" && r.Name != "" && r.ToolID != "" && len(r.Input) > 0 && r.Input[0] == '{'
 	go func() {
+		denied := true
 		response := map[string]any{"request_id": msg.ID, "subtype": "error", "error": "Unsupported Claude Code control request"}
-		if r.Subtype == "can_use_tool" && r.Name != "" && r.ToolID != "" && len(r.Input) > 0 && r.Input[0] == '{' {
+		if valid {
 			decision := map[string]any{"toolUseID": r.ToolID, "behavior": "deny", "message": "Permission denied. Stop and wait for new instructions."}
 			if p.broker != nil && p.req.claudeInteractivePermissions() {
 				pending := p.req.nativeApproval("Claude Code", r.Name, "", string(r.Input), "")
 				if err := p.broker.Request(ctx, pending); err == nil {
+					denied = false
 					// Return the exact requested input, with no rule updates.
 					decision = map[string]any{"toolUseID": r.ToolID, "behavior": "allow", "updatedInput": r.Input}
 				}
@@ -83,10 +90,11 @@ func (p *claudePermissions) control(line string) {
 		}
 		buf, _ := json.Marshal(map[string]any{"type": "control_response", "response": response})
 		select {
-		case p.answers <- claudePermissionAnswer{msg.ID, string(buf) + "\n"}:
+		case p.answers <- claudePermissionAnswer{id: msg.ID, line: string(buf) + "\n", denied: denied}:
 		case <-ctx.Done():
 		}
 	}()
+	return valid
 }
 
 func (p *claudePermissions) reply(proc *claudeSessionProc, answer claudePermissionAnswer) error {
@@ -95,6 +103,7 @@ func (p *claudePermissions) reply(proc *claudeSessionProc, answer claudePermissi
 		return nil
 	}
 	p.requests[answer.id] = nil
+	p.denied = p.denied || answer.denied
 	cancel()
 	if err := proc.writeLine(answer.line); err != nil {
 		return fmt.Errorf("Claude Code permission response: %w", err)

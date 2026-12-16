@@ -732,8 +732,7 @@ func loadClaudeExternalSession(ext ExternalSession) (*Session, error) {
 							if b.Type == "tool_result" && b.ToolUseID != "" {
 								if tc := toolIndex[b.ToolUseID]; tc != nil {
 									tc.Output = truncatePreview(extractToolResultText(b.Content), 1500)
-									tc.IsError = b.IsError
-									tc.Running = false
+									tc.finish("", b.IsError)
 								}
 							}
 						}
@@ -1286,6 +1285,7 @@ func cleanClaudeUserText(s string) string {
 		"<local-command-stdout>",
 		"<system-reminder>",
 		"<task-notification>",
+		"<gode-subagent-recovery>",
 	} {
 		if strings.HasPrefix(s, prefix) {
 			return ""

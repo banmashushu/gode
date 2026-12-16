@@ -359,7 +359,7 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 
 	// No request may outlive its prompt, even on an orderly end_turn.
 	endTurn()
-	// Mark any still-running tool blocks completed when the turn finishes cleanly.
+	// Finishing a prompt does not confirm an outstanding tool succeeded.
 	turn.finalizePendingTools()
 
 	if promptResult.Usage != nil && (promptResult.Usage.InputTokens > 0 || promptResult.Usage.OutputTokens > 0 || promptResult.Usage.CostUSD > 0) {
@@ -1319,12 +1319,14 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 		meta.ReadOnly = true
 	}
 
-	var startEv, doneEv *Event
+	hasOutput := p.RawOutput != nil || p.Content != nil
+	var startEv, progressEv, doneEv *Event
 	if !tr.started {
 		tr.started = true
 		ev := Event{
 			Kind:        EventToolStart,
 			ToolCallID:  p.ToolCallID,
+			toolKind:    tr.kind,
 			ToolName:    meta.CanonicalName,
 			DisplayVerb: meta.Verb,
 			Target:      meta.Target,
@@ -1348,6 +1350,7 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 			DisplayVerb:       meta.Verb,
 			Target:            meta.Target,
 			Output:            outText,
+			outputSet:         hasOutput,
 			InputJSON:         tr.inputJSON,
 			toolKind:          tr.kind,
 			permissionHandled: tr.permissionSeen || statusLow == "cancelled" || statusLow == "canceled",
@@ -1356,7 +1359,17 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 			DurationMs:        time.Since(tr.startedAt).Milliseconds(),
 			FilePath:          meta.FilePath,
 		}
+		if statusLow == "cancelled" || statusLow == "canceled" {
+			ev.toolOutcome = "cancelled"
+		}
 		doneEv = &ev
+	} else if !tr.done && isCommandTool(toolName, tr.kind) {
+		// ACP tool_call_update replaces the previous content. Only expose a
+		// provider's own snapshot, never interpret a terminal ID as a file.
+		if hasOutput || (startEv == nil && len(p.RawInput) > 0) {
+			progressEv = &Event{Kind: EventToolProgress, ToolCallID: p.ToolCallID,
+				toolKind: tr.kind, InputJSON: tr.inputJSON, outputSet: hasOutput, Output: extractACPToolOutput(p.RawOutput, p.Content)}
+		}
 	}
 	inputJSON := tr.inputJSON
 	t.mu.Unlock()
@@ -1366,6 +1379,9 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 	}
 	if startEv != nil {
 		t.emit(*startEv)
+	}
+	if progressEv != nil {
+		t.emit(*progressEv)
 	}
 	if doneEv != nil {
 		t.emit(*doneEv)
@@ -1390,6 +1406,7 @@ func (t *acpTurnState) finalizePendingTools() {
 			meta := ClassifyTool(name, tr.inputJSON)
 			events = append(events, Event{
 				Kind:        EventToolDone,
+				toolOutcome: "interrupted",
 				ToolCallID:  id,
 				ToolName:    meta.CanonicalName,
 				DisplayVerb: meta.Verb,

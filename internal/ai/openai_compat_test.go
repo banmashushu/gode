@@ -167,15 +167,21 @@ func TestOpenAICompatBackend_DirectToolsApprovalAndCheckpoint(t *testing.T) {
 		t.Fatal("ResolveApproval returned false")
 	}
 
-	// Wait for turn completion.
+	// The manager releases Running before atomically replacing the session
+	// file. Keep the temporary store alive until that final write completes.
+	var persisted bool
 	for time.Now().Before(deadline) {
 		if !mgr.IsRunning(sess.ID) {
-			break
+			saved, err := store.Load(dir, sess.ID)
+			if err == nil && len(saved.Messages) == 2 && saved.Messages[1].Done {
+				persisted = true
+				break
+			}
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if mgr.IsRunning(sess.ID) {
-		t.Fatal("turn did not finish in time")
+	if !persisted {
+		t.Fatal("turn did not finish persisting in time")
 	}
 
 	snap, running, _, ok := mgr.SnapshotSession(sess.ID)

@@ -51,6 +51,10 @@ When the backend reports a plan or a delegation, the reply shows a live checklis
 - OpenAI-compatible models with tool calling can delegate up to three tasks per turn. Read-only explorers can run in parallel. Editing workers run sequentially and share the parent’s approvals and checkpoint.
 - ACP uses the connected agent’s native planning and delegation capabilities. Availability and progress events depend on the provider.
 
+In interactive Claude Code chats, the strip above the composer tracks background commands and agents while the parent is working. Expand it to see individual jobs. A partial reply can arrive before the last job finishes.
+
+In Agent mode, if a subagent is interrupted or the final report never arrives, Gode can ask the parent to continue once in the same Claude session. This may use additional tokens. Gode preserves the existing permissions and does not resend your original prompt or attachments. Stopping the turn or denying an approval prevents automatic recovery. If recovery fails, Gode lists the confirmed and unfinished tasks in the conversation.
+
 ### Voice input on macOS
 
 In the packaged app, click the microphone, then **Stop & transcribe** or **Cancel**. Recording stops automatically after 60 seconds. The transcript is editable and sending is manual. Gode removes the temporary recording after transcription or cancellation.

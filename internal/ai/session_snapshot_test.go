@@ -43,8 +43,9 @@ func TestManagerSessionSnapshotDeepCopyAndConcurrency(t *testing.T) {
 						},
 					},
 				},
-				PlanSteps: []PlanStep{{Title: "step 1", Status: "in_progress"}},
-				Subagents: []SubagentRun{{ID: "sub-1", Title: "scan", Status: "in_progress"}},
+				PlanSteps:       []PlanStep{{Title: "step 1", Status: "in_progress"}},
+				Subagents:       []SubagentRun{{ID: "sub-1", Title: "scan", Status: "in_progress"}},
+				BackgroundTasks: []BackgroundTask{{ID: "bg-1", Status: "in_progress"}},
 				ScheduleProposal: &ScheduleProposal{
 					Name:   "daily",
 					Prompt: "check",
@@ -73,6 +74,7 @@ func TestManagerSessionSnapshotDeepCopyAndConcurrency(t *testing.T) {
 	snap1.Messages[1].Blocks[1].Tool.BlockedCommand.Text = "MUTATED"
 	snap1.Messages[1].PlanSteps[0].Title = "MUTATED"
 	snap1.Messages[1].Subagents[0].Title = "MUTATED"
+	snap1.Messages[1].BackgroundTasks[0].Status = "done"
 	snap1.Messages[1].ScheduleProposal.Name = "MUTATED"
 	snap1.Messages[1].PlanProposal.Steps[0] = "MUTATED"
 
@@ -88,6 +90,7 @@ func TestManagerSessionSnapshotDeepCopyAndConcurrency(t *testing.T) {
 		snap2.Messages[1].Blocks[1].Tool.BlockedCommand.Text != "rm -rf /tmp/x" ||
 		snap2.Messages[1].PlanSteps[0].Title != "step 1" ||
 		snap2.Messages[1].Subagents[0].Title != "scan" ||
+		snap2.Messages[1].BackgroundTasks[0].Status != "in_progress" ||
 		snap2.Messages[1].ScheduleProposal.Name != "daily" ||
 		snap2.Messages[1].PlanProposal.Steps[0] != "a" {
 		t.Fatalf("snapshot mutation leaked into live session: %+v", snap2)

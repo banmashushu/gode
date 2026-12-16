@@ -79,12 +79,21 @@ type PlanStep struct {
 // SubagentRun is one delegated task within a single assistant reply.
 // Progress updates use the same ID and may omit unchanged fields.
 type SubagentRun struct {
-	ID     string `json:"id"`
-	Title  string `json:"title,omitempty"`
-	Kind   string `json:"kind,omitempty"`
-	Status string `json:"status"`
-	Detail string `json:"detail,omitempty"`
-	Result string `json:"result,omitempty"`
+	replacesID string // one event only: this provider run supersedes an earlier row
+	ID         string `json:"id"`
+	Title      string `json:"title,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	Status     string `json:"status"`
+	Detail     string `json:"detail,omitempty"`
+	Result     string `json:"result,omitempty"`
+}
+
+// BackgroundTask is an observed, finite job owned by a live provider turn.
+// Keep it local to that turn. Reopening history must not revive a spinner.
+type BackgroundTask struct {
+	ID, ToolID, Kind      string
+	Title, Status, Detail string
+	runID                 string
 }
 
 // QuestionOption is one clickable choice in an interactive AI follow-up question card.
@@ -113,10 +122,13 @@ const (
 	EventThinkingDelta    EventKind = "thinking_delta"
 	EventTextDelta        EventKind = "text_delta"
 	EventToolStart        EventKind = "tool_start"
+	EventToolProgress     EventKind = "tool_progress"
 	EventToolDone         EventKind = "tool_done"
 	EventPlanUpdate       EventKind = "plan_update"
 	EventPlanProposal     EventKind = "plan_proposal"
 	EventSubagentUpdate   EventKind = "subagent_update"
+	EventBackgroundUpdate EventKind = "background_update"
+	EventAgentRecovery    EventKind = "agent_recovery"
 	EventPromptSuggestion EventKind = "prompt_suggestion"
 	EventUserInjected     EventKind = "user_injected"
 	EventUsage            EventKind = "usage"
@@ -156,6 +168,8 @@ type Event struct {
 	// ToolStart / ToolDone
 	blocked           *CommandContext
 	toolKind          string
+	toolOutcome       string // explicit cancellation or a tool left unfinished by ACP
+	outputSet         bool   // provider supplied an output snapshot, including an empty one
 	permissionHandled bool   // the provider already sent a permission request
 	ToolCallID        string `json:"tool_call_id,omitempty"`
 	ToolName          string `json:"tool_name,omitempty"`
@@ -171,9 +185,10 @@ type Event struct {
 	DeletedLines      int    `json:"deleted_lines,omitempty"`
 
 	// PlanUpdate / PlanProposal
-	PlanSteps    []PlanStep    `json:"plan_steps,omitempty"`
-	PlanProposal *PlanProposal `json:"plan_proposal,omitempty"`
-	Subagent     *SubagentRun  `json:"subagent,omitempty"`
+	PlanSteps       []PlanStep       `json:"plan_steps,omitempty"`
+	PlanProposal    *PlanProposal    `json:"plan_proposal,omitempty"`
+	Subagent        *SubagentRun     `json:"subagent,omitempty"`
+	BackgroundTasks []BackgroundTask `json:"-"`
 
 	// Usage & Context Window
 	InputTokens     int     `json:"input_tokens,omitempty"`
@@ -251,26 +266,31 @@ type CLIStatus struct {
 type ToolCallBlock struct {
 	// Only live turns may offer recovery. Restored logs stay read-only.
 	BlockedCommand *CommandContext `json:"-"`
+	LiveOutput     string          `json:"-"` // latest provider snapshot, never a launch acknowledgement
 
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	DisplayVerb  string `json:"display_verb"`
-	Target       string `json:"target,omitempty"`
-	InputJSON    string `json:"input_json,omitempty"`
-	Output       string `json:"output,omitempty"`
-	ReadOnly     bool   `json:"read_only,omitempty"`
-	Running      bool   `json:"running,omitempty"`
-	IsError      bool   `json:"is_error,omitempty"`
-	DurationMs   int64  `json:"duration_ms,omitempty"`
-	FilePath     string `json:"file_path,omitempty"`
-	AddedLines   int    `json:"added_lines,omitempty"`
-	DeletedLines int    `json:"deleted_lines,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	ToolKind         string `json:"tool_kind,omitempty"` // ACP may supply a human title instead of a tool name
+	DisplayVerb      string `json:"display_verb"`
+	Target           string `json:"target,omitempty"`
+	InputJSON        string `json:"input_json,omitempty"`
+	Output           string `json:"output,omitempty"`
+	ReadOnly         bool   `json:"read_only,omitempty"`
+	Running          bool   `json:"running,omitempty"`
+	Outcome          string `json:"outcome,omitempty"` // terminal tool result, absent in legacy histories
+	BackgroundStatus string `json:"background_status,omitempty"`
+	IsError          bool   `json:"is_error,omitempty"`
+	DurationMs       int64  `json:"duration_ms,omitempty"`
+	FilePath         string `json:"file_path,omitempty"`
+	AddedLines       int    `json:"added_lines,omitempty"`
+	DeletedLines     int    `json:"deleted_lines,omitempty"`
 }
 
 // ContentBlock represents one ordered segment of an assistant turn (thinking,
 // tool call, or Markdown prose) so UI renders interleaved steps faithfully.
 type ContentBlock struct {
 	textBlock int            // turn-local, never serialized
+	StartedAt time.Time      `json:"-"`    // measure active work only, never restart timers on history
 	Type      string         `json:"type"` // "thinking", "tool", "text"
 	Text      string         `json:"text,omitempty"`
 	Duration  int64          `json:"duration_ms,omitempty"` // for thinking block
@@ -279,6 +299,7 @@ type ContentBlock struct {
 
 // Message is one user or assistant message in a persisted AI conversation.
 type Message struct {
+	RecoveryReason   string              `json:"recovery_reason,omitempty"`
 	ID               string              `json:"id"`
 	Role             string              `json:"role"` // "user" or "assistant"
 	Text             string              `json:"text,omitempty"`
@@ -287,6 +308,7 @@ type Message struct {
 	Blocks           []ContentBlock      `json:"blocks,omitempty"`        // ordered assistant blocks
 	PlanSteps        []PlanStep          `json:"plan_steps,omitempty"`
 	Subagents        []SubagentRun       `json:"subagents,omitempty"`
+	BackgroundTasks  []BackgroundTask    `json:"-"`
 	Error            string              `json:"error,omitempty"`
 	Done             bool                `json:"done,omitempty"`
 	CreatedAt        time.Time           `json:"created_at"`

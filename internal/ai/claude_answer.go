@@ -40,6 +40,7 @@ func (p *claudeStreamParser) streamText(index int, delta string) {
 		a.partial[index] = b
 	}
 	if delta != "" && !b.complete {
+		p.background.resume()
 		b.text.WriteString(delta)
 		p.publishText(b, delta)
 	}

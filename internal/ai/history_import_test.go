@@ -181,3 +181,27 @@ func TestScanAndImportProjectHistoryClaudeAndCodex(t *testing.T) {
 		t.Fatalf("expected 2 sessions marked AlreadyImported on rescan, got %d (%+v)", importedMarked, rescan)
 	}
 }
+
+func TestImportedClaudeEditNeedsReceipt(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "test.jsonl")
+	lines := []string{
+		`{"type":"user","message":{"role":"user","content":"Update two files"}}`,
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"edit1","name":"Edit","input":{"file_path":"one.go"}},{"type":"tool_use","id":"edit2","name":"Edit","input":{"file_path":"two.go"}}]}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"edit1","content":"applied"}]}}`,
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := loadClaudeExternalSession(ExternalSession{FilePath: path, WorkspaceRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Messages) != 2 || len(s.Messages[1].Blocks) != 2 {
+		t.Fatal("missing imported tool blocks")
+	}
+	blocks := s.Messages[1].Blocks
+	if blocks[0].Tool.Outcome != "done" || blocks[1].Tool.Outcome != "" {
+		t.Fatal("only a matching tool result confirms a write")
+	}
+}

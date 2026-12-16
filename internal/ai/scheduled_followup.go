@@ -149,11 +149,7 @@ func (m *Manager) ContinueScheduledRun(src Session, run ScheduledRun, opts Sched
 	cp.Pinned = false
 	for i := range cp.Messages {
 		cp.Messages[i].Done = true
-		for j := range cp.Messages[i].Blocks {
-			if tb := cp.Messages[i].Blocks[j].Tool; tb != nil {
-				tb.Running = false
-			}
-		}
+		cp.Messages[i].finishTools("interrupted")
 	}
 
 	title := strings.TrimSpace(run.TaskName)

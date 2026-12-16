@@ -1007,18 +1007,14 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			m.mu.Lock()
 			if curAsstIdx < len(session.Messages) {
 				session.Messages[curAsstIdx].Done = true
-				session.Messages[curAsstIdx].finishProgress(ctx.Err() != nil, turnErr != nil || session.Messages[curAsstIdx].Error != "")
+				failed := turnErr != nil || session.Messages[curAsstIdx].Error != ""
+				session.Messages[curAsstIdx].finishProgress(ctx.Err() != nil, failed && !errors.Is(turnErr, errClaudeBackgroundDisconnected))
 				if curAsstIdx == len(session.Messages)-1 {
 					session.PlanSteps = slices.Clone(session.Messages[curAsstIdx].PlanSteps)
 				}
 				if finished == nil && turnErr == nil && ctx.Err() == nil && session.Messages[curAsstIdx].Error == "" {
 					session.Messages[curAsstIdx].captureScheduleProposal(req, backendID)
 					session.Messages[curAsstIdx].capturePlanProposal(req)
-				}
-				for bi := range session.Messages[curAsstIdx].Blocks {
-					if tb := session.Messages[curAsstIdx].Blocks[bi].Tool; tb != nil {
-						tb.Running = false
-					}
 				}
 			}
 			session.UpdatedAt = time.Now()
@@ -1128,9 +1124,10 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 			msg.Blocks[n-1].Duration = time.Since(rt.thinkStart).Milliseconds()
 		} else {
 			msg.Blocks = append(msg.Blocks, ContentBlock{
-				Type:     "thinking",
-				Text:     ev.Text,
-				Duration: time.Since(rt.thinkStart).Milliseconds(),
+				Type:      "thinking",
+				StartedAt: rt.thinkStart,
+				Text:      ev.Text,
+				Duration:  time.Since(rt.thinkStart).Milliseconds(),
 			})
 		}
 
@@ -1141,10 +1138,12 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 	case EventToolStart:
 		rt.thinkStart = time.Time{}
 		msg.Blocks = append(msg.Blocks, ContentBlock{
-			Type: "tool",
+			Type:      "tool",
+			StartedAt: time.Now(),
 			Tool: &ToolCallBlock{
 				ID:          ev.ToolCallID,
 				Name:        ev.ToolName,
+				ToolKind:    ev.toolKind,
 				DisplayVerb: ev.DisplayVerb,
 				Target:      ev.Target,
 				InputJSON:   ev.InputJSON,
@@ -1154,18 +1153,42 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 			},
 		})
 
-	case EventToolDone:
+	case EventToolProgress, EventToolDone:
 		for i := len(msg.Blocks) - 1; i >= 0; i-- {
 			if msg.Blocks[i].Type == "tool" && msg.Blocks[i].Tool != nil && msg.Blocks[i].Tool.ID == ev.ToolCallID {
 				t := msg.Blocks[i].Tool
-				t.Running = false
-				t.Output = ev.Output
-				t.BlockedCommand = ev.blocked
+				if ev.Kind == EventToolProgress && !t.Running {
+					break
+				}
 				if ev.InputJSON != "" {
 					t.InputJSON = ev.InputJSON
 				}
-				t.IsError = ev.IsError
+				if ev.toolKind != "" {
+					t.ToolKind = ev.toolKind
+				}
+				if ev.Kind == EventToolProgress {
+					if ev.outputSet || ev.Output != "" {
+						t.LiveOutput = ev.Output
+					}
+					break
+				}
 				t.DurationMs = ev.DurationMs
+				// A fast job's terminal notification can precede its tool's
+				// launch acknowledgement. Keep the terminal details in history.
+				if t.BackgroundStatus != "" && !ev.IsError {
+					if t.BackgroundStatus == "in_progress" {
+						t.Output = ev.Output
+					}
+					break
+				}
+				t.Output = ev.Output
+				// A status-only completion follows the last ACP output snapshot.
+				// Keep that output visible without treating the call as still live.
+				if !ev.outputSet && t.Output == "" {
+					t.Output = t.LiveOutput
+				}
+				t.finish(ev.toolOutcome, ev.IsError)
+				t.BlockedCommand = ev.blocked
 				if ev.AddedLines > 0 || ev.DeletedLines > 0 {
 					t.AddedLines = ev.AddedLines
 					t.DeletedLines = ev.DeletedLines
@@ -1214,6 +1237,14 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 			msg.updateSubagent(*ev.Subagent)
 		}
 
+	case EventBackgroundUpdate:
+		msg.updateBackgroundTasks(ev.BackgroundTasks)
+
+	case EventAgentRecovery:
+		msg.RecoveryReason = ev.Text
+		msg.finishJobs("interrupted")
+		rt.SuggestedPrompt = ""
+
 	case EventPromptSuggestion:
 		rt.SuggestedPrompt = strings.TrimSpace(ev.Text)
 
@@ -1223,11 +1254,7 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		// in exact chronological order, and open a fresh continuing assistant bubble.
 		rt.thinkStart = time.Time{}
 		msg.Done = true
-		for bi := range msg.Blocks {
-			if tb := msg.Blocks[bi].Tool; tb != nil {
-				tb.Running = false
-			}
-		}
+		msg.finishTools("interrupted")
 		now := time.Now()
 		seq := queuedPromptSeq.Add(1)
 		// Steering splits the transcript, not the turn. Move the live
@@ -1588,6 +1615,7 @@ func cloneMessages(src []Message) []Message {
 		mc := msg
 		mc.PlanSteps = slices.Clone(msg.PlanSteps)
 		mc.Subagents = slices.Clone(msg.Subagents)
+		mc.BackgroundTasks = slices.Clone(msg.BackgroundTasks)
 		if msg.ScheduleProposal != nil {
 			proposal := *msg.ScheduleProposal
 			mc.ScheduleProposal = &proposal

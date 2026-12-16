@@ -85,9 +85,7 @@ type aiUIState struct {
 	projectRulesCache    []string
 	projectRulesRoot     string
 	clipboardImageReader func() ([]byte, string, error) // optional test override
-	expandedReadGrps     map[string]bool
-	expandedTools        map[string]bool
-	expandedThink        map[string]bool
+	expandedActivities   map[string]bool
 
 	// Conversation List Popover
 	sessionsScope   int // 0=当前工作区, 1=全部项目
@@ -171,9 +169,7 @@ func (a *App) initAI() {
 	if a.ai.width < aiSidebarMinW || a.ai.width > aiSidebarMaxW {
 		a.ai.width = aiSidebarDefaultW
 	}
-	a.ai.expandedReadGrps = make(map[string]bool)
-	a.ai.expandedTools = make(map[string]bool)
-	a.ai.expandedThink = make(map[string]bool)
+	a.ai.expandedActivities = make(map[string]bool)
 	a.ai.fetchedModelsByID = make(map[string][]string)
 	a.ai.acpProbing = make(map[string]bool)
 	a.ai.editingPresetIdx = -1
@@ -251,6 +247,7 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.ai.attachments = nil
 	a.ai.popover = ""
 	a.ai.progressExpanded = nil
+	clear(a.ai.expandedActivities)
 	a.ai.planExpanded = nil
 	a.ai.stickyPlanExpanded = false
 	a.ai.questionCustomInput = ""
@@ -658,6 +655,7 @@ func (a *App) selectAIConversation(id string) {
 	a.ai.contextLoad = nil
 	a.ai.focusComposerEnd = false
 	a.ai.progressExpanded = nil
+	clear(a.ai.expandedActivities)
 	a.ai.planExpanded = nil
 	a.ai.stickyPlanExpanded = false
 	if old != "" && id != "" && (a.ai.input != "" || len(a.ai.attachments) > 0) {
@@ -2011,6 +2009,9 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 	}
 	if a.ai.mdThemeSig != sig {
 		a.ai.mdOpts.Theme = buildMarkdownTheme(p, chatFS)
+		a.ai.mdOpts.Theme.InlineCodeSize = .94
+		a.ai.mdOpts.Theme.CodeBackground = p.GroupBg.Mix(p.Text, .055)
+		a.ai.mdOpts.Theme.BlockSpacing = .9
 		a.enableMermaid(a.ai.mdOpts, p)
 		a.ai.mdThemeSig = sig
 	}
@@ -2107,17 +2108,21 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 				a.aiPendingQuestionCard(c, p, pendingQ)
 			}
 
-			// 5. Sticky Live Task Progress Bar (Claude Code style: pinned above composer while running!)
+			// Live activity stays visible even when the transcript is scrolled up.
 			if running {
 				liveSteps := sess.PlanSteps
-				if len(liveSteps) == 0 && len(sess.Messages) > 0 {
-					last := sess.Messages[len(sess.Messages)-1]
-					if last.Role == "assistant" {
+				var last ai.Message
+				if n := len(sess.Messages); n > 0 && sess.Messages[n-1].Role == "assistant" {
+					last = sess.Messages[n-1]
+					if len(liveSteps) == 0 {
 						liveSteps = last.PlanSteps
 					}
 				}
 				if len(liveSteps) > 0 {
 					a.aiStickyLivePlanBar(c, p, liveSteps)
+				}
+				if len(last.BackgroundTasks) > 0 || (last.RecoveryReason != "" || len(liveSteps) == 0) && pending == nil && pendingQ == nil {
+					a.aiTurnActivity(c, p, last)
 				}
 			}
 
@@ -2432,7 +2437,7 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 
 	ui.Box(c.Key(key + "-wrap")).Grow(1).FillWidth().MinHeight(0).Children(func() {
 		ui.Scroll(c.Key(key)).Fill().TrackScroll(&state.scroll).Children(func() {
-			ui.Column(c.Key(key+"-content")).FillWidth().Padding(10, 10, 14, 10).Gap(10).Selectable().Children(func() {
+			ui.Column(c.Key(key+"-content")).FillWidth().Padding(16, 16, 18, 16).Gap(16).Selectable().Children(func() {
 				if len(sess.Messages) == 0 {
 					a.aiEmptyLaunchpad(c, p, sess)
 					return
@@ -2560,24 +2565,28 @@ func (a *App) aiEmptyLaunchpad(c *ui.Context, p theme.Palette, sess ai.Session) 
 
 func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, idx int) {
 	chatFS := a.aiChatFontSize()
-	ui.Column(c.Key(fmt.Sprintf("ai-user-%s-%d", msg.ID, idx))).FillWidth().Padding(8, 10).Gap(5).
-		Radius(theme.RadiusTab).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
-		if len(msg.Attachments) > 0 {
-			ui.Row(c).FillWidth().Wrap().Gap(4).Unselectable().Children(func() {
-				for aiIdx, att := range msg.Attachments {
-					if att.Kind == "image" {
-						a.chatImageTile(c, p, fmt.Sprintf("sent-image-%d", aiIdx), att, false)
-						continue
+	ui.Column(c.Key(fmt.Sprintf("ai-user-%s-%d", msg.ID, idx))).FillWidth().AlignItems(ui.End).Gap(2).Children(func() {
+		ui.Column(c.Key("bubble")).MaxWidthPercent(88).MinWidth(0).Padding(10, 14).Gap(6).
+			Radius(13).Background(p.GroupBg.Mix(p.Text, .035)).Children(func() {
+			if len(msg.Attachments) > 0 {
+				ui.Row(c).FillWidth().Wrap().Gap(4).Unselectable().Children(func() {
+					for aiIdx, att := range msg.Attachments {
+						if att.Kind == "image" {
+							a.chatImageTile(c, p, fmt.Sprintf("sent-image-%d", aiIdx), att, false)
+							continue
+						}
+						ui.Row(c.Key(fmt.Sprintf("um-att-%d", aiIdx))).Height(18).MaxWidthPercent(100).Padding(0, 6).Gap(3).AlignItems(ui.Center).
+							Radius(4).Background(p.AIViolet.Alpha(0.12)).Children(func() {
+							ui.Text(c, "@"+a.fileAttachmentLabel(att)).FontSize(10).TextColor(p.AIViolet).
+								SingleLine().Ellipsis("…").MinWidth(0).MaxWidth(232).Tooltip(att.Path)
+						})
 					}
-					ui.Row(c.Key(fmt.Sprintf("um-att-%d", aiIdx))).Height(18).Padding(0, 6).Gap(3).AlignItems(ui.Center).
-						Radius(4).Background(p.AIViolet.Alpha(0.12)).Children(func() {
-						ui.Text(c, "@"+a.fileAttachmentLabel(att)).FontSize(10).TextColor(p.AIViolet).
-							SingleLine().Ellipsis("…").MaxWidth(232).Tooltip(att.Path)
-					})
-				}
-			})
-		}
-		ui.Text(c, msg.Text).FontSize(chatFS).TextColor(p.Text).Wrap()
+				})
+			}
+			if msg.Text != "" {
+				ui.Text(c, msg.Text).FontSize(chatFS).LineHeight(1.5).TextColor(p.Text).Wrap()
+			}
+		})
 
 		// Footer actions: one-click Copy + Pre-Turn Checkpoint Restore ("↺ 回到此处")
 		hasCopy := strings.TrimSpace(msg.Text) != ""
@@ -2614,45 +2623,8 @@ func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 	})
 }
 
-type aiDisplaySegment struct {
-	kind      string // "thinking", "text", "read_group", "tool"
-	blockIdx  int
-	block     ai.ContentBlock
-	readTools []*ai.ToolCallBlock
-	groupKey  string
-}
-
-func groupAssistantBlocks(msgID string, blocks []ai.ContentBlock) []aiDisplaySegment {
-	var segs []aiDisplaySegment
-	for i := 0; i < len(blocks); i++ {
-		blk := blocks[i]
-		if blk.Type == "tool" && blk.Tool != nil && blk.Tool.ReadOnly {
-			start := i
-			var group []*ai.ToolCallBlock
-			for i < len(blocks) && blocks[i].Type == "tool" && blocks[i].Tool != nil && blocks[i].Tool.ReadOnly {
-				group = append(group, blocks[i].Tool)
-				i++
-			}
-			i--
-			segs = append(segs, aiDisplaySegment{
-				kind:      "read_group",
-				blockIdx:  start,
-				readTools: group,
-				groupKey:  fmt.Sprintf("%s-rg-%d", msgID, start),
-			})
-			continue
-		}
-		segs = append(segs, aiDisplaySegment{
-			kind:     blk.Type,
-			blockIdx: i,
-			block:    blk,
-		})
-	}
-	return segs
-}
-
 func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Session, msg ai.Message, msgIdx int, sessRunning, isStreaming bool, mdOpts *markdown.Options) {
-	ui.Column(c.Key(fmt.Sprintf("ai-asst-%s-%d", msg.ID, msgIdx))).FillWidth().Gap(6).Children(func() {
+	ui.Column(c.Key(fmt.Sprintf("ai-asst-%s-%d", msg.ID, msgIdx))).FillWidth().Gap(14).Children(func() {
 		progress := len(msg.PlanSteps) > 0 || len(msg.Subagents) > 0
 		hasPlanCard := msg.PlanProposal != nil && strings.TrimSpace(msg.PlanProposal.Content) != ""
 		suppressPromotedText := hasPlanCard && msg.PlanProposal.Source == ai.PlanSourceModePlan
@@ -2663,20 +2635,27 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 		if len(msg.PlanSteps) > 0 || hasPlanCard {
 			blocks = visibleProgressBlocks(blocks, len(msg.PlanSteps) > 0, hasPlanCard)
 		}
-		segs := groupAssistantBlocks(msg.ID, blocks)
-		if progress && !isStreaming {
-			a.agentProgressCard(c, p, msg, false)
+		segs := groupAssistantBlocks(blocks)
+		// Keep a live checklist next to the work it describes, above the
+		// final activity. Historical plans remain collapsed at the start.
+		planAt := 0
+		if isStreaming {
+			planAt = len(segs)
+			if planAt > 0 && (segs[planAt-1].kind == "tool" || segs[planAt-1].kind == "thinking") {
+				planAt--
+			}
 		}
-		for _, seg := range segs {
+		for i, seg := range segs {
+			if progress && i == planAt {
+				a.agentProgressCard(c, p, msg, isStreaming)
+			}
 			switch seg.kind {
 			case "thinking":
-				a.aiThinkingAccordion(c, p, fmt.Sprintf("%s-th-%d", msg.ID, seg.blockIdx), seg.block, isStreaming && !msg.Done && seg.blockIdx == len(blocks)-1)
-			case "read_group":
-				a.aiReadOnlyToolGroup(c, p, seg.groupKey, seg.readTools)
+				key := fmt.Sprintf("%s-%s-%d-th-%d", sess.ID, msg.ID, msgIdx, seg.blockIdx)
+				a.aiThinkingAccordion(c, p, key, seg.block, isStreaming && !msg.Done && i == len(segs)-1)
 			case "tool":
-				if seg.block.Tool != nil {
-					a.aiSideEffectToolCard(c, p, fmt.Sprintf("%s-tl-%d", msg.ID, seg.blockIdx), seg.block.Tool)
-				}
+				key := fmt.Sprintf("%s-%s-%d-tl-%s", sess.ID, msg.ID, msgIdx, activityToolKey(seg.tools[0].Tool, seg.blockIdx))
+				a.aiToolActivity(c, p, key, seg.tools, isStreaming && !msg.Done)
 			case "text":
 				if suppressPromotedText {
 					continue
@@ -2684,7 +2663,7 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 				if strings.TrimSpace(seg.block.Text) != "" {
 					blkKey := fmt.Sprintf("ai-md-%s-%d", msg.ID, seg.blockIdx)
 					// Same tree slot for Stream -> View transition per MyGo docs!
-					if msg.Done {
+					if msg.Done || i < len(segs)-1 {
 						markdown.View(c.Key(blkKey), seg.block.Text, mdOpts).FillWidth()
 					} else {
 						markdown.Stream(c.Key(blkKey), seg.block.Text, mdOpts).FillWidth()
@@ -2696,13 +2675,13 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 		if hasPlanCard {
 			a.aiPlanProposalCard(c, p, sess, msg, sessRunning, mdOpts)
 		}
-		if progress && isStreaming {
-			a.agentProgressCard(c, p, msg, true)
+		if progress && planAt == len(segs) {
+			a.agentProgressCard(c, p, msg, isStreaming)
 		}
-		if isStreaming && !progress && !hasPlanCard && len(blocks) == 0 && msg.Error == "" {
+		if isStreaming && !progress && !hasPlanCard && len(segs) == 0 && msg.Error == "" {
 			ui.Row(c.Key("ai-thinking-init")).Gap(6).AlignItems(ui.Center).Padding(2, 2).Unselectable().Children(func() {
-				loading.Arc(c, loading.Options{Size: 12, Color: p.AIViolet})
-				ui.Text(c, a.tr("正在思考并连接工具…", "Thinking…")).FontSize(11.5).TextColor(p.TextMuted)
+				activityDots(c, p)
+				ui.Text(c, a.tr("正在思考并连接工具…", "Thinking…")).FontSize(a.aiChatFontSize()).TextColor(p.TextMuted)
 			})
 		}
 
@@ -2726,176 +2705,15 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 						a.tr("复制整条回复 (Markdown)", "Copy full reply (Markdown)"),
 						a.tr("已复制 AI 回复", "Copied AI reply"),
 					)
+					if !sessRunning && msgIdx == len(sess.Messages)-1 && msg.Error == "" && a.ai.popover != "schedules" {
+						ui.Text(c, a.tr("本轮已结束", "Turn ended")).FontSize(10.5).TextColor(p.TextDim).
+							Tooltip(a.tr("当前对话没有正在跟踪的任务。", "No tasks are being tracked in this conversation."))
+					}
+					if msg.RecoveryReason != "" && !isStreaming {
+						ui.Text(c, a.tr("已尝试恢复 1 次", "Recovery attempted once")).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Tooltip(msg.RecoveryReason)
+					}
 				})
 			}
-		}
-	})
-}
-
-func (a *App) aiThinkingAccordion(c *ui.Context, p theme.Palette, key string, blk ai.ContentBlock, active bool) {
-	expanded := a.ai.expandedThink[key]
-	thinkFS := max(float32(10), a.aiChatFontSize()-1.5)
-	ui.Column(c.Key("th-wrap-" + key)).FillWidth().Gap(4).Children(func() {
-		hdr := ui.Row(c.Key("th-hdr-"+key)).FillWidth().Height(22).Padding(0, 6).Gap(5).
-			AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer).Unselectable()
-		if hdr.Hovered() {
-			hdr.Background(p.Hover)
-		}
-		hdr.Children(func() {
-			if active {
-				loading.Arc(c, loading.Options{Size: 10, Color: p.AIViolet})
-			} else {
-				ic := theme.IconChevR
-				if expanded {
-					ic = theme.IconChevD
-				}
-				theme.DrawIcon(c, ic, 9, p.TextDim)
-			}
-			durLabel := a.tr("思考过程", "Thinking")
-			if blk.Duration > 0 {
-				durLabel = fmt.Sprintf(a.tr("思考过程 · %.1fs", "Thought for %.1fs"), float64(blk.Duration)/1000.0)
-			}
-			ui.Text(c, durLabel).FontSize(11).TextColor(p.TextDim).SingleLine()
-		})
-		if hdr.Clicked() {
-			a.ai.expandedThink[key] = !expanded
-		}
-		if expanded {
-			ui.Box(c).FillWidth().Padding(6, 8).Radius(theme.RadiusRow).Background(p.GroupBg.Alpha(0.7)).
-				BorderWidth(0, 0, 0, 2).BorderColor(p.AIViolet.Alpha(0.45)).Children(func() {
-				ui.Text(c, blk.Text).FontSize(thinkFS).TextColor(p.TextMuted).Wrap()
-			})
-		}
-	})
-}
-
-// aiReadOnlyToolGroup collapses consecutive read-only tool calls into ONE
-// clean line ("探索了 4 个文件 · 2 次搜索 ▸") per Reviewer #6.
-func (a *App) aiReadOnlyToolGroup(c *ui.Context, p theme.Palette, key string, tools []*ai.ToolCallBlock) {
-	expanded := a.ai.expandedReadGrps[key]
-	anyRunning := false
-	for _, t := range tools {
-		if t.Running {
-			anyRunning = true
-			break
-		}
-	}
-	summary := ai.SummarizeReadOnlyTools(tools)
-	ui.Column(c.Key("rg-wrap-" + key)).FillWidth().Gap(3).Unselectable().Children(func() {
-		row := ui.Row(c.Key("rg-row-"+key)).FillWidth().Height(24).Padding(0, 7).Gap(6).
-			AlignItems(ui.Center).Radius(theme.RadiusRow).Background(p.GroupBg.Alpha(0.55)).Cursor(ui.CursorPointer)
-		if row.Hovered() {
-			row.Background(p.Hover)
-		}
-		row.Children(func() {
-			if anyRunning {
-				loading.Arc(c, loading.Options{Size: 10, Color: p.AIViolet})
-			} else {
-				theme.DrawIcon(c, theme.IconSearch, 10.5, p.TextMuted)
-			}
-			ui.Text(c, summary).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			ic := theme.IconChevR
-			if expanded {
-				ic = theme.IconChevD
-			}
-			theme.DrawIcon(c, ic, 9, p.TextDim)
-		})
-		if row.Clicked() {
-			a.ai.expandedReadGrps[key] = !expanded
-		}
-		if expanded {
-			ui.Column(c).FillWidth().Padding(2, 4, 2, 14).Gap(2).Children(func() {
-				for ti, t := range tools {
-					item := ui.Row(c.Key(fmt.Sprintf("rg-it-%s-%d", key, ti))).FillWidth().Height(20).Padding(0, 5).Gap(6).
-						AlignItems(ui.Center).Radius(4)
-					if !a.foreignSchedulePreview() && t.FilePath != "" {
-						item.Cursor(ui.CursorPointer)
-						if item.Hovered() {
-							item.Background(p.Hover)
-						}
-					}
-					item.Children(func() {
-						dot := p.Success
-						if t.IsError {
-							dot = p.Error
-						} else if t.Running {
-							dot = p.AIViolet
-						}
-						ui.Box(c).Width(5).Height(5).Radius(2.5).Background(dot).Shrink(0)
-						ui.Text(c, t.DisplayVerb).FontSize(10.5).TextColor(p.TextMuted).Shrink(0)
-						ui.Text(c, t.Target).FontSize(10.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-					})
-					if !a.foreignSchedulePreview() && t.FilePath != "" && item.Clicked() {
-						a.openAIFileLink(t.FilePath)
-					}
-				}
-			})
-		}
-	})
-}
-
-func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t *ai.ToolCallBlock) {
-	expanded := a.ai.expandedTools[key]
-	outFS := max(float32(10), a.aiChatFontSize()-2)
-	ui.Column(c.Key("tl-card-" + key)).FillWidth().Radius(theme.RadiusRow).Background(p.GroupBg).
-		BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
-		hdr := ui.Row(c.Key("tl-hdr-"+key)).FillWidth().Height(28).Padding(0, 8).Gap(6).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
-		if hdr.Hovered() {
-			hdr.Background(p.Hover)
-		}
-		jumpClicked := false
-		hdr.Children(func() {
-			if t.Running {
-				loading.Arc(c, loading.Options{Size: 11, Color: p.AIViolet})
-			} else if t.IsError {
-				theme.DrawIcon(c, theme.IconErrorCircle, 11, p.Error)
-			} else {
-				theme.DrawIcon(c, theme.IconCheck, 11, p.Success)
-			}
-			ui.Text(c, t.DisplayVerb).FontSize(11).Bold().TextColor(p.Text).Shrink(0)
-			target := t.Target
-			if target == "" {
-				target = t.Name
-			}
-			ui.Text(c, target).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-
-			if t.AddedLines > 0 {
-				ui.Textf(c, "+%d", t.AddedLines).FontSize(10.5).Bold().TextColor(p.GitAdd).Shrink(0)
-			}
-			if t.DeletedLines > 0 {
-				ui.Textf(c, "-%d", t.DeletedLines).FontSize(10.5).Bold().TextColor(p.GitDel).Shrink(0)
-			}
-			if !a.foreignSchedulePreview() && t.FilePath != "" && !t.Running {
-				jump := ui.Row(c.Key("tl-jump-"+key)).Height(18).Padding(0, 5).AlignItems(ui.Center).
-					Radius(4).Background(p.AIViolet.Alpha(0.14)).Cursor(ui.CursorPointer)
-				if jump.Hovered() {
-					jump.Background(p.AIViolet.Alpha(0.24))
-				}
-				jump.Children(func() {
-					ui.Text(c, "Diff").FontSize(10).Bold().TextColor(p.AIViolet).SingleLine()
-				})
-				if jump.Clicked() {
-					jumpClicked = true
-					a.openAIFileLink(t.FilePath)
-				}
-			}
-		})
-		if !jumpClicked && hdr.Clicked() {
-			a.ai.expandedTools[key] = !expanded
-		}
-		if expanded && (t.Output != "" || t.InputJSON != "") {
-			out := strings.TrimSpace(t.Output)
-			if out == "" {
-				out = strings.TrimSpace(t.InputJSON)
-			}
-			if r := []rune(out); len(r) > 1200 {
-				out = string(r[:1200]) + "\n…"
-			}
-			ui.Box(c).FillWidth().Padding(6, 8).Background(p.FrameBg.Alpha(0.6)).
-				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, out).FontSize(outFS).TextColor(p.TextMuted).Wrap()
-			})
 		}
 	})
 }

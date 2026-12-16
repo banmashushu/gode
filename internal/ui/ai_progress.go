@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -96,9 +97,11 @@ func (a *App) progressIcon(c *ui.Context, p theme.Palette, status string, live b
 	ui.Box(c).Width(16).Height(16).Center().Shrink(0).Children(func() {
 		switch status {
 		case "in_progress":
-			loading.Arc(c, loading.Options{Size: 13, Color: p.AIViolet}).Label(a.tr("进行中", "In progress"))
+			loading.Ring(c, loading.Options{Size: 14, Color: p.Text}).Label(a.tr("进行中", "In progress"))
 		case "done":
-			theme.DrawIcon(c, theme.IconCheck, 13, p.Success)
+			ui.Box(c).Size(14, 14).Center().Radius(7).Background(p.TextMuted).Children(func() {
+				theme.DrawIcon(c, theme.IconCheck, 10.5, p.CardBg)
+			})
 		case "failed":
 			theme.DrawIcon(c, theme.IconErrorCircle, 13, p.Error)
 		case "cancelled", "interrupted":
@@ -129,6 +132,25 @@ func (a *App) progressStatus(status string, live bool) string {
 	default:
 		return a.tr("待处理", "Pending")
 	}
+}
+
+// The checklist hides raw plan updates, but the provider may have supplied
+// a short explanation of the steps in its latest update.
+func planIntroduction(blocks []ai.ContentBlock) string {
+	for i := len(blocks) - 1; i >= 0; i-- {
+		t := blocks[i].Tool
+		if t == nil || t.IsError || !ai.IsPlanToolName(t.Name) {
+			continue
+		}
+		var input struct {
+			Explanation string `json:"explanation"`
+		}
+		if json.Unmarshal([]byte(t.InputJSON), &input) == nil {
+			return strings.TrimSpace(input.Explanation)
+		}
+		break
+	}
+	return ""
 }
 
 func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, live bool) {
@@ -196,46 +218,45 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 		}
 	}
 	label := fmt.Sprintf("%s %d/%d", title, done, total)
-	barColor := p.AIViolet
-	if done == total {
-		barColor = p.Success
-	}
+	labelColor := p.Text
 	if issue != "" {
-		barColor = p.Warning
+		labelColor = p.Warning
 	}
-	ui.Column(c.Key("agent-progress-"+key)).FillWidth().Gap(5).Padding(8, 10).
-		Background(p.GroupBg.Alpha(.55)).BorderWidth(1).BorderColor(p.Border).Radius(9).Children(func() {
-		h := ui.Row(c.Key("toggle")).Height(20).FillWidth().Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).
-			Role(ui.RoleButton).Label(label).Unselectable()
+	stepSize := max(float32(10.5), a.aiChatFontSize()-0.5)
+	ui.Column(c.Key("agent-progress-" + key)).FillWidth().Gap(8).Padding(12).
+		BorderWidth(1).BorderColor(p.Border).Radius(12).Children(func() {
+		intro := ""
+		if expanded && len(steps) > 0 {
+			intro = planIntroduction(msg.Blocks)
+		}
+		h := ui.Row(c.Key("toggle")).MinHeight(20).FillWidth().Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+			Role(ui.RoleButton).Label(label).Expanded(expanded).Focusable().Unselectable()
 		h.Children(func() {
-			ui.Text(c, label).FontSize(11).Bold().TextColor(barColor).SingleLine().Shrink(0)
-			if !expanded && current != "" {
-				ui.Text(c, current).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(current)
+			if intro != "" {
+				ui.Text(c, intro).FontSize(stepSize).TextColor(p.Text).Grow(1).MinWidth(0).LineHeight(1.5).Wrap()
 			} else {
-				ui.Box(c).Grow(1)
+				ui.Text(c, label).FontSize(stepSize).TextColor(labelColor).SingleLine().Shrink(0)
+				if !expanded && current != "" {
+					ui.Text(c, current).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(current)
+				} else {
+					ui.Box(c).Grow(1)
+				}
 			}
 			if len(steps) > 0 && len(msg.Subagents) > 0 {
 				theme.DrawIcon(c, theme.IconSubagent, 12, p.TextMuted)
-				ui.Textf(c, a.tr("%d 个子代理", "%d agents"), len(msg.Subagents)).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Shrink(0)
+				ui.Textf(c, a.tr("%d 个子代理", "%d agents"), len(msg.Subagents)).FontSize(10.5).TextColor(p.TextMuted).MinWidth(0).SingleLine().Ellipsis("…")
 			}
-			chev := theme.IconChevR
-			if expanded {
-				chev = theme.IconChevD
-			}
-			theme.DrawIcon(c, chev, 10, p.TextMuted)
+			activityChevron(c, p, expanded)
 		})
 		if h.Clicked() {
 			a.ai.progressExpanded[key] = !expanded
-		}
-		if total > 0 {
-			agentProgressBar(c, p, done, total, barColor)
+			h.ScrollIntoView()
 		}
 		if !expanded {
 			return
 		}
-		stepSize := max(float32(10.5), a.aiChatFontSize()-0.5)
 		for i, s := range steps {
-			ui.Row(c.Key(fmt.Sprintf("step-%d", i))).FillWidth().Gap(7).AlignItems(ui.Center).Unselectable().Children(func() {
+			ui.Row(c.Key(fmt.Sprintf("step-%d", i))).FillWidth().Gap(8).AlignItems(ui.Center).Unselectable().Children(func() {
 				a.progressIcon(c, p, s.Status, live)
 				col := p.TextMuted
 				if s.Status == "in_progress" && live {
@@ -244,7 +265,7 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 					col = p.Error
 				}
 				label := a.progressStatus(s.Status, live)
-				ui.Text(c, s.Title).Grow(1).MinWidth(0).FontSize(stepSize).TextColor(col).Wrap().Tooltip(label)
+				ui.Text(c, s.Title).Grow(1).MinWidth(0).FontSize(stepSize).LineHeight(1.45).TextColor(col).Wrap().Tooltip(label)
 				if s.Status == "failed" || s.Status == "cancelled" || s.Status == "interrupted" || s.Status == "in_progress" && !live {
 					ui.Text(c, label).FontSize(10.5).TextColor(col).SingleLine().Shrink(0)
 				}

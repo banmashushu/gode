@@ -151,7 +151,7 @@ func ClassifyTool(rawName, inputJSON string) ToolMeta {
 	case "ask_user_question", "AskUserQuestion":
 		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "等待用户回答", Target: strArg("header", "question"), ReadOnly: true}
 
-	// --- Side-effect / Mutating tools (dedicated cards in UI!) ---
+	// --- Side-effect / mutating tools ---
 	case "editor_edit", "Edit":
 		return ToolMeta{CanonicalName: canon, Category: "edit", Verb: "编辑缓冲", Target: path, FilePath: path, ReadOnly: false}
 	case "editor_save":
@@ -224,6 +224,47 @@ func ClassifyTool(rawName, inputJSON string) ToolMeta {
 	default:
 		return ToolMeta{CanonicalName: canon, Category: "exec", Verb: canon, Target: pathWithLine, FilePath: path, ReadOnly: false}
 	}
+}
+
+// IsCommand includes ACP's execute kind, even when the tool is named
+// after a human-readable description.
+func (t *ToolCallBlock) IsCommand() bool {
+	return isCommandTool(t.Name, t.ToolKind)
+}
+
+// CommandText returns the exact script, or an argv representation for
+// display only. Never join arguments into a shell script or copy unrelated
+// fields (e.g. env, stdin) as part of the command.
+func (t *ToolCallBlock) CommandText() (text string, shell bool) {
+	if !t.IsCommand() {
+		return "", false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(t.InputJSON), &fields) != nil {
+		return "", false
+	}
+	var raw json.RawMessage
+	for _, key := range commandInputKeys {
+		if v := fields[key]; len(v) > 0 && string(v) != "null" {
+			raw = v
+			break
+		}
+	}
+	for _, key := range []string{"args", "argv"} {
+		if args := fields[key]; len(args) > 0 && string(args) != "null" {
+			if raw == nil {
+				return string(args), false
+			}
+			return `{"command":` + string(raw) + `,"` + key + `":` + string(args) + `}`, false
+		}
+	}
+	if json.Unmarshal(raw, &text) == nil {
+		return text, true
+	}
+	if len(raw) > 0 && raw[0] == '[' {
+		return string(raw), false
+	}
+	return "", false
 }
 
 // SummarizeReadOnlyTools builds the compact 1-line summary for a collapsed group
