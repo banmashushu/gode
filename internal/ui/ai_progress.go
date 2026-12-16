@@ -250,6 +250,7 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 		})
 		if h.Clicked() {
 			a.ai.progressExpanded[key] = !expanded
+			a.pauseAIStreamAutoScroll()
 			h.ScrollIntoView()
 		}
 		if !expanded {
@@ -330,6 +331,8 @@ func (a *App) subagentRow(c *ui.Context, p theme.Palette, key string, r ai.Subag
 	})
 	if row.Clicked() && detail != "" {
 		a.ai.progressExpanded[id] = !open
+		a.pauseAIStreamAutoScroll()
+		row.ScrollIntoView()
 	}
 	if open && detail != "" {
 		ui.Column(c.Key(id+"-details")).FillWidth().Padding(2, 6, 5, 23).Children(func() {

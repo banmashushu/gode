@@ -312,3 +312,107 @@ func TestChatLegacyWriteHasNeutralLabel(t *testing.T) {
 		t.Fatalf("no receipt for legacy edit: %q", got.label)
 	}
 }
+
+func TestChatScrolledActivityToggleStaysAnchored(t *testing.T) {
+	app := chatTestApp(t)
+	s := app.ensureActiveAISession()
+	for i := range 12 {
+		s.Messages = append(s.Messages,
+			ai.Message{ID: fmt.Sprintf("u-%d", i), Role: "user", Text: fmt.Sprintf("第 %d 轮问题", i+1), Done: true},
+			ai.Message{ID: fmt.Sprintf("a-%d", i), Role: "assistant", Done: true, Blocks: []ai.ContentBlock{
+				{Type: "text", Text: strings.Repeat("这是用于撑开滚动高度的一段详细回复内容。\n", 4)},
+			}},
+		)
+	}
+	failed1 := chatCommand("f1", "检查失败步骤 1", "curl nexus", "403 forbidden")
+	failed1.Tool.IsError = true
+	failed2 := chatCommand("f2", "检查失败步骤 2", "curl devops", "403 forbidden")
+	failed2.Tool.IsError = true
+	s.Messages = append(s.Messages,
+		ai.Message{ID: "u-last", Role: "user", Text: "排查一下路由", Done: true},
+		ai.Message{
+			ID:   "a-last",
+			Role: "assistant",
+			Done: true,
+			PlanSteps: []ai.PlanStep{
+				{Title: "核对 Nexus 权限", Status: "done"},
+				{Title: "核对转发路由", Status: "done"},
+			},
+			Blocks: []ai.ContentBlock{
+				failed1,
+				failed2,
+				chatCommand("ok1", "查看配置文件", "cat route.yaml", "ok"),
+				chatCommand("ok2", "核对服务列表", "ls services", "ok"),
+				chatCommand("ok3", "检查日志", "tail app.log", "ok"),
+				{Type: "text", Text: "需求查清了。Nexus 那边我没有 devops 查看权限，但已经确认了转发路由。"},
+			},
+		},
+	)
+
+	tt := ui.NewTester(app.view, 1200, 620)
+	for range 4 {
+		tt.Frame()
+	}
+
+	beforeY := app.ai.aiStreamScroll.scroll.Y
+	beforeMaxY := app.ai.aiStreamScroll.scroll.MaxY
+	if beforeMaxY <= 300 || beforeMaxY-beforeY > 2 {
+		t.Fatalf("expected chat settled at bottom of overflowing stream: Y=%v MaxY=%v", beforeY, beforeMaxY)
+	}
+	if !app.ai.aiStreamScroll.stickyBottom {
+		t.Fatalf("expected stickyBottom=true at bottom before clicking toggle")
+	}
+
+	const summary = "2 项失败 · 共 5 项操作"
+	beforeRect, ok := tt.Find(summary)
+	if !ok {
+		t.Fatalf("missing activity summary %q in %v", summary, tt.Texts())
+	}
+
+	// Expanding the activity summary at the bottom of a long conversation must
+	// keep the summary anchored in view instead of jumping to the top (Y=0).
+	chatClick(t, tt, summary)
+	tt.Frame()
+	afterExpandY := app.ai.aiStreamScroll.scroll.Y
+	if afterExpandY < beforeY-2 || afterExpandY > beforeY+2 {
+		t.Fatalf("expanding activity jumped scroll from %v to %v (MaxY=%v)", beforeY, afterExpandY, app.ai.aiStreamScroll.scroll.MaxY)
+	}
+	if !tt.HasText("检查失败步骤 1") {
+		t.Fatalf("expected expanded tool rows visible; texts=%v", tt.Texts())
+	}
+	if afterRect, ok := tt.Find(summary); !ok || afterRect.Y < beforeRect.Y-2 || afterRect.Y > beforeRect.Y+2 {
+		t.Fatalf("summary moved after expand: before=%+v after=%+v (ok=%v)", beforeRect, afterRect, ok)
+	}
+
+	// Expanding an individual tool row must also stay anchored.
+	chatClick(t, tt, "检查失败步骤 1")
+	tt.Frame()
+	if y := app.ai.aiStreamScroll.scroll.Y; y < beforeY-2 {
+		t.Fatalf("expanding tool row jumped scroll from %v to %v", beforeY, y)
+	}
+
+	// Collapsing back must remain near the bottom instead of jumping to top.
+	chatClick(t, tt, summary)
+	tt.Frame()
+	if y := app.ai.aiStreamScroll.scroll.Y; y < beforeY-2 || y > beforeY+2 {
+		t.Fatalf("collapsing activity jumped scroll from %v to %v", beforeY, y)
+	}
+	if tt.HasText("检查失败步骤 1") {
+		t.Fatalf("expected activity collapsed")
+	}
+
+	// Re-arm stickyBottom at bottom and verify clicking the plan progress toggle
+	// also stays anchored without jumping to top.
+	tt.Frame()
+	if !app.ai.aiStreamScroll.stickyBottom {
+		t.Fatalf("expected stickyBottom re-engaged at bottom after collapse")
+	}
+	chatClick(t, tt, "计划 2/2")
+	tt.Frame()
+	if y := app.ai.aiStreamScroll.scroll.Y; y < beforeY-2 || y > beforeY+2 {
+		t.Fatalf("expanding progress card jumped scroll from %v to %v", beforeY, y)
+	}
+	if !tt.HasText("核对 Nexus 权限") {
+		t.Fatalf("expected plan steps visible after expand")
+	}
+}

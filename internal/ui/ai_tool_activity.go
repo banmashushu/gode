@@ -306,8 +306,10 @@ func (a *App) activityHeader(c *ui.Context, p theme.Palette, key string, s activ
 	if row.Clicked() {
 		open = !open
 		a.ai.expandedActivities[key] = open
-		// Sticky bottom can otherwise scroll past the very first command
-		// in a group taller than the chat viewport.
+		// Disengage sticky-bottom and restore the finite pre-frame Y before
+		// revealing the header so expanding a tall group keeps the clicked
+		// summary anchored instead of scrolling past it or jumping to top.
+		a.pauseAIStreamAutoScroll()
 		row.ScrollIntoView()
 	}
 	fs := max(float32(11), a.aiChatFontSize()-.5)
@@ -398,6 +400,7 @@ func (a *App) toolActivityRow(c *ui.Context, p theme.Palette, key string, t *ai.
 				if row.Clicked() {
 					open = !open
 					a.ai.expandedActivities[key] = open
+					a.pauseAIStreamAutoScroll()
 					row.ScrollIntoView()
 				}
 			}
@@ -426,6 +429,7 @@ func (a *App) toolActivityRow(c *ui.Context, p theme.Palette, key string, t *ai.
 				if link.Clicked() {
 					open = true
 					a.ai.expandedActivities[key] = true
+					a.pauseAIStreamAutoScroll()
 					row.ScrollIntoView()
 				}
 			} else if t.BackgroundStatus != "" || status == "cancelled" || status == "interrupted" {
@@ -550,7 +554,7 @@ func (a *App) toolActivityCode(c *ui.Context, p theme.Palette, key string, code 
 			if code.live {
 				pos := ui.Local(scroller, "scroll", func() ui.ScrollState { return ui.ScrollState{} })
 				if pos.Y >= pos.MaxY {
-					pos.Y = math.MaxFloat32
+					pos.Y = aiScrollBottomSentinel
 				}
 				scroller.TrackScroll(pos)
 			}

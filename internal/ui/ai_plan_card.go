@@ -89,6 +89,8 @@ func (a *App) aiPlanProposalCard(c *ui.Context, p theme.Palette, sess ai.Session
 			})
 			if toggle.Clicked() {
 				a.ai.planExpanded[msg.ID] = !expanded
+				a.pauseAIStreamAutoScroll()
+				toggle.ScrollIntoView()
 			}
 			openBtn := ui.Row(c.Key("ai-plan-open-"+msg.ID)).Height(20).Padding(0, 5).Gap(3).
 				AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer).

@@ -31,6 +31,13 @@ const (
 	aiSidebarMinW     float32 = 300
 	aiSidebarMaxW     float32 = 620
 	aiSmallScreenW    float32 = 1360
+
+	// aiScrollBottomSentinel is a large finite vertical offset used to pin
+	// sticky-bottom scroll containers to post-layout MaxY on the same frame.
+	// Using a finite power-of-two sentinel instead of math.MaxFloat32 avoids
+	// float64 cancellation in MyGo's reveal()/nearest() math (where pos-off
+	// loses pos completely and snaps ScrollIntoView back to Y=0).
+	aiScrollBottomSentinel float32 = 1 << 28
 )
 
 type aiStreamScroll struct {
@@ -38,11 +45,35 @@ type aiStreamScroll struct {
 	lastScrollSess string
 	stickyBottom   bool
 	forceBottom    bool
+	anchorY        float32
+	anchorHold     bool
+	anchorHoldMaxY float32
 }
 
 func (s *aiStreamScroll) pinToBottom() {
 	s.stickyBottom = true
 	s.forceBottom = true
+	s.anchorHold = false
+}
+
+func (a *App) activeAIStreamScroll() *aiStreamScroll {
+	if a.ai.popover == "schedules" && a.ai.schedules.page == "transcript" {
+		return &a.ai.schedules.transcriptScroll
+	}
+	return &a.ai.aiStreamScroll
+}
+
+// pauseAIStreamAutoScroll disengages sticky-bottom auto-scroll and restores
+// scroll.Y from aiScrollBottomSentinel back to the finite pre-frame offset
+// before ScrollIntoView runs during layout, so toggling an in-stream accordion
+// keeps its header anchored under the pointer instead of jumping.
+func (a *App) pauseAIStreamAutoScroll() {
+	state := a.activeAIStreamScroll()
+	state.stickyBottom = false
+	state.forceBottom = false
+	state.scroll.Y = state.anchorY
+	state.anchorHold = true
+	state.anchorHoldMaxY = state.scroll.MaxY
 }
 
 type chatDraft struct {
@@ -2435,25 +2466,38 @@ func shortModelDisplay(models []ai.ModelOption, modelID string) string {
 
 func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Session, running bool) {
 	mdOpts := a.ensureAIMarkdownOptions(c, p)
-	state, key := &a.ai.aiStreamScroll, "ai-chat-scroll"
+	state := a.activeAIStreamScroll()
+	key := "ai-chat-scroll"
 	if a.ai.popover == "schedules" && a.ai.schedules.page == "transcript" {
-		state, key = &a.ai.schedules.transcriptScroll, "ai-scheduled-chat-scroll"
+		key = "ai-scheduled-chat-scroll"
 	}
 
-	// Track sticky-bottom auto-scroll using MyGo's native Y=math.MaxFloat32 clamp,
-	// which pins flush to the exact post-layout bottom on the very same frame with
-	// zero animation lag or 1-frame MaxY drift.
+	// Track sticky-bottom auto-scroll using MyGo's post-layout clamp with a
+	// finite sentinel offset, which pins flush to the exact bottom on the very
+	// same frame without 1-frame MaxY drift or math.MaxFloat32 cancellation.
 	if state.lastScrollSess != sess.ID {
 		state.lastScrollSess = sess.ID
-		state.stickyBottom = true
-		state.forceBottom = true
+		state.pinToBottom()
 	}
 
 	curY := state.scroll.Y
 	curMaxY := state.scroll.MaxY
+	if state.anchorHold {
+		// Same-frame rebuild passes (after a click consumes input) run before
+		// layoutTree updates state.scroll.MaxY. Keep stickyBottom paused until
+		// layout reflects the toggled height or the scroll position changes.
+		if curMaxY != state.anchorHoldMaxY || curY != state.anchorY {
+			state.anchorHold = false
+		}
+	}
+	if !state.anchorHold {
+		state.anchorY = min(max(curY, 0), max(curMaxY, 0))
+	}
 	distFromBottom := curMaxY - curY
-	if !state.forceBottom && curMaxY > 0 {
-		if state.stickyBottom {
+	if !state.forceBottom && !state.anchorHold {
+		if curMaxY <= 0 {
+			state.stickyBottom = true
+		} else if state.stickyBottom {
 			// At the end of the previous frame, stickyBottom pinned Y == MaxY.
 			// Any gap now means the user scrolled upward between frames.
 			if distFromBottom > 12 {
@@ -2464,7 +2508,7 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 		}
 	}
 	if state.stickyBottom {
-		state.scroll.Y = math.MaxFloat32
+		state.scroll.Y = aiScrollBottomSentinel
 		state.forceBottom = false
 	}
 
@@ -2506,7 +2550,7 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 			})
 			if jumpBtn.Clicked() {
 				state.pinToBottom()
-				state.scroll.Y = math.MaxFloat32
+				state.scroll.Y = aiScrollBottomSentinel
 			}
 		}
 	})
