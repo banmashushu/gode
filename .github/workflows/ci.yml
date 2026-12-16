@@ -122,6 +122,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test macOS queue failover and release idempotency
+        run: python3 -B scripts/test_release_macos.py
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

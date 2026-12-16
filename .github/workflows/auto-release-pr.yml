@@ -360,4 +360,5 @@ jobs:
       # so the release workflow selects its tag by this input instead.
       caller: auto-release
     permissions:
+      actions: write  # release.yml dispatches and monitors the macOS-only worker
       contents: write

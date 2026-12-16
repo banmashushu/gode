@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       macos_runner:
-        description: "macOS runner image (fallback if macos-15 arm64 pool is congested)"
+        description: "First macOS image (switch to macos-26 after 3 minutes queued on macos-15)"
         required: false
         default: "macos-15"
         type: choice
@@ -42,7 +42,6 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       commit: ${{ steps.meta.outputs.commit }}
       macos_runner: ${{ steps.meta.outputs.macos_runner }}
-      macos_fallback_runner: ${{ steps.meta.outputs.macos_fallback_runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -108,189 +107,47 @@ jobs:
           [[ "$DEFAULT" == "$VERSION" ]] || die "$TAG builds DefaultVersion $DEFAULT (internal/buildinfo), not $VERSION"
           MACOS_RUNNER="${INPUT_MACOS_RUNNER:-macos-15}"
           case "$MACOS_RUNNER" in
-            macos-15)
-              MACOS_FALLBACK_RUNNER="macos-26" ;;
-            macos-26)
-              MACOS_FALLBACK_RUNNER="macos-15" ;;
-            macos-15-intel)
-              MACOS_FALLBACK_RUNNER="macos-15" ;;
+            macos-15|macos-26|macos-15-intel) ;;
             *)
               die "unsupported macOS runner: $(printf '%q' "$MACOS_RUNNER")" ;;
           esac
-          echo "release: $SOURCE $TAG -> $COMMIT, app version $VERSION (macOS runner: $MACOS_RUNNER, fallback: $MACOS_FALLBACK_RUNNER)"
+          echo "release: $SOURCE $TAG -> $COMMIT, app version $VERSION (macOS runner: $MACOS_RUNNER)"
           {
             echo "tag=$TAG"
             echo "version=$VERSION"
             echo "commit=$COMMIT"
             echo "macos_runner=$MACOS_RUNNER"
-            echo "macos_fallback_runner=$MACOS_FALLBACK_RUNNER"
           } >> "$GITHUB_OUTPUT"
 
+  # A separate workflow run lets us cancel just a queued Mac without
+  # cancelling this release or waiting for an abandoned job in publish.
   build-macos:
-    name: Build macOS (arm64)
+    name: Coordinate macOS build
     needs: resolve
-    runs-on: ${{ needs.resolve.outputs.macos_runner || 'macos-15' }}
-    outputs:
-      started: ${{ steps.runner.outputs.started }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
     concurrency:
       group: release-${{ needs.resolve.outputs.tag }}-macos
       cancel-in-progress: false
-    env:
-      GOTOOLCHAIN: auto
-      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
-      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
-      RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+    outputs:
+      run_id: ${{ steps.worker.outputs.run_id }}
     steps:
-      - name: Mark runner acquired
-        id: runner
-        shell: bash
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.resolve.outputs.commit }}
-          fetch-depth: 0
-          fetch-tags: true
+          persist-credentials: false
+          sparse-checkout: scripts/release_macos.py
+          sparse-checkout-cone-mode: false
 
-      - name: Check release tag
-        shell: bash
-        run: |
-          set -euo pipefail
-          die() { echo "::error::release: $*" >&2; exit 1; }
-          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "not a commit: $(printf '%q' "$RELEASE_COMMIT")"
-          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || die "checked out $(git rev-parse HEAD), not $RELEASE_COMMIT"
-          [[ -z "$(git status --porcelain)" ]] || die "the checkout of $RELEASE_TAG is not clean"
-          TAGGED="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
-          [[ "$TAGGED" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG now names ${TAGGED:-nothing}, not $RELEASE_COMMIT resolved earlier"
-          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version $RELEASE_VERSION"
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Vet & pre-release tests
-        run: |
-          set -euo pipefail
-          go tool mygo vet .
-          if [[ -d internal/ui ]]; then
-            CGO_ENABLED=0 go test -count=1 ./internal/ui/...
-          fi
-          PKGS=()
-          while IFS= read -r pkg; do
-            [[ -n "$pkg" ]] && PKGS+=("$pkg")
-          done < <(go list ./... | grep -Ev '/internal/ui(/|$)')
-          echo "release: pre-release race tests of ${#PKGS[@]} non-ui packages"
-          go test -race -count=1 "${PKGS[@]}"
-          echo "release: pre-release non-race tests of ${#PKGS[@]} non-ui packages"
-          go test -count=1 "${PKGS[@]}"
-
-      - name: Build macOS app & DMG
-        run: python3 scripts/go-macos.py tool mygo build -platform darwin/arm64
-
-      - name: Package macOS artifacts
-        run: |
-          mkdir -p dist
-          VERSION="$RELEASE_VERSION"
-          shopt -s nullglob
-          for dmg in build/darwin-arm64/*.dmg; do
-            cp "$dmg" "dist/gode-${VERSION}-darwin-arm64.dmg"
-            break
-          done
-          ditto -c -k --sequesterRsrc --keepParent \
-            build/darwin-arm64/gode.app \
-            "dist/gode-${VERSION}-darwin-arm64.zip"
-          ls -lh dist/
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-macos
-          path: dist/*
-
-  # Automatic fallback when GitHub's primary macOS arm64 runner pool fails to
-  # acquire a hosted runner (e.g. capacity queue cancellation before step 1).
-  # Gated on outputs.started != 'true' so real test/build failures on the
-  # primary runner are never masked.
-  build-macos-fallback:
-    name: Build macOS (arm64, fallback)
-    needs: [resolve, build-macos]
-    if: >-
-      always() && !cancelled() &&
-      needs.resolve.result == 'success' &&
-      (needs.build-macos.result == 'cancelled' || needs.build-macos.result == 'failure') &&
-      needs.build-macos.outputs.started != 'true'
-    runs-on: ${{ needs.resolve.outputs.macos_fallback_runner || 'macos-26' }}
-    concurrency:
-      group: release-${{ needs.resolve.outputs.tag }}-macos-fallback
-      cancel-in-progress: false
-    env:
-      GOTOOLCHAIN: auto
-      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
-      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
-      RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.commit }}
-          fetch-depth: 0
-          fetch-tags: true
-
-      - name: Check release tag
-        shell: bash
-        run: |
-          set -euo pipefail
-          die() { echo "::error::release: $*" >&2; exit 1; }
-          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "not a commit: $(printf '%q' "$RELEASE_COMMIT")"
-          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || die "checked out $(git rev-parse HEAD), not $RELEASE_COMMIT"
-          [[ -z "$(git status --porcelain)" ]] || die "the checkout of $RELEASE_TAG is not clean"
-          TAGGED="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
-          [[ "$TAGGED" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG now names ${TAGGED:-nothing}, not $RELEASE_COMMIT resolved earlier"
-          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version $RELEASE_VERSION (fallback runner)"
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Vet & pre-release tests
-        run: |
-          set -euo pipefail
-          go tool mygo vet .
-          if [[ -d internal/ui ]]; then
-            CGO_ENABLED=0 go test -count=1 ./internal/ui/...
-          fi
-          PKGS=()
-          while IFS= read -r pkg; do
-            [[ -n "$pkg" ]] && PKGS+=("$pkg")
-          done < <(go list ./... | grep -Ev '/internal/ui(/|$)')
-          echo "release: pre-release race tests of ${#PKGS[@]} non-ui packages"
-          go test -race -count=1 "${PKGS[@]}"
-          echo "release: pre-release non-race tests of ${#PKGS[@]} non-ui packages"
-          go test -count=1 "${PKGS[@]}"
-
-      - name: Build macOS app & DMG
-        run: python3 scripts/go-macos.py tool mygo build -platform darwin/arm64
-
-      - name: Package macOS artifacts
-        run: |
-          mkdir -p dist
-          VERSION="$RELEASE_VERSION"
-          shopt -s nullglob
-          for dmg in build/darwin-arm64/*.dmg; do
-            cp "$dmg" "dist/gode-${VERSION}-darwin-arm64.dmg"
-            break
-          done
-          ditto -c -k --sequesterRsrc --keepParent \
-            build/darwin-arm64/gode.app \
-            "dist/gode-${VERSION}-darwin-arm64.zip"
-          ls -lh dist/
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-macos
-          path: dist/*
+      - name: Select one macOS build
+        id: worker
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+          MACOS_RUNNER: ${{ needs.resolve.outputs.macos_runner }}
+        run: exec python3 -u scripts/release_macos.py
 
   build-linux:
     name: Build Linux (amd64)
@@ -415,15 +272,10 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [resolve, build-macos, build-macos-fallback, build-linux, build-windows]
-    if: >-
-      always() && !cancelled() &&
-      needs.resolve.result == 'success' &&
-      needs.build-linux.result == 'success' &&
-      needs.build-windows.result == 'success' &&
-      (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
+    needs: [resolve, build-macos, build-linux, build-windows]
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     concurrency:
       group: release-${{ needs.resolve.outputs.tag }}-publish
@@ -454,8 +306,22 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          name: dist-linux
           path: artifacts
-          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: artifacts
+
+      # Both Mac workers may complete at the boundary. Only the selected
+      # run is allowed to supply dist-macos, even on a partial re-run.
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.build-macos.outputs.run_id }}
+          name: dist-macos
+          path: artifacts
 
       - name: Generate SHA256SUMS.txt
         run: |
@@ -514,23 +380,36 @@ jobs:
           fi
           die() { echo "::error::release: $*" >&2; exit 1; }
           VIEW_ERR="$(mktemp)"
-          if VIEW="$(gh release view "$RELEASE_TAG" --json isDraft,assets 2>"$VIEW_ERR")"; then
-            WAS_DRAFT="$(VIEW="$VIEW" python3 -c 'import json,os; print("true" if json.loads(os.environ["VIEW"])["isDraft"] else "false")')" \
-              || die "cannot parse the existing release of $RELEASE_TAG"
-            gh release upload "$RELEASE_TAG" artifacts/* --clobber
-            NAMES="$(gh release view "$RELEASE_TAG" --json isDraft,assets 2>"$VIEW_ERR")" \
-              || die "cannot read $RELEASE_TAG back after uploading: $(cat "$VIEW_ERR")"
-            NAMES="$NAMES" python3 - artifacts/* <<'PY' || die "$RELEASE_TAG is missing uploaded artifacts; left as it was"
+          trap 'rm -f "$VIEW_ERR"' EXIT
+          release_state() {
+            VIEW="$1" python3 - artifacts/* <<'PY'
           import json, os, sys
           from pathlib import Path
-          have = {a["name"] for a in json.loads(os.environ["NAMES"])["assets"]}
-          missing = [Path(f).name for f in sys.argv[1:] if Path(f).name not in have]
+          release = json.loads(os.environ["VIEW"])
+          ready = {a["name"] for a in release["assets"] if a["state"] == "uploaded" and a["size"] > 0}
+          missing = [Path(f).name for f in sys.argv[1:] if Path(f).name not in ready]
           if missing:
               print("missing: " + ", ".join(missing), file=sys.stderr)
-          sys.exit(1 if missing else 0)
+              print("incomplete")
+          else:
+              print("draft" if release["isDraft"] else "complete")
           PY
+          }
+          if VIEW="$(gh release view "$RELEASE_TAG" --json isDraft,assets 2>"$VIEW_ERR")"; then
+            # Recheck inside the per-tag publish lock. A queued run can arrive
+            # here after another run has already published this exact release.
+            STATE="$(release_state "$VIEW")" || die "cannot parse the existing release of $RELEASE_TAG"
+            if [[ "$STATE" == complete ]]; then
+              echo "release: $RELEASE_TAG is already published with all assets"
+              exit 0
+            fi
+            gh release upload "$RELEASE_TAG" artifacts/* --clobber
+            VIEW="$(gh release view "$RELEASE_TAG" --json isDraft,assets 2>"$VIEW_ERR")" \
+              || die "cannot read $RELEASE_TAG back after uploading: $(cat "$VIEW_ERR")"
+            STATE="$(release_state "$VIEW")" || die "cannot parse the uploaded assets of $RELEASE_TAG"
+            [[ "$STATE" != incomplete ]] || die "$RELEASE_TAG is missing uploaded artifacts"
             EDIT=(--verify-tag "${MARKS[@]}" --notes-file release-notes.md)
-            if [[ "$WAS_DRAFT" == "true" ]]; then
+            if [[ "$STATE" == draft ]]; then
               EDIT+=(--draft=false)
             fi
             gh release edit "$RELEASE_TAG" "${EDIT[@]}"

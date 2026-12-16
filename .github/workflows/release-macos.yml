@@ -1,0 +1,102 @@
+name: Release macOS build
+run-name: "Build ${{ inputs.tag }} on ${{ inputs.macos_runner }}"
+
+# Only build. The parent release workflow selects one run and publishes it.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Verified release tag
+        required: true
+        type: string
+      commit:
+        description: Exact commit resolved by the parent
+        required: true
+        type: string
+      macos_runner:
+        description: macOS runner image
+        required: true
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+          - macos-15-intel
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build macOS (arm64)
+    runs-on: ${{ inputs.macos_runner }}
+    env:
+      GOTOOLCHAIN: auto
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { echo "::error::release: $*" >&2; exit 1; }
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "invalid release tag"
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "not a commit: $(printf '%q' "$RELEASE_COMMIT")"
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || die "checked out $(git rev-parse HEAD), not $RELEASE_COMMIT"
+          [[ -z "$(git status --porcelain)" ]] || die "the checkout of $RELEASE_TAG is not clean"
+          TAGGED="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
+          [[ "$TAGGED" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG now names ${TAGGED:-nothing}, not $RELEASE_COMMIT resolved earlier"
+          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version ${RELEASE_TAG#v}"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & pre-release tests
+        run: |
+          set -euo pipefail
+          go tool mygo vet .
+          if [[ -d internal/ui ]]; then
+            CGO_ENABLED=0 go test -count=1 ./internal/ui/...
+          fi
+          PKGS=()
+          while IFS= read -r pkg; do
+            [[ -n "$pkg" ]] && PKGS+=("$pkg")
+          done < <(go list ./... | grep -Ev '/internal/ui(/|$)')
+          echo "release: pre-release race tests of ${#PKGS[@]} non-ui packages"
+          go test -race -count=1 "${PKGS[@]}"
+          echo "release: pre-release non-race tests of ${#PKGS[@]} non-ui packages"
+          go test -count=1 "${PKGS[@]}"
+
+      - name: Build macOS app & DMG
+        run: python3 scripts/go-macos.py tool mygo build -platform darwin/arm64
+
+      - name: Package macOS artifacts
+        run: |
+          mkdir -p dist
+          VERSION="${RELEASE_TAG#v}"
+          shopt -s nullglob
+          for dmg in build/darwin-arm64/*.dmg; do
+            cp "$dmg" "dist/gode-${VERSION}-darwin-arm64.dmg"
+            break
+          done
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/darwin-arm64/gode.app \
+            "dist/gode-${VERSION}-darwin-arm64.zip"
+          test -s "dist/gode-${VERSION}-darwin-arm64.dmg"
+          test -s "dist/gode-${VERSION}-darwin-arm64.zip"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          if-no-files-found: error
+          path: dist/*
