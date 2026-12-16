@@ -617,6 +617,32 @@ func (a *App) defaultAIApproval() ai.ApprovalPolicy {
 	}
 }
 
+func (a *App) effectiveSessionApproval(sess ai.Session) ai.ApprovalPolicy {
+	if sess.Approval != "" {
+		return sess.Approval
+	}
+	return a.defaultAIApproval()
+}
+
+func (a *App) setDefaultAIApproval(raw string) {
+	a.cfg.AI.DefaultApproval = raw
+	a.cfg.AI.DefaultApproval = a.cfg.AI.EffectiveApproval()
+	a.persistSettings()
+	if a.ai.mgr == nil || a.ai.activeID == "" {
+		return
+	}
+	snap, running, _, ok := a.ai.mgr.SnapshotSession(a.ai.activeID)
+	if !ok || running || len(snap.Messages) > 0 || a.ai.mgr.IsRunningTask(snap.ID) {
+		return
+	}
+	pol := a.defaultAIApproval()
+	a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) {
+		if len(s.Messages) == 0 {
+			s.Approval = pol
+		}
+	})
+}
+
 func (a *App) ensureActiveAISession() *ai.Session {
 	if a.ai.mgr == nil || a.eng == nil {
 		return nil
@@ -690,9 +716,6 @@ func (a *App) newAIDraftSession() *ai.Session {
 		}
 		if cur.Mode != "" {
 			mode = cur.Mode
-		}
-		if cur.Approval != "" {
-			approval = cur.Approval
 		}
 		scope = cur.ScopeRoot
 		follow = cur.FollowActiveFile
@@ -1185,6 +1208,15 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 		})
 	}
 
+	if snap.Approval == "" {
+		pol := a.defaultAIApproval()
+		a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) {
+			if s.Approval == "" {
+				s.Approval = pol
+			}
+		})
+	}
+
 	attach := append([]ai.ContextAttachment(nil), a.ai.attachments...)
 	if err := a.ai.mgr.SendPrompt(sess, backendID, prompt, attach, a.ai.forkNext); err != nil {
 		a.notifyToast(a.tr("AI 发送失败", "AI Send Failed"), err.Error(), "error")
@@ -1647,6 +1679,7 @@ func (a *App) applyAIPermissionPolicy(sessionID string, pol ai.ApprovalPolicy) {
 		s.Approval = pol
 	})
 	a.cfg.AI.DefaultApproval = string(pol)
+	a.cfg.AI.DefaultApproval = a.cfg.AI.EffectiveApproval()
 	a.persistSettings()
 	a.statusMsg = fmt.Sprintf(a.tr("已切换 AI 权限：%s", "AI Permission: %s"), permissionShortLabel(pol, a.cfg.Locale == "en"))
 }
@@ -3238,7 +3271,8 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 				if len(efforts) > 0 && strings.TrimSpace(sess.Effort) != "" {
 					effortDisp = sess.Effort
 				}
-				permDisp := permissionShortLabel(sess.Approval, a.cfg.Locale == "en")
+				effApproval := a.effectiveSessionApproval(sess)
+				permDisp := permissionShortLabel(effApproval, a.cfg.Locale == "en")
 				permCol := p.TextMuted
 				if sess.Mode == ai.ModePlan {
 					permDisp = "Plan"
@@ -3246,7 +3280,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 				} else if sess.Mode == ai.ModeAsk {
 					permDisp = "Ask"
 					permCol = p.TextMuted
-				} else if sess.Approval == ai.ApprovalBypass {
+				} else if effApproval == ai.ApprovalBypass {
 					permCol = p.Warning
 				}
 
@@ -3265,7 +3299,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 					}
 					ui.Text(c, "·").FontSize(10).TextColor(p.TextDim).Shrink(0).SingleLine()
 					pTxt := ui.Text(c, permDisp).FontSize(10.5).TextColor(permCol).Shrink(0).SingleLine()
-					if sess.Approval == ai.ApprovalBypass || sess.Mode == ai.ModePlan {
+					if effApproval == ai.ApprovalBypass || sess.Mode == ai.ModePlan {
 						pTxt.Bold()
 					}
 					theme.DrawIcon(c, theme.IconChevD, 8, p.TextDim)
@@ -4395,8 +4429,9 @@ func (a *App) aiSessionSettingsPopover(c *ui.Context, p theme.Palette, sess ai.S
 					ui.Column(c).FillWidth().Gap(2).Children(func() {
 						ui.Text(c, a.tr("权限策略", "Permission")).FontSize(10.5).Bold().TextColor(p.TextDim).Padding(0, 4, 2, 4)
 
+						effApproval := a.effectiveSessionApproval(sess)
 						permRow := func(pol ai.ApprovalPolicy, col ui.Color, label, flagTag string) {
-							active := sess.Approval == pol || (sess.Approval == "" && pol == ai.ApprovalReview)
+							active := effApproval == pol
 							r := ui.Row(c.Key("ai-pol-"+string(pol))).FillWidth().Height(26).Padding(0, 8).Gap(6).
 								AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
 							if active {

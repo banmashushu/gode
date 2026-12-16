@@ -1146,3 +1146,113 @@ func TestEditorInlineAIEditFIMAndGitAICommit(t *testing.T) {
 		t.Fatalf("expected AI-generated commit message, got %q (status=%q)", app.gitCommitMsg, app.statusMsg)
 	}
 }
+
+func TestAIDefaultApprovalUsedByNewSessionsAndSyncsEmptyDraft(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
+
+	eng, err := engine.New(ws, "test")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer eng.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
+	app.ai.show = true
+
+	// 1. Fresh empty draft starts with default ApprovalReview; changing Settings default
+	// to "auto" immediately syncs the active empty draft and persists DefaultApproval.
+	draft := app.ensureActiveAISession()
+	if draft == nil {
+		t.Fatal("expected initial empty draft session")
+	}
+	if draft.Approval != ai.ApprovalReview {
+		t.Fatalf("initial draft Approval = %q, want %q", draft.Approval, ai.ApprovalReview)
+	}
+
+	app.setDefaultAIApproval("auto")
+	if app.cfg.AI.DefaultApproval != "auto" {
+		t.Fatalf("DefaultApproval = %q, want auto", app.cfg.AI.DefaultApproval)
+	}
+	snap := app.currentAISessionSnapshot()
+	if snap == nil || snap.Approval != ai.ApprovalAuto {
+		t.Fatalf("expected active empty draft synced to ApprovalAuto, got %+v", snap)
+	}
+
+	// 2. When viewing an existing historical conversation that had ApprovalReview,
+	// changing the default or creating a new chat MUST NOT overwrite the historical chat,
+	// and the new chat MUST use the configured DefaultApproval ("auto") rather than the
+	// historical conversation's ApprovalReview.
+	hist := ai.NewDraftSession(ws, "claude_cli", ai.BackendClaudeCLI, "opus", ai.ModeAgent, ai.ApprovalReview)
+	hist.Effort = "high"
+	hist.ServiceTier = "fast"
+	hist.Messages = []ai.Message{
+		{Role: "user", Text: "Old question", Done: true},
+		{Role: "assistant", Text: "Old answer", Done: true},
+	}
+	app.ai.mgr.PutSession(hist)
+	app.selectAIConversation(hist.ID)
+
+	app.setDefaultAIApproval("auto")
+	histSnap, _, _, ok := app.ai.mgr.SnapshotSession(hist.ID)
+	if !ok || histSnap.Approval != ai.ApprovalReview {
+		t.Fatalf("historical session approval must remain ApprovalReview, got %+v", histSnap)
+	}
+
+	next := app.newAIDraftSession()
+	if next == nil {
+		t.Fatal("expected new draft session")
+	}
+	if next.Approval != ai.ApprovalAuto {
+		t.Fatalf("new session Approval = %q, want %q (must honor DefaultApproval, not historical cur.Approval)", next.Approval, ai.ApprovalAuto)
+	}
+	if next.Model != "opus" || next.Effort != "high" || next.ServiceTier != "fast" {
+		t.Fatalf("expected new session to preserve model/effort/tier, got %+v", next)
+	}
+
+	// 3. A legacy/imported session with empty Approval displays the configured default ("自动放行")
+	// and materializes DefaultApproval onto the TurnRequest when sending a prompt.
+	var gotReqApproval ai.ApprovalPolicy
+	capBackend := &scriptedCapBackend{
+		id: "approval-check-mock",
+		onTurn: func(req ai.TurnRequest, emit func(ai.Event)) {
+			gotReqApproval = req.Approval
+			emit(ai.Event{Kind: ai.EventTextDelta, Text: "ok"})
+			emit(ai.Event{Kind: ai.EventDone, StopReason: "stop"})
+		},
+	}
+	app.ai.mgr.RegisterBackend(capBackend)
+
+	legacy := ai.NewDraftSession(ws, capBackend.ID(), ai.BackendOpenAICompat, "gpt-5", ai.ModeAgent, "")
+	legacy.Approval = ""
+	app.ai.mgr.PutSession(legacy)
+	app.selectAIConversation(legacy.ID)
+
+	tt := ui.NewTester(app.view, 1280, 860)
+	tt.Frame()
+	if !tt.HasText("自动放行") {
+		t.Fatalf("expected empty-approval legacy session to display configured default 自动放行; texts=%v", tt.Texts())
+	}
+
+	app.ai.input = "hello"
+	app.submitAIComposer()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !app.ai.mgr.IsRunning(legacy.ID) && gotReqApproval != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if gotReqApproval != ai.ApprovalAuto {
+		t.Fatalf("TurnRequest.Approval = %q, want %q", gotReqApproval, ai.ApprovalAuto)
+	}
+
+	// 4. applyAIPermissionPolicy(ApprovalReadOnly) normalizes DefaultApproval to "dontAsk"
+	// so Settings segmented control highlights the matching option.
+	app.applyAIPermissionPolicy(next.ID, ai.ApprovalReadOnly)
+	if app.cfg.AI.DefaultApproval != "dontAsk" {
+		t.Fatalf("DefaultApproval after ApprovalReadOnly = %q, want dontAsk", app.cfg.AI.DefaultApproval)
+	}
+}

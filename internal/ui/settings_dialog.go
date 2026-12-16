@@ -3061,10 +3061,7 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 
 	// 3. Built-in AI Agent Sidebar Policy & Layout (Strictly Independent from Passenger MCP!)
 	settingsCard(c, p, a.tr("内置 AI 侧栏策略与布局", "Built-in AI Sidebar Policy & Layout"), func() {
-		appr := a.cfg.AI.DefaultApproval
-		if appr == "" {
-			appr = "review"
-		}
+		appr := a.cfg.AI.EffectiveApproval()
 		a.settingsSegRow(c, p, "ai-default-approval",
 			a.tr("内置 Agent 默认审批策略", "Built-in Agent Default Approval"),
 			a.tr("与外部 Passenger MCP 独立；缓冲审阅允许代码改动进入缓冲区并建快照，仅在执行测试/调试/越界写盘时弹窗确认。",
@@ -3078,8 +3075,7 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 			},
 			false,
 			func(v string) {
-				a.cfg.AI.DefaultApproval = v
-				a.persistSettings()
+				a.setDefaultAIApproval(v)
 			},
 		)
 
