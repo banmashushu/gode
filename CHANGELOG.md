@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.7.18 (2026-12-16)
+
+### 中文
+
+- **`Cmd+Click` 未建好索引秒跳与超大单测本地 Go AST 兜底**：在 `gopls` 尚未就绪、正在索引或面对超过 2 MiB 的大文件 / 超长单测函数时，自动通过本地保守 Go AST 与分段词法边界扫描快速定位定义（支持同文件、同包白盒/黑盒 `*_test.go`、跨包 `go.work`/`vendor`/`replace` 与构建标签过滤、以及带防环保护的接收者/多返回下标类型推断）；高置信度直接秒跳，无法完全确认时以「⚡ 快速 AST 候选」列表呈现、绝不盲目误跳；慢包超过 600ms 启动备选竞速，同时严格保护 Go 接口第二阶段 `Implementations` 直达唯一生产实现不被抢占。
+- **大文件同步安全、重命名隔离与导航即时反馈**：修复文件跨过 2 MiB 阈值未发 `DidClose`、大文件保存后需等 watcher 轮询、保存期间并发编辑误标已保存以及已关闭文档毒化 `gopls` 的问题；保持 `DefinitionAtOffset` 纯精准 LSP 且禁止对未保存大文件执行 LSP 重命名或工作区编辑；修复中文/emoji 行上 LSP UTF-16 列号偏移与同行使用处误判为自声明；新增超过 150ms 显示的光标旁可取消等待胶囊（防右边缘溢出）、状态栏瞬态提示、精确复合键防重复点击重置，以及 Quick Definition 优先读取未保存内存快照与全场景取消/去重。
+- **Claude 后台任务追踪、中断自动恢复与聊天内联活动分组（PR #7 by @MingLiu0923，含未发布的 `v0.7.17` 变更）**：在 AI 对话内将计划、命令与实时输出按活动分组内联展示；持续追踪并保留 Claude 后台命令与子代理进度直到最终回复完成，并在新启动到来时正确退役旧轮次；支持中断的子代理任务自动续跑一次并汇总未完成项，同时协调恢复后的运行状态并保留聊天工具执行结果。
+- **发布流水线 macOS 自动备用 Runner 回退**：在 GitHub Release 工作流中为 `build-macos` 增加 `outputs.started` 哨兵检测，当主 `macos-15` arm64 资源池拥堵排队超时未能分配到机器时，自动切换到备用 `macos-26` 池完成构建与发布，避免单次排队阻塞发版且绝不掩盖真实测试或编译失败。
+
+### English
+
+- **Instant `Cmd+Click` Go AST fallback & huge unit-test navigation**: When `gopls` is starting/indexing or on `> 2 MiB` large files and multi-MiB unit tests, falls back to a conservative local Go AST and segmented lexical boundary navigator (supporting same-file, white-box/black-box `*_test.go` packages, `go.work`/`vendor`/`replace` and build-constraint parity with `go list`, and cycle-safe receiver & multi-return index inference). High-confidence matches jump immediately while uncertain matches open an `⚡ AST Candidates` picker without blind mis-jumps; slow packages trigger a 600ms backup race while strictly protecting Phase-2 Go interface `Implementations` resolution from preemption.
+- **Large-file LSP sync safety, rename isolation & live navigation feedback**: Fixed stale `gopls` overlays when crossing the 2 MiB threshold (`DidClose`), immediate `DidChangeWatchedFiles` on large-file save/reload, concurrent-edit save guards (`diskSavedVer`), and closed-document LSP poisoning; kept `DefinitionAtOffset` strictly precise for Rename and blocked LSP rename/workspace edits against unsynced large files; fixed LSP UTF-16-to-UTF-8 byte column alignment on CJK/emoji lines and same-line self-declaration checks; added a 150ms right-edge-clamped cancellable waiting pill, status bar transient hints, exact composite-key dedup/invalidation, and open-buffer Quick Definition previews with full cancel/dedup lifecycle.
+- **Claude background activity tracking, automatic subagent recovery & inline chat activity grouping (PR #7 by @MingLiu0923, including unpublished `v0.7.17` changes)**: Grouped AI chat activity to display plans, commands, and live output inline; kept Claude background commands and subagent progress visible through the final reply and retired prior runs when a new launch arrives; enabled one-time automatic continuation for interrupted subagent work with unfinished-task reporting while reconciling resumed runs and preserving chat tool outcomes.
+- **Automatic macOS fallback runner in Release CI**: Added an `outputs.started` sentinel to `build-macos` in `.github/workflows/release.yml` so when the primary `macos-15` arm64 pool fails to acquire a hosted runner, `build-macos-fallback` automatically takes over on `macos-26` without masking real test or build failures.
+
+
 ## v0.7.17 (2026-12-16)
 
 ### 中文
