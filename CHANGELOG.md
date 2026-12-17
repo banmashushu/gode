@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.7.19 (2026-12-17)
+
+### 中文
+
+- **外部 MCP 服务全生命周期管理与 AI 侧栏 OAuth 登录恢复**：
+  - 在 AI 侧栏新增 MCP 状态浮窗与内联认证异常恢复卡（支持 OAuth 过期、403 缺失权限等场景），按会话、后端、CLI 进程实例与配置来源代次严格隔离，绝不跨客户端串用登录态或让旧授权回调污染新配置。
+  - **Claude Code**：接入实时 `mcp_status`、`mcp_reconnect` 与 `mcp_toggle` 控制通道，支持内置终端一键发起交互式 OAuth 登录并自动完成两步在线重连复查（保护复查期间新出现的 403 异常），同时支持项目级停用/启用与同项目多会话同步；保留内置 `gode` MCP 网关并隔离外部同名冲突。
+  - **Codex ACP**：支持本地 MCP 配置只读观测、显式标明 SSE 限制，以及带进程取消保护的一键重载生效。
+- **多客户端 MCP 配置安全发现、差异预览分发与条件回滚（设置 → AI & MCP）**：
+  - 默认只读扫描 Claude（用户级 `~/.claude.json` 与项目级 `.mcp.json`）、Codex（`~/.codex/config.toml`）、Cursor（`~/.cursor/mcp.json`）与 Antigravity（`~/.gemini/antigravity/mcp_config.json`），完整展示来源、作用域、覆盖优先级与实际生效节点。
+  - 提供客户端分发矩阵、冻结差异预览、明文凭据与内部网关令牌防泄漏审计、冲突默认跳过与项目级 STDIO 提升至全局配置二次确认，以及跨窗口事务性托管库保存，避免多窗口并发保存丢失更新。
+  - 写入引擎采用保留注释与客户端专有字段的 JSON/TOML 精准补丁、原子替换与整节点 SHA-256 校验，支持按批次串行化仅重试失败项与条件回滚（跳过外部改动文件），并在跨工作区快切与发起窗口关闭后仍准确通知存活窗口失效旧状态。
+- **AI 聊天交互与默认策略修复**：新建对话时正确沿用已配置的默认 AI 审批策略并同步空草稿；折叠或展开 AI 聊天中的活动分组与计划卡片时保持滚动条锚点稳定不跳动。
+- **发布流水线 macOS 备用池加速**：Release CI 中 `macos-15` 排队超过 3 分钟即自动切换至备用 `macos-26` Runner，显著缩短发版等待时间。
+
+### English
+
+- **External MCP server management & AI sidebar OAuth recovery**:
+  - Added an AI sidebar MCP status popover and inline auth-recovery cards (handling expired OAuth tokens and HTTP 403 missing scopes) strictly scoped per session, backend, CLI process instance, and config source generation so auth states never bleed across clients and stale OAuth callbacks never revive replaced configs.
+  - **Claude Code**: Wired live `mcp_status`, `mcp_reconnect`, and `mcp_toggle` control channels with one-click interactive terminal OAuth login and two-step live reconnect verification (preserving freshly arrived 403 incidents on verification failure), project-level enable/disable with same-project session sync, and strict isolation of the built-in `gode` gateway from reserved-name conflicts.
+  - **Codex ACP**: Added read-only local MCP observation, explicit SSE transport restriction notices, and cancellation-safe one-click reload.
+- **Safe multi-client MCP discovery, frozen diff distribution & conditional rollback (Settings → AI & MCP)**:
+  - Read-only local discovery across Claude (`~/.claude.json` & project `.mcp.json`), Codex (`~/.codex/config.toml`), Cursor (`~/.cursor/mcp.json`), and Antigravity (`~/.gemini/antigravity/mcp_config.json`), displaying exact source files, scopes, override precedence, and effective nodes.
+  - Added a client distribution matrix, frozen diff previews with conflict SKIP-by-default, plaintext credential & internal gateway token leak audits, secondary confirmation when promoting project-scoped STDIO servers to global scope, and transactional multi-window catalog persistence.
+  - Format-preserving JSON/TOML patching with atomic writes and full raw-node SHA-256 digest checks, serialized per-batch failed-only retry and conditional file rollback (skipping externally modified files), plus cross-window and workspace-switch runtime invalidation even if the initiating window closes mid-flight.
+- **AI chat UX & default policy fixes**: Honored the configured default AI approval policy on new chats with clean empty-draft syncing, and kept AI chat scroll anchored when toggling activity and plan disclosure panels.
+- **Faster Release CI macOS fallback**: Switched Release CI from `macos-15` to the `macos-26` fallback runner after 3 minutes in queue to reduce release build wait times.
+
+
 ## v0.7.18 (2026-12-16)
 
 ### 中文
@@ -15,7 +44,6 @@
 - **Large-file LSP sync safety, rename isolation & live navigation feedback**: Fixed stale `gopls` overlays when crossing the 2 MiB threshold (`DidClose`), immediate `DidChangeWatchedFiles` on large-file save/reload, concurrent-edit save guards (`diskSavedVer`), and closed-document LSP poisoning; kept `DefinitionAtOffset` strictly precise for Rename and blocked LSP rename/workspace edits against unsynced large files; fixed LSP UTF-16-to-UTF-8 byte column alignment on CJK/emoji lines and same-line self-declaration checks; added a 150ms right-edge-clamped cancellable waiting pill, status bar transient hints, exact composite-key dedup/invalidation, and open-buffer Quick Definition previews with full cancel/dedup lifecycle.
 - **Claude background activity tracking, automatic subagent recovery & inline chat activity grouping (PR #7 by @MingLiu0923, including unpublished `v0.7.17` changes)**: Grouped AI chat activity to display plans, commands, and live output inline; kept Claude background commands and subagent progress visible through the final reply and retired prior runs when a new launch arrives; enabled one-time automatic continuation for interrupted subagent work with unfinished-task reporting while reconciling resumed runs and preserving chat tool outcomes.
 - **Automatic macOS fallback runner in Release CI**: Added an `outputs.started` sentinel to `build-macos` in `.github/workflows/release.yml` so when the primary `macos-15` arm64 pool fails to acquire a hosted runner, `build-macos-fallback` automatically takes over on `macos-26` without masking real test or build failures.
-
 
 ## v0.7.17 (2026-12-16)
 
