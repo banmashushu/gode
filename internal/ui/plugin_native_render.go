@@ -35,24 +35,29 @@ func (v *nativeSurfaceView) Render(c *ui.Context, p theme.Palette, root *godeplu
 		}
 	}
 	v.orphanedGridDrafts(c, p)
-	if len(v.gridOrder) > 0 {
-		// Grid owns both scroll axes. Leave the available height to it
-		// instead of nesting a second unconstrained vertical scroller.
+	v.orphanedCanvasDrafts(c, p)
+	fullHeight := len(v.gridOrder) > 0 || isFullHeightRoot(layout)
+	if fullHeight {
+		// Full-height roots (grid, split, canvas, bitmap) own their own scroll/viewport.
 		v.gridEmit = emit
 		ui.Column(c.Key(v)).Bind(&v.gridRoot).FillWidth().Grow(1).MinWidth(0).MinHeight(0).Clip().Children(func() {
+			v.drawPendingLinkConfirm(c, p)
 			for _, f := range v.unavailable {
 				v.unavailableDraft(c, p, f, busy)
 			}
-			v.drawNode(c, p, layout, false, busy)
+			v.drawNodeLayout(c, p, layout, false, busy, true)
 		})
 		v.gridEmit = nil
 	} else {
-		ui.Scroll(c.Key(v)).TrackScroll(&v.scroll).FillWidth().Grow(1).MinHeight(0).Clip().Children(func() {
-			ui.Column(c).FillWidth().Shrink(0).Padding(12).Gap(10).Children(func() {
-				for _, f := range v.unavailable {
-					v.unavailableDraft(c, p, f, busy)
-				}
-				v.drawNode(c, p, layout, false, busy && v.pending == nil)
+		ui.Column(c.Key(v)).FillWidth().Grow(1).MinWidth(0).MinHeight(0).Clip().Children(func() {
+			v.drawPendingLinkConfirm(c, p)
+			ui.Scroll(c.Key("native-scroll")).TrackScroll(&v.scroll).FillWidth().Grow(1).MinHeight(0).Clip().Children(func() {
+				ui.Column(c).FillWidth().Shrink(0).Padding(12).Gap(10).Children(func() {
+					for _, f := range v.unavailable {
+						v.unavailableDraft(c, p, f, busy)
+					}
+					v.drawNodeLayout(c, p, layout, false, busy && v.pending == nil, false)
+				})
 			})
 		})
 	}
@@ -96,10 +101,25 @@ func nativeTone(p theme.Palette, tone string) ui.Color {
 }
 
 func (v *nativeSurfaceView) drawNode(c *ui.Context, p theme.Palette, n *godeplugin.Node, inRow, frozen bool) {
+	v.drawNodeLayout(c, p, n, inRow, frozen, len(v.gridOrder) > 0)
+}
+
+func (v *nativeSurfaceView) drawNodeLayout(c *ui.Context, p theme.Palette, n *godeplugin.Node, inRow, frozen, bounded bool) {
 	if n.Type == "grid" {
 		ui.Column(c.Key(n.ID)).MinWidth(0).MinHeight(0).Grow(cmp.Or(n.Props.Grow, 1)).Clip().Children(func() {
 			v.drawGrid(c, p, n, frozen)
 		})
+		return
+	}
+	switch n.Type {
+	case "card", "badge", "divider", "progress", "markdown", "image", "split", "list", "tree":
+		v.drawWidgetNode(c, p, n, inRow, frozen, bounded)
+		return
+	case "canvas":
+		v.drawCanvasNode(c, p, n, inRow, frozen, bounded)
+		return
+	case "bitmap":
+		v.drawBitmapNode(c, p, n, inRow, frozen, bounded)
 		return
 	}
 	var box ui.Element
@@ -108,7 +128,7 @@ func (v *nativeSurfaceView) drawNode(c *ui.Context, p theme.Palette, n *godeplug
 	} else {
 		box = ui.Column(c.Key(n.ID))
 	}
-	if len(v.gridOrder) > 0 && godeplugin.HasGrid(n) {
+	if bounded && (godeplugin.HasGrid(n) || godeplugin.HasCanvas(n) || godeplugin.HasBitmap(n) || hasFullHeightWidget(n)) {
 		box.Grow(cmp.Or(n.Props.Grow, 1)).MinWidth(0).MinHeight(0).Clip()
 	} else if inRow && n.Type == "button" && n.Props.Grow == 0 {
 		box.MaxWidthPercent(100).AlignSelf(ui.End)
@@ -121,7 +141,7 @@ func (v *nativeSurfaceView) drawNode(c *ui.Context, p theme.Palette, n *godeplug
 	case "column", "row":
 		box.Gap(n.Props.Gap).Padding(n.Props.Padding).Children(func() {
 			for i := range n.Children {
-				v.drawNode(c, p, &n.Children[i], n.Type == "row", frozen)
+				v.drawNodeLayout(c, p, &n.Children[i], n.Type == "row", frozen, bounded)
 			}
 		})
 	case "text":

@@ -71,21 +71,25 @@ type editorRegistration struct {
 // statusMu protects only small value snapshots so status never has to wait
 // for a slow or canceled callback to finish.
 type editorSession struct {
-	gate     chan struct{}
-	closed   bool
-	open     OpenRequest
-	provider Provider
-	grid     bool
-	caps     []string
-	effects  []effectReceipt
-	source   *editorBytes
-	received []sourceRange
-	initial  State
-	model    Session
-	views    map[string]ViewResult
-	queries  []gridRead
-	output   *saveOutput
-	finished []FinishSaveRequest
+	gate           chan struct{}
+	closed         bool
+	open           OpenRequest
+	provider       Provider
+	grid           bool
+	caps           []string
+	renderCaps     []string
+	effects        []effectReceipt
+	source         *editorBytes
+	received       []sourceRange
+	initial        State
+	model          Session
+	views          map[string]ViewResult
+	canvasVersions map[string]map[string]uint64
+	bitmapSeqs     map[string]map[string]uint64
+	shmBuffers     map[string]*shmClientBuffer
+	queries        []surfaceRead
+	output         *saveOutput
+	finished       []FinishSaveRequest
 
 	statusMu sync.Mutex
 	state    State
@@ -136,7 +140,9 @@ func (s *Server) RegisterPanel(id string, provider Provider) error {
 }
 
 func (s *Server) RegisterSurface(id string, provider Provider, opt SurfaceOptions) error {
-	if !editorID.MatchString(id) || provider == nil || !opt.Native && !opt.WebView || opt.Grid && !opt.Native {
+	if !editorID.MatchString(id) || provider == nil || !opt.Native && !opt.WebView ||
+		(opt.Grid || opt.Widgets || opt.Canvas || opt.Bitmap || opt.BitmapSHM) && !opt.Native ||
+		opt.BitmapSHM && !opt.Bitmap {
 		return fmt.Errorf("invalid editor registration %q", id)
 	}
 	r := &s.editors
@@ -165,14 +171,21 @@ func (r *editorRegistry) initialize(p InitParams, result *InitResult) {
 	if len(r.providers) == 0 {
 		// Keep an existing handler's custom handshake intact. Without a
 		// registration the SDK still refuses every surface request.
-		result.Capabilities = slices.DeleteFunc(slices.Clone(result.Capabilities), func(c string) bool { return c == CapabilityGrid })
+		result.Capabilities = slices.DeleteFunc(slices.Clone(result.Capabilities), func(c string) bool {
+			switch c {
+			case CapabilityGrid, CapabilityWidgets, CapabilityCanvas, CapabilityBitmap, CapabilityBitmapSHM:
+				return true
+			}
+			return false
+		})
 		return
 	}
 	// Renderer capabilities belong to registered providers. An unrelated
-	// handler must not opt a file editor into a page or a grid by mistake.
+	// handler must not opt a file editor into a page, grid, canvas or bitmap.
 	result.Capabilities = slices.DeleteFunc(slices.Clone(result.Capabilities), func(c string) bool {
 		switch c {
-		case CapabilitySurface, CapabilityEditor, CapabilityPanel, CapabilityNative, CapabilityGrid, CapabilityWebView:
+		case CapabilitySurface, CapabilityEditor, CapabilityPanel, CapabilityNative, CapabilityGrid,
+			CapabilityWidgets, CapabilityCanvas, CapabilityBitmap, CapabilityBitmapSHM, CapabilityWebView:
 			return true
 		}
 		return false
@@ -180,7 +193,8 @@ func (r *editorRegistry) initialize(p InitParams, result *InitResult) {
 	if p.ProtocolVersion != ProtocolVersion || result.ProtocolVersion != ProtocolVersion || !slices.Contains(p.HostCapabilities, CapabilitySurface) {
 		return
 	}
-	if slices.Contains(p.HostCapabilities, CapabilityProviders) {
+	hasProviders := slices.Contains(p.HostCapabilities, CapabilityProviders)
+	if hasProviders {
 		result.SurfaceProviders = make(map[string]SurfaceOptions, len(r.providers))
 		for id, reg := range r.providers {
 			result.SurfaceProviders[id] = reg.options
@@ -207,6 +221,22 @@ func (r *editorRegistry) initialize(p InitParams, result *InitResult) {
 			if reg.options.Grid && slices.Contains(p.HostCapabilities, CapabilityGrid) {
 				r.grid = true
 				result.Capabilities = append(result.Capabilities, CapabilityGrid)
+			}
+			// New rendering capabilities require surface.providers/1 so the host
+			// can scope them per provider without leaking across mixed plugins.
+			if hasProviders {
+				if reg.options.Widgets && slices.Contains(p.HostCapabilities, CapabilityWidgets) {
+					result.Capabilities = append(result.Capabilities, CapabilityWidgets)
+				}
+				if reg.options.Canvas && slices.Contains(p.HostCapabilities, CapabilityCanvas) {
+					result.Capabilities = append(result.Capabilities, CapabilityCanvas)
+				}
+				if reg.options.Bitmap && slices.Contains(p.HostCapabilities, CapabilityBitmap) {
+					result.Capabilities = append(result.Capabilities, CapabilityBitmap)
+					if reg.options.BitmapSHM && slices.Contains(p.HostCapabilities, CapabilityBitmapSHM) {
+						result.Capabilities = append(result.Capabilities, CapabilityBitmapSHM)
+					}
+				}
 			}
 		}
 		if web {

@@ -684,6 +684,7 @@ func (m *Manager) Close() {
 		if session.stopPages != nil {
 			session.stopPages()
 		}
+		session.closeSHMBuffersForView("", false)
 		session.releasePackage()
 	}
 	m.editorSessions = nil

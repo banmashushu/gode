@@ -20,7 +20,7 @@ import (
 // NativeEditorCapabilities is the complete set implemented by the file tab.
 // Offering a renderer is a promise to handle all its required controls.
 func NativeEditorCapabilities() []string {
-	return []string{gp.CapabilitySurface, gp.CapabilityEditor, gp.CapabilityNative, gp.CapabilityGrid}
+	return []string{gp.CapabilitySurface, gp.CapabilityEditor, gp.CapabilityNative, gp.CapabilityGrid, gp.CapabilityWidgets, gp.CapabilityCanvas, gp.CapabilityBitmap, gp.CapabilityBitmapSHM}
 }
 
 // EditorSession is scoped to a single physical document and a single plugin
@@ -40,6 +40,7 @@ type EditorSession struct {
 	panel                  bool
 	web                    *WebResources
 	caps                   []string
+	renderCaps             []string
 	owner                  *catalogPlugin
 	cmd                    *exec.Cmd
 	id                     string
@@ -50,11 +51,17 @@ type EditorSession struct {
 	pageContext            context.Context
 	stopPages              context.CancelFunc
 
-	mu      sync.Mutex
-	readers map[*editorPageRead]struct{}
-	state   gp.State
-	views   map[string]gp.ViewResult
-	closed  bool
+	mu              sync.Mutex
+	readers         map[*editorPageRead]struct{}
+	state           gp.State
+	views           map[string]gp.ViewResult
+	canvasVersions  map[string]map[string]uint64
+	bitmapSeqs      map[string]map[string]uint64
+	shmBuffers      map[shmBufferKey]*hostSHMBuffer
+	attachingSHM    map[shmBufferKey]bool
+	pendingSHMBytes int64
+	pendingSHMCount int
+	closed          bool
 }
 
 // EditorAccess rechecks the suffix and grants without launching the plugin.
@@ -173,9 +180,12 @@ func (m *Manager) openBound(ctx context.Context, r *ExtensionRegistry, ref Exten
 		m.editorSessions = make(map[*EditorSession]struct{})
 	}
 	// selectProvider already checked the declaration against both peers.
-	// A mixed package must not lend grid access to an unrelated form.
-	s.grid = s.web == nil && slices.Contains(choice.Renderer.Requires, gp.CapabilityGrid)
-	if s.grid {
+	// A mixed package must not lend grid/widgets/canvas/bitmap access to an unrelated form.
+	if s.web == nil {
+		s.renderCaps = computeSessionRenderCaps(caps, choice.Renderer.Requires)
+	}
+	s.grid = slices.Contains(s.renderCaps, gp.CapabilityGrid)
+	if s.grid || slices.Contains(s.renderCaps, gp.CapabilityCanvas) || slices.Contains(s.renderCaps, gp.CapabilityBitmap) {
 		s.pageContext, s.stopPages = context.WithCancel(context.Background())
 	}
 	s.releasePackage = release
@@ -190,6 +200,10 @@ func (m *Manager) openBound(ctx context.Context, r *ExtensionRegistry, ref Exten
 		data = []byte{}
 	}
 	req := gp.OpenRequest{SessionID: s.id, ProviderID: ref.ID, Mode: mode, Renderer: s.Renderer(), Source: source}
+	if len(s.renderCaps) > 0 && slices.Contains(caps, gp.CapabilityProviders) {
+		list := gp.CapabilityList(slices.Clone(s.renderCaps))
+		req.RenderCapabilities = &list
+	}
 	if err = s.load(ctx, req, data); err != nil {
 		cleanup, cancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
 		defer cancel()
@@ -235,6 +249,31 @@ func (s *EditorSession) load(ctx context.Context, req gp.OpenRequest, data []byt
 	}
 }
 
+func computeSessionRenderCaps(providerCaps, rendererRequires []string) []string {
+	out := make([]string, 0, 6)
+	if slices.Contains(providerCaps, gp.CapabilityNative) {
+		out = append(out, gp.CapabilityNative)
+	}
+	for _, capName := range []string{gp.CapabilityGrid, gp.CapabilityWidgets, gp.CapabilityCanvas, gp.CapabilityBitmap} {
+		if slices.Contains(providerCaps, capName) && slices.Contains(rendererRequires, capName) {
+			out = append(out, capName)
+		}
+	}
+	// ui.bitmap.shm/1 is an optional transport acceleration for ui.bitmap/1:
+	// enable it whenever the provider negotiated ui.bitmap.shm/1 and the
+	// renderer declares ui.bitmap/1 (or ui.bitmap.shm/1).
+	if slices.Contains(out, gp.CapabilityBitmap) && slices.Contains(providerCaps, gp.CapabilityBitmapSHM) &&
+		(slices.Contains(rendererRequires, gp.CapabilityBitmap) || slices.Contains(rendererRequires, gp.CapabilityBitmapSHM)) {
+		out = append(out, gp.CapabilityBitmapSHM)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func (s *EditorSession) RenderCapabilities() []string {
+	return slices.Clone(s.renderCaps)
+}
+
 func validEditorState(st gp.State) bool {
 	return st.Revision <= 1<<53-1 && gp.ValidSurfaceID(st.StateID)
 }
@@ -243,12 +282,29 @@ func validEditorState(st gp.State) bool {
 // omitted acknowledgements into successful replies. The save path decodes
 // its own mandatory numeric fields and strict Base64 in editor_save.go.
 func validateEditorReply(method string, raw json.RawMessage) error {
-	if method == gp.MethodSurfaceQuery {
+	switch method {
+	case gp.MethodSurfaceQuery:
 		if len(raw) > gp.MaxGridPageBytes {
 			return &gp.RPCError{Code: gp.CodeLimit, Message: "Grid page exceeds 2 MiB"}
 		}
 		if len(raw) == 0 || string(raw) == "null" {
 			return errors.New("empty grid reply")
+		}
+		return nil
+	case gp.MethodSurfaceCanvas:
+		if len(raw) > gp.MaxCanvasBytes {
+			return &gp.RPCError{Code: gp.CodeLimit, Message: "Canvas scene exceeds 4 MiB"}
+		}
+		if len(raw) == 0 || string(raw) == "null" {
+			return errors.New("empty canvas reply")
+		}
+		return nil
+	case gp.MethodSurfaceBitmapRender:
+		if len(raw) > gp.MaxBitmapJSONBytes {
+			return &gp.RPCError{Code: gp.CodeLimit, Message: "Bitmap render response exceeds 4 MiB"}
+		}
+		if len(raw) == 0 || string(raw) == "null" {
+			return errors.New("empty bitmap reply")
 		}
 		return nil
 	}
@@ -343,7 +399,7 @@ func (s *EditorSession) View(ctx context.Context, id string) (gp.ViewResult, err
 	if err := s.call(ctx, gp.MethodSurfaceView, req, &v); err != nil {
 		return gp.ViewResult{}, err
 	}
-	if err := gp.ValidateSurfaceView(v, s.Renderer()); err != nil {
+	if err := gp.ValidateSurfaceViewWithCapabilities(v, s.Renderer(), s.renderCaps); err != nil {
 		return gp.ViewResult{}, err
 	}
 	if !s.grid && gp.HasGrid(v.Root) {
@@ -353,10 +409,53 @@ func (s *EditorSession) View(ctx context.Context, id string) (gp.ViewResult, err
 	if v.Revision != s.state.Revision || !attached && v.ViewVersion != 1 || v.ViewVersion < previous.ViewVersion {
 		return gp.ViewResult{}, errors.New("stale editor view")
 	}
+	if err := gp.CheckCanvasSceneVersions(s.canvasVersions[id], v.Root); err != nil {
+		return gp.ViewResult{}, err
+	}
+	if err := gp.CheckBitmapFrameSeqs(s.bitmapSeqs[id], v.Root); err != nil {
+		return gp.ViewResult{}, err
+	}
 	s.views[id] = v
+	if cv := gp.CollectCanvasSceneVersions(v.Root); len(cv) > 0 {
+		if s.canvasVersions == nil {
+			s.canvasVersions = make(map[string]map[string]uint64)
+		}
+		if s.canvasVersions[id] == nil {
+			s.canvasVersions[id] = make(map[string]uint64)
+		}
+		for nodeID, ver := range cv {
+			s.canvasVersions[id][nodeID] = max(s.canvasVersions[id][nodeID], ver)
+		}
+	}
+	if bs := gp.CollectBitmapFrameSeqs(v.Root); len(bs) > 0 {
+		if s.bitmapSeqs == nil {
+			s.bitmapSeqs = make(map[string]map[string]uint64)
+		}
+		if s.bitmapSeqs[id] == nil {
+			s.bitmapSeqs[id] = make(map[string]uint64)
+		}
+		for nodeID, seq := range bs {
+			s.bitmapSeqs[id][nodeID] = max(s.bitmapSeqs[id][nodeID], seq)
+		}
+	}
 	s.viewCount.Store(int32(len(s.views)))
 	if !s.frozen.Load() {
 		s.owner.hints.attach(s, id)
+	}
+	// Reconcile SHM buffers for bitmap nodes removed in the new view (H5).
+	var removedSHM []*hostSHMBuffer
+	for k, b := range s.shmBuffers {
+		if k.viewID == id && findNodeByIDAndType(v.Root, k.nodeID, "bitmap") == nil {
+			removedSHM = append(removedSHM, b)
+			delete(s.shmBuffers, k)
+		}
+	}
+	if len(removedSHM) > 0 {
+		go func() {
+			for _, b := range removedSHM {
+				s.detachAndCloseSHM(b)
+			}
+		}()
 	}
 	return v, nil
 }
@@ -404,9 +503,11 @@ func (s *EditorSession) eventLocked(ctx context.Context, req gp.EventRequest) (g
 	}
 	changed := res.StateID != s.state.StateID
 	grid := s.grid && gp.HasGrid(v.Root)
+	hasCanvas := gp.HasCanvas(v.Root)
+	hasBitmap := gp.HasBitmap(v.Root)
 	remapped := (req.Type == "grid.sort" || req.Type == "grid.filter") && res.Refresh != "none"
-	if res.OpID != req.OpID || !validEditorState(res.State) || gp.ValidateEffects(req, res.RequestedEffects(), s.caps) != nil ||
-		changed && (s.readOnly || s.panel || req.Type == "grid.sort" || req.Type == "grid.filter" || res.Revision != s.state.Revision+1) ||
+	if res.OpID != req.OpID || !validEditorState(res.State) || gp.ValidateEffectsForTree(v.Root, req, res.RequestedEffects(), s.caps) != nil ||
+		changed && (s.panel || gp.IsReadOnlyEvent(v.Root, req, s.readOnly) || res.Revision != s.state.Revision+1) ||
 		!changed && res.State != s.state ||
 		res.Refresh != "none" && res.Refresh != "view" && res.Refresh != "data" ||
 		remapped && v.ViewVersion == 1<<53-1 ||
@@ -418,7 +519,7 @@ func (s *EditorSession) eventLocked(ctx context.Context, req gp.EventRequest) (g
 	s.state = res.State
 	s.revision.Store(res.Revision)
 	s.rememberEffects(req, res)
-	if res.Refresh == "data" && grid {
+	if res.Refresh == "data" && grid && !hasCanvas && !hasBitmap {
 		// A data-only update keeps this mapping valid. Other splits must
 		// independently confirm their own mapping at the new revision.
 		v.Revision = res.Revision
@@ -483,6 +584,14 @@ func (s *EditorSession) Detach(ctx context.Context, id string) error {
 		return errors.New("plugin did not detach editor view")
 	}
 	delete(s.views, id)
+	delete(s.canvasVersions, id)
+	delete(s.bitmapSeqs, id)
+	for k, b := range s.shmBuffers {
+		if k.viewID == id {
+			b.close()
+			delete(s.shmBuffers, k)
+		}
+	}
 	s.viewCount.Store(int32(len(s.views)))
 	s.owner.hints.detach(s, id)
 	if s.batch != nil && s.batch.view == id {
@@ -499,6 +608,7 @@ func (s *EditorSession) Retire() {
 	if s.stopPages != nil {
 		s.stopPages()
 	}
+	s.closeSHMBuffersForView("", false)
 	s.manager.mu.Lock()
 	delete(s.manager.editorSessions, s)
 	s.manager.mu.Unlock()

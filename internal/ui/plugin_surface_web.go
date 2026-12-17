@@ -75,6 +75,8 @@ func (a *App) renderSurface(c *ui.Context, p theme.Palette, t *editorTab, pane i
 		return
 	}
 	a.bindGridPager(c, t, pane, blocked)
+	a.bindCanvasHost(t, pane, blocked)
+	a.bindBitmapHost(t, pane, blocked)
 	v.controls.Render(c, p, v.tree.Root, e.readOnly, blocked, a.fileEditorEmitter(t, pane))
 	if history := v.controls.history; history != "" {
 		v.controls.history = ""

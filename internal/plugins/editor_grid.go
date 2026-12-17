@@ -10,7 +10,9 @@ import (
 )
 
 type editorPageRead struct {
+	kind   string
 	view   string
+	node   string
 	cancel context.CancelFunc
 }
 
@@ -42,7 +44,7 @@ func (s *EditorSession) Query(ctx context.Context, req gp.RangeRequest) (gp.Rang
 	stop := context.AfterFunc(s.pageContext, cancel)
 	defer stop()
 
-	read := &editorPageRead{view: req.ViewID, cancel: cancel}
+	read := &editorPageRead{kind: "grid", view: req.ViewID, cancel: cancel}
 	s.mu.Lock()
 	view, ok := s.views[req.ViewID]
 	stale := &gp.RPCError{Code: gp.CodeStale, Message: "Grid view or document has changed"}
@@ -56,7 +58,7 @@ func (s *EditorSession) Query(ctx context.Context, req gp.RangeRequest) (gp.Rang
 	}
 	count := 0
 	for other := range s.readers {
-		if other.view == req.ViewID {
+		if other.kind == "grid" && other.view == req.ViewID {
 			count++
 		}
 	}

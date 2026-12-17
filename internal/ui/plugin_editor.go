@@ -82,6 +82,10 @@ func (e *fileEditor) hasNativeDraft() bool {
 	return e.views[0].controls.Dirty() || e.views[1].controls.Dirty()
 }
 
+func (e *fileEditor) hasRefreshBlockingDraft() bool {
+	return e.views[0].controls.BlocksRefresh() || e.views[1].controls.BlocksRefresh()
+}
+
 func (e *fileEditor) canUndo() bool {
 	// A draft will be submitted before undo. A restored dirty snapshot
 	// alone does not give the replacement process a history entry.
@@ -232,6 +236,177 @@ func (a *App) chooseFileEditor(path, id string, readOnly bool, scope string) {
 	if p.ID != "" {
 		a.beginFileEditor(t, p, readOnly)
 	}
+}
+
+// applyPluginEditorDefaults associates each compatible file extension declared
+// by pluginID with its editor when no user default exists yet (or always when
+// overwrite is true). Returns the number of suffixes updated.
+func (a *App) applyPluginEditorDefaults(pluginID string, overwrite bool) int {
+	if a.plugins.mgr == nil || pluginID == "" || a.cfg.Plugins.Disabled[pluginID] {
+		return 0
+	}
+	inst, ok := a.plugins.mgr.Instance(pluginID)
+	if !ok || len(inst.Manifest.Contributes.Editors) == 0 {
+		return 0
+	}
+	changed := 0
+	reg := a.plugins.mgr.Registry()
+	for _, ed := range inst.Manifest.Contributes.Editors {
+		qid := pluginID + "/" + ed.ID
+		for _, ext := range ed.Extensions {
+			suffix := strings.ToLower(strings.TrimSpace(ext))
+			if suffix == "" {
+				continue
+			}
+			if !overwrite && a.cfg.Plugins.EditorDefaults[suffix] != "" {
+				continue
+			}
+			var matched plugins.Registration[gp.EditorContribution]
+			for _, cand := range reg.MatchEditors("sample" + suffix) {
+				if cand.QualifiedID() == qid {
+					matched = cand
+					break
+				}
+			}
+			if matched.ID == "" {
+				continue
+			}
+			if _, _, err := a.plugins.mgr.EditorAccess(matched.ExtensionRef, "sample"+suffix, false); err != nil {
+				continue
+			}
+			if a.cfg.Plugins.EditorDefaults == nil {
+				a.cfg.Plugins.EditorDefaults = map[string]string{}
+			}
+			if a.cfg.Plugins.EditorDefaults[suffix] != qid {
+				a.cfg.Plugins.EditorDefaults[suffix] = qid
+				changed++
+			}
+		}
+	}
+	if changed > 0 {
+		a.persistSettings()
+	}
+	return changed
+}
+
+// clearPluginEditorDefaults removes user and workspace default associations
+// referencing pluginID, typically after uninstalling the plugin.
+func (a *App) clearPluginEditorDefaults(pluginID string) {
+	if pluginID == "" {
+		return
+	}
+	prefix := pluginID + "/"
+	userChanged := false
+	for suffix, qid := range a.cfg.Plugins.EditorDefaults {
+		if strings.HasPrefix(qid, prefix) {
+			delete(a.cfg.Plugins.EditorDefaults, suffix)
+			userChanged = true
+		}
+	}
+	if userChanged {
+		a.persistSettings()
+	}
+	wsChanged := false
+	for suffix, qid := range a.plugins.editorDefaults {
+		if strings.HasPrefix(qid, prefix) {
+			delete(a.plugins.editorDefaults, suffix)
+			wsChanged = true
+		}
+	}
+	if wsChanged {
+		a.saveSession()
+	}
+}
+
+func (a *App) pluginEditorDefaultState(pluginID string, ed gp.EditorContribution) (allDefault, anyDefault bool) {
+	if pluginID == "" || len(ed.Extensions) == 0 {
+		return false, false
+	}
+	qid := pluginID + "/" + ed.ID
+	total := 0
+	matched := 0
+	for _, ext := range ed.Extensions {
+		suffix := strings.ToLower(strings.TrimSpace(ext))
+		if suffix == "" {
+			continue
+		}
+		total++
+		if a.cfg.Plugins.EditorDefaults[suffix] == qid {
+			matched++
+		}
+	}
+	return total > 0 && matched == total, matched > 0
+}
+
+func (a *App) setPluginEditorDefault(pluginID string, ed gp.EditorContribution, enable bool) {
+	if a.plugins.mgr == nil || pluginID == "" {
+		return
+	}
+	qid := pluginID + "/" + ed.ID
+	changed := false
+	if enable {
+		reg := a.plugins.mgr.Registry()
+		for _, ext := range ed.Extensions {
+			suffix := strings.ToLower(strings.TrimSpace(ext))
+			if suffix == "" {
+				continue
+			}
+			var matched plugins.Registration[gp.EditorContribution]
+			for _, cand := range reg.MatchEditors("sample" + suffix) {
+				if cand.QualifiedID() == qid {
+					matched = cand
+					break
+				}
+			}
+			if matched.ID == "" {
+				continue
+			}
+			if _, _, err := a.plugins.mgr.EditorAccess(matched.ExtensionRef, "sample"+suffix, false); err != nil {
+				continue
+			}
+			if a.cfg.Plugins.EditorDefaults == nil {
+				a.cfg.Plugins.EditorDefaults = map[string]string{}
+			}
+			if a.cfg.Plugins.EditorDefaults[suffix] != qid {
+				a.cfg.Plugins.EditorDefaults[suffix] = qid
+				changed = true
+			}
+		}
+	} else {
+		for _, ext := range ed.Extensions {
+			suffix := strings.ToLower(strings.TrimSpace(ext))
+			if suffix != "" && a.cfg.Plugins.EditorDefaults[suffix] == qid {
+				delete(a.cfg.Plugins.EditorDefaults, suffix)
+				changed = true
+			}
+		}
+	}
+	if changed {
+		a.persistSettings()
+	}
+}
+
+// matchingPluginEditor returns the first enabled, approved, compatible plugin
+// editor for absPath, along with its access mode ("edit" or "read") and display name.
+func (a *App) matchingPluginEditor(absPath string) (plugins.Registration[gp.EditorContribution], string, string, bool) {
+	if a.plugins.mgr == nil || absPath == "" {
+		return plugins.Registration[gp.EditorContribution]{}, "", "", false
+	}
+	for _, cand := range a.plugins.mgr.Registry().MatchEditors(absPath) {
+		mode, _, err := a.plugins.mgr.EditorAccess(cand.ExtensionRef, absPath, false)
+		if err != nil {
+			continue
+		}
+		name := cand.Value.Title
+		if inst, ok := a.plugins.mgr.Instance(cand.PluginID); ok && strings.TrimSpace(inst.Manifest.Name) != "" {
+			name = strings.TrimSpace(inst.Manifest.Name)
+		}
+		if name == "" {
+			name = cand.PluginID
+		}
+		return cand, mode, name, true
+	}
+	return plugins.Registration[gp.EditorContribution]{}, "", "", false
 }
 
 func (a *App) beginFileEditor(t *editorTab, p plugins.Registration[gp.EditorContribution], readOnly bool) {
@@ -400,6 +575,8 @@ func (a *App) detachSplitFileEditor(t *editorTab) bool {
 	}
 	id, s := e.views[1].id, e.session
 	e.views[1].controls.pager.close()
+	e.views[1].controls.closeCanvases()
+	e.views[1].controls.closeBitmaps()
 	e.views[1].closeWebPage()
 	e.views[1] = fileEditorView{}
 	if id != "" && s != nil && s.Alive() {

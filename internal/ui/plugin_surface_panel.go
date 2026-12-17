@@ -209,7 +209,7 @@ func (a *App) invalidateSurface(session *plugins.EditorSession, update gp.Invali
 
 func (a *App) refreshSurfaceIfReady(t *editorTab) {
 	e := t.surface
-	if e == nil || !e.refreshRequested || e.busy || e.request != nil || e.refreshFailed || e.hasNativeDraft() || e.hasPageDraft() {
+	if e == nil || !e.refreshRequested || e.busy || e.request != nil || e.refreshFailed || e.hasRefreshBlockingDraft() || e.hasPageDraft() {
 		return
 	}
 	e.refreshRequested = false

@@ -556,6 +556,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		a.startupUpdateTimer = time.AfterFunc(2500*time.Millisecond, func() {
 			a.postUI(func() {
 				a.checkForUpdatesAsync(false)
+				a.checkPluginUpdatesOnStartupAsync()
 			})
 		})
 		a.syncMu.Unlock()

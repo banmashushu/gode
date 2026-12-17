@@ -33,6 +33,7 @@ func (s *EditorSession) writeLocked(ctx context.Context, purpose string, commit 
 	if err = ctx.Err(); err != nil {
 		return false, err
 	}
+	s.cancelPageReadsLocked("")
 	req := gp.PrepareSaveRequest{SessionID: s.id, SaveID: randomHex(16), Revision: s.state.Revision, Purpose: purpose}
 	// A missing size is not an authorization to replace the file with
 	// zero bytes. A missing revision is not revision zero either.

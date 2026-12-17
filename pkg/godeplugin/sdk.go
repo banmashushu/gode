@@ -247,7 +247,7 @@ func (s *Server) Serve(ctx context.Context, r io.Reader) error {
 				cancel()
 				if busy && !duplicate {
 					code := CodeLimit
-					if req.Method == MethodSurfaceQuery {
+					if req.Method == MethodSurfaceQuery || req.Method == MethodSurfaceCanvas || req.Method == MethodSurfaceBitmapRender {
 						code = CodeBusy
 					}
 					_ = s.writeResponse(req.ID, nil, &RPCError{Code: code, Message: "Too many outstanding editor requests"})
@@ -353,14 +353,15 @@ func (s *Server) dispatch(ctx context.Context, method string, params json.RawMes
 		}
 		res, err := s.handler.CallMCPTool(ctx, p)
 		return wrapResult(res, err)
-	case MethodSurfaceOpen, MethodSurfaceLoad, MethodSurfaceView, MethodSurfaceQuery, MethodSurfaceEvent,
+	case MethodSurfaceOpen, MethodSurfaceLoad, MethodSurfaceView, MethodSurfaceQuery, MethodSurfaceCanvas,
+		MethodSurfaceBitmapRender, MethodSurfaceBitmapAttach, MethodSurfaceBitmapDetach, MethodSurfaceEvent,
 		MethodSurfaceStatus, MethodSurfacePrepareSave, MethodSurfaceReadOutput,
 		MethodSurfaceFinishSave, MethodSurfaceDetach, MethodSurfaceClose, MethodSurfaceEffectResult:
 		timeout := 30 * time.Second
 		switch method {
-		case MethodSurfaceView, MethodSurfaceQuery, MethodSurfaceStatus:
+		case MethodSurfaceView, MethodSurfaceQuery, MethodSurfaceCanvas, MethodSurfaceStatus, MethodSurfaceBitmapAttach, MethodSurfaceBitmapDetach:
 			timeout = 3 * time.Second
-		case MethodSurfaceEvent, MethodSurfaceEffectResult:
+		case MethodSurfaceBitmapRender, MethodSurfaceEvent, MethodSurfaceEffectResult:
 			timeout = 5 * time.Second
 		}
 		ctx, cancel := context.WithTimeout(ctx, timeout)

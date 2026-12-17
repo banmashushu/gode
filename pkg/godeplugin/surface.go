@@ -1,6 +1,9 @@
 package godeplugin
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+)
 
 // The surface and editor capabilities extend the v1 handshake without
 // changing the legacy Handler interface or document/open.
@@ -17,15 +20,21 @@ const (
 	MethodSurfaceClose        = "surface/close"
 	MethodSurfaceEffectResult = "surface/effectResult"
 	MethodSurfaceInvalidate   = "surface/invalidate"
+	MethodSurfaceCanvas       = "surface/canvas"
+	MethodSurfaceBitmapRender = "surface/bitmapRender"
+	MethodSurfaceBitmapAttach = "surface/bitmapAttach"
+	MethodSurfaceBitmapDetach = "surface/bitmapDetach"
 	MethodSubscriptions       = "plugin/subscriptions"
 	MethodWorkspaceEvent      = "workspace/event"
 	MethodCancelRequest       = "$/cancelRequest"
 
-	MaxChunkBytes    = 512 << 10
-	MaxDocumentBytes = 64 << 20
-	MaxViewBytes     = 1 << 20
-	MaxViewNodes     = 2000
-	MaxViewDepth     = 32
+	MaxChunkBytes      = 512 << 10
+	MaxDocumentBytes   = 64 << 20
+	MaxViewBytes       = 1 << 20
+	MaxCanvasBytes     = 4 << 20
+	MaxBitmapJSONBytes = 4 << 20
+	MaxViewNodes       = 2000
+	MaxViewDepth       = 32
 )
 
 const (
@@ -58,12 +67,24 @@ type Source struct {
 	SHA256     string `json:"sha256"`
 }
 
+// CapabilityList is used via optional pointer on OpenRequest so OpenRequest
+// remains comparable for existing Go SDK consumers.
+type CapabilityList []string
+
 type OpenRequest struct {
-	SessionID  string  `json:"sessionId"`
-	ProviderID string  `json:"providerId"`
-	Mode       string  `json:"mode"`
-	Renderer   string  `json:"renderer"`
-	Source     *Source `json:"source,omitempty"`
+	SessionID          string          `json:"sessionId"`
+	ProviderID         string          `json:"providerId"`
+	Mode               string          `json:"mode"`
+	Renderer           string          `json:"renderer"`
+	RenderCapabilities *CapabilityList `json:"renderCapabilities,omitempty"`
+	Source             *Source         `json:"source,omitempty"`
+}
+
+func (r OpenRequest) EffectiveRenderCapabilities() []string {
+	if r.RenderCapabilities == nil {
+		return nil
+	}
+	return slices.Clone(*r.RenderCapabilities)
 }
 
 type OpenResult struct {
@@ -114,6 +135,18 @@ type NodeProps struct {
 	SortColumn    string          `json:"sortColumn,omitempty"`
 	SortDirection string          `json:"sortDirection,omitempty"`
 	Filter        string          `json:"filter,omitempty"`
+
+	// Extended native widget properties (ui.widgets/1)
+	Card     *CardProps     `json:"card,omitempty"`
+	Divider  *DividerProps  `json:"divider,omitempty"`
+	Progress *ProgressProps `json:"progress,omitempty"`
+	Markdown *MarkdownProps `json:"markdown,omitempty"`
+	Image    *ImageProps    `json:"image,omitempty"`
+	Split    *SplitProps    `json:"split,omitempty"`
+	List     *ListProps     `json:"list,omitempty"`
+	Tree     *TreeProps     `json:"tree,omitempty"`
+	Canvas   *CanvasProps   `json:"canvas,omitempty"`
+	Bitmap   *BitmapProps   `json:"bitmap,omitempty"`
 }
 
 type Node struct {

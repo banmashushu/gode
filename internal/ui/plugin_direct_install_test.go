@@ -50,10 +50,17 @@ func writeDirectArchive(t *testing.T, path, manifest, program string) string {
 func directInstallApp(t *testing.T) (*App, func(string), func()) {
 	t.Helper()
 	dir := t.TempDir()
-	mgr := plugins.NewManager(plugins.ManagerOptions{UserPluginsDir: dir, AssetCacheDir: t.TempDir()})
+	mgr := plugins.NewManager(plugins.ManagerOptions{
+		UserPluginsDir:   dir,
+		AssetCacheDir:    t.TempDir(),
+		HostCapabilities: plugins.DesktopCapabilities(false),
+	})
 	t.Cleanup(mgr.Close)
 	events := make(chan func(), 32)
-	a := &App{testPostUIHook: func(fn func()) { events <- fn }}
+	a := &App{
+		cfgPath:        filepath.Join(t.TempDir(), "settings.json"),
+		testPostUIHook: func(fn func()) { events <- fn },
+	}
 	a.plugins.mgr = mgr
 	a.plugins.installer = plugins.NewInstaller(dir, mgr)
 	a.openSettings("plugins")

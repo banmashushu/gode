@@ -473,6 +473,8 @@ func (a *App) applyMigratedSurface(r *editorMigration, pagesOnly bool) {
 		}
 		v.controls.pager.close()
 		v.controls.pager = nil
+		v.controls.resetCanvasBindings()
+		v.controls.resetBitmapBindings()
 		v.updateTree(r.move.Views[v.id], e.readOnly)
 	}
 	e.problem = ""

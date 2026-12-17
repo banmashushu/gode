@@ -70,11 +70,13 @@ func (a *App) fileEditorEvent(t *editorTab, pane int, node, typ string, payload 
 	picker := a.surfacePicker()
 	for i := range e.views {
 		e.views[i].controls.pager.suspend()
+		e.views[i].controls.suspendCanvases()
+		e.views[i].controls.suspendBitmaps()
 	}
 	ids := [2]string{e.views[0].id, e.views[1].id}
 	provider, version := e.plugin.QualifiedID(), e.plugin.Version
 	e.busy = true
-	viewOnly := typ == "select" || typ == "grid.sort" || typ == "grid.filter"
+	viewOnly := typ == "select" || typ == "grid.sort" || typ == "grid.filter" || gp.IsViewOnlyWidgetEvent(typ) || gp.IsReadOnlyEvent(v.tree.Root, req, e.readOnly)
 	e.editing = !viewOnly
 	e.problem = ""
 	go func() {
@@ -109,7 +111,7 @@ func (a *App) fileEditorEvent(t *editorTab, pane int, node, typ string, payload 
 				if id == "" || !changed && (i != pane || res.Refresh == "none" && res.ViewVersion <= req.ViewVersion) {
 					continue
 				}
-				if i == pane && res.Refresh == "data" && res.ViewVersion <= req.ViewVersion && gp.HasGrid(initiating.Root) {
+				if i == pane && res.Refresh == "data" && res.ViewVersion <= req.ViewVersion && gp.HasGrid(initiating.Root) && !gp.HasCanvas(initiating.Root) && !gp.HasBitmap(initiating.Root) {
 					trees[i] = initiating
 					trees[i].Revision = res.Revision
 					continue
@@ -138,6 +140,12 @@ func (a *App) fileEditorEvent(t *editorTab, pane int, node, typ string, payload 
 			if err != nil {
 				if !viewOnly && !s.Alive() && !changed {
 					e.uncertain = true
+				}
+				var rpc *gp.RPCError
+				if errors.As(err, &rpc) && rpc.Code == gp.CodeStale && (typ == "canvas.dragEnd" || gp.IsCanvasReadOnlyEvent(typ) || gp.IsBitmapReadOnlyEvent(typ)) {
+					// Automatically re-pull authoritative views and canvas scene after CodeStale
+					// without replaying the rejected mutation (H3).
+					e.refreshRequested = true
 				}
 				a.failFileEditorAction(t, err)
 				return

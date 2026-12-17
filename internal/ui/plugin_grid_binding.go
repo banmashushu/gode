@@ -26,6 +26,8 @@ func (g *gridPager) suspend() {
 func (e *fileEditor) closeViews() {
 	for i := range e.views {
 		e.views[i].controls.pager.close()
+		e.views[i].controls.closeCanvases()
+		e.views[i].controls.closeBitmaps()
 		e.views[i].closeWebPage()
 	}
 }
@@ -34,6 +36,12 @@ func (v *fileEditorView) updateTree(tree gp.ViewResult, readOnly bool) {
 	v.tree = tree
 	if g := v.controls.pager; g != nil {
 		g.setVersion(tree.Revision, tree.ViewVersion)
+	}
+	if h := v.controls.canvasHost; h != nil {
+		h.revision, h.version = tree.Revision, tree.ViewVersion
+	}
+	if h := v.controls.bitmapHost; h != nil {
+		h.revision, h.version = tree.Revision, tree.ViewVersion
 	}
 	v.controls.Sync(tree.Root, readOnly)
 }
@@ -126,6 +134,8 @@ func (a *App) finishGridFrame() {
 			g.suspend()
 		}
 	}
+	a.finishCanvasFrame()
+	a.finishBitmapFrame()
 }
 
 func (v *nativeSurfaceView) syncGrid(n *gp.Node, disabled, locked bool) {

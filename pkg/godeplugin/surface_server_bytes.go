@@ -78,7 +78,7 @@ func (r *editorRegistry) open(ctx context.Context, req OpenRequest) (OpenResult,
 	// A panel starts without creating a disk-backed file. The reservation
 	// holds its gate, not the registry lock, while plugin code is running.
 	defer func() { <-s.gate }()
-	model, initial, err := s.provider.Open(ctx, req, nil)
+	model, initial, err := s.provider.Open(ctx, s.effectiveOpenRequest(), nil)
 	s.model = model
 	if err == nil {
 		err = ctx.Err()
@@ -135,12 +135,15 @@ func (r *editorRegistry) reserve(req OpenRequest) (*editorSession, error) {
 	if len(r.sessions) >= 64 {
 		return nil, viewError(CodeLimit, "Too many editor sessions")
 	}
+	renderCaps, err := sessionRenderCaps(native, p.options, r.caps, req.RenderCapabilities)
+	if err != nil {
+		return nil, err
+	}
 	var data *editorBytes
 	if !panel {
 		if err := validateSnapshot(req); err != nil {
 			return nil, err
 		}
-		var err error
 		data, err = newEditorBytes()
 		if err != nil {
 			return nil, err
@@ -150,7 +153,7 @@ func (r *editorRegistry) reserve(req OpenRequest) (*editorSession, error) {
 		r.sessions = make(map[string]*editorSession)
 	}
 	s := &editorSession{
-		open: req, provider: p.provider, grid: native && p.options.Grid && r.grid, source: data, caps: r.caps,
+		open: req, provider: p.provider, grid: slices.Contains(renderCaps, CapabilityGrid), source: data, caps: r.caps, renderCaps: renderCaps,
 		gate: make(chan struct{}, 1), views: make(map[string]ViewResult),
 	}
 	if panel {
@@ -158,6 +161,67 @@ func (r *editorRegistry) reserve(req OpenRequest) (*editorSession, error) {
 	}
 	r.sessions[req.SessionID] = s
 	return s, nil
+}
+
+// effectiveOpenRequest returns a copy of the session's OpenRequest whose
+// RenderCapabilities reflects the exact authorized subset (never raw input).
+func (s *editorSession) effectiveOpenRequest() OpenRequest {
+	req := s.open
+	if len(s.renderCaps) > 0 {
+		list := CapabilityList(slices.Clone(s.renderCaps))
+		req.RenderCapabilities = &list
+	} else {
+		req.RenderCapabilities = nil
+	}
+	return req
+}
+
+// sessionRenderCaps computes the narrowest set of native rendering capabilities
+// permitted for a single session: negotiated process caps ∩ provider options ∩
+// optional host-selected RenderCapabilities (from surface/open).
+func sessionRenderCaps(native bool, opt SurfaceOptions, negotiated []string, requested *CapabilityList) ([]string, error) {
+	if !native {
+		if requested != nil && len(*requested) > 0 {
+			return nil, viewError(CodeUnsupported, "Native renderCapabilities invalid for non-native renderer")
+		}
+		return nil, nil
+	}
+	allowed := []string{CapabilityNative}
+	if opt.Grid && slices.Contains(negotiated, CapabilityGrid) {
+		allowed = append(allowed, CapabilityGrid)
+	}
+	if slices.Contains(negotiated, CapabilityProviders) {
+		if opt.Widgets && slices.Contains(negotiated, CapabilityWidgets) {
+			allowed = append(allowed, CapabilityWidgets)
+		}
+		if opt.Canvas && slices.Contains(negotiated, CapabilityCanvas) {
+			allowed = append(allowed, CapabilityCanvas)
+		}
+		if opt.Bitmap && slices.Contains(negotiated, CapabilityBitmap) {
+			allowed = append(allowed, CapabilityBitmap)
+			if opt.BitmapSHM && slices.Contains(negotiated, CapabilityBitmapSHM) {
+				allowed = append(allowed, CapabilityBitmapSHM)
+			}
+		}
+	}
+	if requested != nil {
+		narrowed := make([]string, 0, len(allowed))
+		for _, c := range allowed {
+			if slices.Contains(*requested, c) {
+				narrowed = append(narrowed, c)
+			}
+		}
+		if !slices.Contains(narrowed, CapabilityNative) {
+			return nil, viewError(CodeUnsupported, "Native renderer requires ui.native/1 in renderCapabilities")
+		}
+		// Enforce SHM => Bitmap => Native even after host narrowing (M1).
+		if !slices.Contains(narrowed, CapabilityBitmap) {
+			narrowed = slices.DeleteFunc(narrowed, func(c string) bool { return c == CapabilityBitmapSHM })
+		}
+		allowed = narrowed
+	}
+	slices.Sort(allowed)
+	return slices.Compact(allowed), nil
 }
 
 func validDigest(digest string) bool {
@@ -231,7 +295,7 @@ func (s *editorSession) load(ctx context.Context, chunk encodedChunk) (LoadResul
 		return LoadResult{}, err
 	}
 
-	open := s.open
+	open := s.effectiveOpenRequest()
 	metadata := *src
 	open.Source = &metadata
 	model, state, err := s.provider.Open(ctx, open, verifiedSnapshot{b.file, b.size, src.SHA256})

@@ -130,7 +130,13 @@ func (p *Instance) providerCapabilitiesLocked(ref ExtensionRef) []string {
 	}
 	caps := slices.Clone(p.capabilities)
 	if !slices.Contains(caps, godeplugin.CapabilityProviders) {
-		return caps
+		return slices.DeleteFunc(caps, func(c string) bool {
+			switch c {
+			case godeplugin.CapabilityWidgets, godeplugin.CapabilityCanvas, godeplugin.CapabilityBitmap, godeplugin.CapabilityBitmapSHM:
+				return true
+			}
+			return false
+		})
 	}
 	provider, ok := p.providers[ref.ID]
 	if !ok || provider.Panel != (ref.Point == "panels") {
@@ -144,6 +150,14 @@ func (p *Instance) providerCapabilitiesLocked(ref ExtensionRef) []string {
 			return !provider.WebView
 		case godeplugin.CapabilityGrid:
 			return !provider.Grid || !provider.Native
+		case godeplugin.CapabilityWidgets:
+			return !provider.Widgets || !provider.Native
+		case godeplugin.CapabilityCanvas:
+			return !provider.Canvas || !provider.Native
+		case godeplugin.CapabilityBitmap:
+			return !provider.Bitmap || !provider.Native
+		case godeplugin.CapabilityBitmapSHM:
+			return !provider.BitmapSHM || !provider.Bitmap || !provider.Native
 		}
 		return false
 	})

@@ -54,10 +54,11 @@ type InstalledManifest struct {
 // ExtensionApprovalRequired describes a verified direct archive. No plugin
 // was replaced. A retry must pin SHA256 to the archive the user reviewed.
 type ExtensionApprovalRequired struct {
-	PluginID    string
-	Version     string
-	SHA256      string
-	Permissions []string
+	PluginID         string
+	Version          string
+	SHA256           string
+	Permissions      []string
+	EditorExtensions []string
 }
 
 func (e *ExtensionApprovalRequired) Error() string {
@@ -174,20 +175,76 @@ func (ins *Installer) PermissionReview(id string, requested []string) ([]string,
 	return PermissionDiff(have, requested), installed
 }
 
-func (m *Manager) Compatibility(ver RegistryVersion) string {
-	if ver.ProtocolVersion != 0 && ver.ProtocolVersion != godeplugin.ProtocolVersion {
-		return "unsupported"
+// CompatibilityReport describes whether a marketplace version can run on this
+// host and lists the concrete reasons when it is incompatible.
+type CompatibilityReport struct {
+	Status              string
+	ProtocolMismatch    bool
+	RequiredProtocol    int
+	HostProtocol        int
+	VersionMismatch     bool
+	RequiredGodeVersion string
+	CurrentGodeVersion  string
+	MissingPlatform     bool
+	Platform            string
+	MissingCapabilities []string
+}
+
+func (m *Manager) CompatibilityReport(ver RegistryVersion) CompatibilityReport {
+	rep := CompatibilityReport{
+		HostProtocol: godeplugin.ProtocolVersion,
+		Platform:     PlatformKey(runtime.GOOS, runtime.GOARCH),
 	}
-	if m.cfgProvider != nil && !VersionSatisfies(m.cfgProvider.GodeVersion(), ver.MinGodeVersion) {
-		return "unsupported"
+	if ver.ProtocolVersion != 0 && ver.ProtocolVersion != godeplugin.ProtocolVersion {
+		rep.ProtocolMismatch = true
+		rep.RequiredProtocol = ver.ProtocolVersion
+	}
+	if m.cfgProvider != nil {
+		cur := m.cfgProvider.GodeVersion()
+		if !VersionSatisfies(cur, ver.MinGodeVersion) {
+			rep.VersionMismatch = true
+			rep.RequiredGodeVersion = ver.MinGodeVersion
+			rep.CurrentGodeVersion = cur
+		}
 	}
 	if _, ok := ver.ArtifactForPlatform("", ""); !ok {
-		return "unsupported"
+		rep.MissingPlatform = true
+	}
+	if rep.ProtocolMismatch || rep.VersionMismatch || rep.MissingPlatform {
+		rep.Status = "unsupported"
+		return rep
 	}
 	if ver.CapabilityProfile == nil {
-		return "unspecified"
+		rep.Status = "unspecified"
+		return rep
 	}
-	return ver.CapabilityProfile.Compatibility(m.hostCapabilities)
+	rep.Status = ver.CapabilityProfile.Compatibility(m.hostCapabilities)
+	if rep.Status == "unsupported" || rep.Status == "partial" {
+		missingSet := make(map[string]bool)
+		for _, prov := range ver.CapabilityProfile.Providers {
+			supported := false
+			for _, alt := range prov.Alternatives {
+				if len(alt) > 0 && !slices.ContainsFunc(alt, func(c string) bool { return !godeplugin.ValidCapability(c) || !slices.Contains(m.hostCapabilities, c) }) {
+					supported = true
+					break
+				}
+			}
+			if !supported && len(prov.Alternatives) > 0 {
+				for _, c := range prov.Alternatives[0] {
+					if !slices.Contains(m.hostCapabilities, c) && !missingSet[c] {
+						missingSet[c] = true
+						rep.MissingCapabilities = append(rep.MissingCapabilities, c)
+					}
+				}
+			}
+		}
+		slices.Sort(rep.MissingCapabilities)
+	}
+	return rep
+}
+
+func (m *Manager) Compatibility(ver RegistryVersion) string {
+	return m.CompatibilityReport(ver).Status
 }
 
 // InstallFromRegistry downloads, SHA-256 verifies, safely extracts, and hot-activates
@@ -279,12 +336,29 @@ type installRequest struct {
 	OnProgress        func(InstallProgress)
 }
 
+func manifestEditorExtensions(mf godeplugin.Manifest) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, ed := range mf.Contributes.Editors {
+		for _, ext := range ed.Extensions {
+			norm := strings.ToLower(strings.TrimSpace(ext))
+			if norm == "" || seen[norm] {
+				continue
+			}
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
 func (req installRequest) approvedPermissions(mf godeplugin.Manifest, digest string) ([]string, error) {
 	if mf.Contributes.HasExtensions() {
 		if !req.FromRegistry && req.GrantedPerms == nil {
 			return nil, &ExtensionApprovalRequired{
 				PluginID: mf.ID, Version: mf.Version, SHA256: digest,
-				Permissions: slices.Clone(mf.Permissions),
+				Permissions:      slices.Clone(mf.Permissions),
+				EditorExtensions: manifestEditorExtensions(mf),
 			}
 		}
 		for _, perm := range mf.Permissions {

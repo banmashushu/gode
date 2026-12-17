@@ -502,6 +502,7 @@ func (a *App) csvPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 				ui.SearchField(c.Key("csv-search:"+absPath), &st.filter).Width(170).
 					Placeholder(a.tr("筛选单元格...", "Filter cells..."))
 			}
+			a.renderBuiltInPluginEditorBtn(c, p, absPath)
 			if wincPillBtn(c, p, "csv-mode-table", a.tr("表格", "Table"), !st.rawSource) {
 				st.rawSource = false
 			}

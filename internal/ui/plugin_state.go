@@ -87,13 +87,16 @@ type pluginWorkflowRunState struct {
 }
 
 type pluginPermConfirmState struct {
-	PluginID    string
-	Open        bool
-	Title       string
-	Subtitle    string
-	Permissions []string
-	IsUpgrade   bool
-	OnConfirm   func()
+	PluginID           string
+	Open               bool
+	Title              string
+	Subtitle           string
+	Permissions        []string
+	IsUpgrade          bool
+	OfferDefaultEditor bool
+	SetAsDefaultEditor bool
+	DefaultExtensions  []string
+	OnConfirm          func()
 }
 
 type pluginMarketplaceUIState struct {
@@ -104,6 +107,8 @@ type pluginMarketplaceUIState struct {
 	FetchErrs       []plugins.RegistryFetchError
 	Loading         bool
 	LoadedOnce      bool
+	StartupChecked  bool
+	StartupNotified bool
 	SelectedID      string
 	ReadmeCache     map[string]string
 	ReadmeLoading   map[string]bool
@@ -157,6 +162,8 @@ type pluginUIState struct {
 	lastDark               bool
 	lastLocale             string
 	visibleGrids           map[*gridPager]bool
+	visibleCanvases        map[*canvasHost]bool
+	visibleBitmaps         map[*bitmapHost]bool
 	gridCopySeq            uint64
 	editorDefaults         map[string]string
 	splitPercent           float32

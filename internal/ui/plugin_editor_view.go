@@ -65,6 +65,37 @@ func (a *App) openWithMenu(m *ui.Menu, path string) {
 	})
 }
 
+// renderBuiltInPluginEditorBtn renders a quick-switch button inside built-in
+// read-only preview bars (e.g. CSV/TSV/XLSX) when an approved plugin editor
+// is available for absPath.
+func (a *App) renderBuiltInPluginEditorBtn(c *ui.Context, p theme.Palette, absPath string) {
+	cand, mode, name, ok := a.matchingPluginEditor(absPath)
+	if !ok {
+		return
+	}
+	label := a.tr("用 "+name+" 打开", "Open with "+name)
+	if mode == "edit" {
+		label = a.tr("用 "+name+" 编辑", "Edit with "+name)
+	}
+	tip := fmt.Sprintf(
+		a.tr("切换到 %s（%s）· 右键文件或标签可设为默认", "Switch to %s (%s) · Right-click file or tab to set as default"),
+		cand.Value.Title, cand.PluginID,
+	)
+	btn := ui.Row(c.Key("preview-plugin-edit:"+absPath)).Height(24).Padding(0, 10).Gap(5).Center().Shrink(0).
+		Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(label).Tooltip(tip).
+		Background(p.Accent.Alpha(0.14)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.45)).
+		Transition(theme.HoverTransition())
+	if btn.Hovered() {
+		btn.Background(p.Accent.Alpha(0.24)).BorderColor(p.Accent.Alpha(0.70))
+	}
+	btn.Children(func() {
+		ui.Text(c, label).FontSize(11.5).Bold().TextColor(p.Accent).SingleLine()
+	})
+	if btn.Clicked() {
+		a.chooseFileEditor(absPath, cand.QualifiedID(), false, "")
+	}
+}
+
 func (a *App) visibleFileEditor(c *ui.Context, tab *editorTab) (*editorTab, int) {
 	if a.activeDiffKey != "" || a.page != 0 || a.plugins.activeTabKey != "" || a.pr.activeTabKey != "" {
 		return nil, 0
@@ -208,6 +239,35 @@ func (a *App) fileEditorToolbar(c *ui.Context, p theme.Palette, t *editorTab, pa
 			a.openWithMenu(m, t.doc.AbsPath)
 			a.surfaceActionsMenu(m, e.command(pane, "editor.context"))
 		})
+		if ready && !e.readOnly && e.plugin.PluginID != "" {
+			suffix := a.editorSuffix(t.doc.AbsPath)
+			qid := e.plugin.QualifiedID()
+			if suffix != "" && a.cfg.Plugins.EditorDefaults[suffix] != qid && a.plugins.editorDefaults[suffix] != qid {
+				defLabel := a.tr("设为默认", "Set as Default")
+				tip := fmt.Sprintf(a.tr("始终使用此插件打开 %s 文件", "Always open %s files with this plugin"), suffix)
+				btn := ui.Row(c.Key("editor-set-default")).Height(22).Padding(0, 8).Center().Shrink(0).
+					Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(defLabel).Tooltip(tip).
+					Background(p.Hover).BorderWidth(1).BorderColor(p.Border).Transition(theme.HoverTransition())
+				if btn.Hovered() {
+					btn.Background(p.CurrentFile).BorderColor(p.Accent.Alpha(0.5))
+				}
+				btn.Children(func() {
+					ui.Text(c, defLabel).FontSize(11).TextColor(p.TextMuted).SingleLine()
+				})
+				if btn.Clicked() {
+					if a.cfg.Plugins.EditorDefaults == nil {
+						a.cfg.Plugins.EditorDefaults = map[string]string{}
+					}
+					a.cfg.Plugins.EditorDefaults[suffix] = qid
+					a.persistSettings()
+					a.notifyToast(
+						a.tr("已设为默认编辑器", "Default Editor Updated"),
+						fmt.Sprintf("%s → %s", suffix, e.plugin.Value.Title),
+						"ok",
+					)
+				}
+			}
+		}
 		ui.Box(c).Grow(1)
 		if ready {
 			a.surfaceTitleActions(c, e, pane, "editor.title")

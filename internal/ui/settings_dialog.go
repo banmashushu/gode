@@ -170,6 +170,9 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 						if item.id == "about" && (a.updateResult.HasUpdate || a.updateNeedsRelaunch) {
 							ui.Box(c).Width(7).Height(7).Radius(3.5).Background(p.Accent)
 						}
+						if item.id == "plugins" && a.pluginUpdateCount() > 0 {
+							ui.Box(c).Width(7).Height(7).Radius(3.5).Background(p.Accent)
+						}
 					})
 					if row.Clicked() {
 						a.settingsPage = item.id

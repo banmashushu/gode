@@ -185,7 +185,11 @@ func (a *App) pluginCenter(c *ui.Context, p theme.Palette) {
 			}
 		}
 		ui.Row(c).Height(35).AlignItems(ui.Center).Shrink(0).Padding(0, 7).FillWidth().BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-			if wincPillBtn(c, p, "center-market", a.tr("插件市场", "Marketplace"), false) {
+			marketLabel := a.tr("插件市场", "Marketplace")
+			if n := a.pluginUpdateCount(); n > 0 {
+				marketLabel = fmt.Sprintf(a.tr("插件市场 · %d 可更新", "Marketplace · %d"), n)
+			}
+			if wincPillBtn(c, p, "center-market", marketLabel, false) {
 				a.plugins.market.SubTab = "discover"
 				a.openSettings("plugins")
 			}
@@ -200,6 +204,8 @@ func (a *App) pluginCenter(c *ui.Context, p theme.Palette) {
 
 func categoryIcon(category string) theme.IconSpec {
 	switch category {
+	case "editor":
+		return theme.IconCode
 	case "collaboration":
 		return theme.IconBook
 	case "ai":

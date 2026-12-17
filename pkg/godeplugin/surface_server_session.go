@@ -48,6 +48,12 @@ func (r *editorRegistry) dispatch(ctx context.Context, method string, raw json.R
 	if method == MethodSurfaceQuery {
 		return s.query(ctx, raw)
 	}
+	if method == MethodSurfaceCanvas {
+		return s.fetchCanvas(ctx, raw)
+	}
+	if method == MethodSurfaceBitmapRender {
+		return s.renderBitmap(ctx, raw)
+	}
 	if method == MethodSurfaceEvent {
 		return receive(ctx, raw, func(ctx context.Context, req EventRequest) (EventResult, error) {
 			return r.event(ctx, s, req)
@@ -100,6 +106,10 @@ func (r *editorRegistry) dispatch(ctx context.Context, method string, raw json.R
 		return receive(ctx, raw, s.finishSave)
 	case MethodSurfaceDetach:
 		return receive(ctx, raw, s.detach)
+	case MethodSurfaceBitmapAttach:
+		return s.attachBitmapSHM(ctx, raw)
+	case MethodSurfaceBitmapDetach:
+		return s.detachBitmapSHM(ctx, raw)
 	default:
 		return nil, viewError(CodeMethodNotFound, "Unknown editor method %q", method)
 	}
@@ -136,6 +146,7 @@ func (r *editorRegistry) release(ctx context.Context, s *editorSession) error {
 	delete(r.sessions, s.open.SessionID)
 	r.released = appendRecent(r.released, s.open.SessionID)
 	r.mu.Unlock()
+	s.detachViewSHMBuffers("")
 	if s.output != nil {
 		s.output.data.discard()
 	}
@@ -213,20 +224,54 @@ func (s *editorSession) view(ctx context.Context, req ViewRequest) (ViewResult, 
 	if err != nil {
 		return ViewResult{}, err
 	}
-	if err = ValidateSurfaceView(v, s.open.Renderer); err != nil {
+	if err = ValidateSurfaceViewWithCapabilities(v, s.open.Renderer, s.renderCaps); err != nil {
 		return ViewResult{}, err
 	}
 	if _, ok := s.model.(DataProvider); HasGrid(v.Root) && (!s.grid || !ok) {
 		return ViewResult{}, viewError(CodeUnsupported, "Grid requires negotiated ui.grid/1 and a data provider")
 	}
+	if _, ok := s.model.(CanvasProvider); HasCanvas(v.Root) && (!slices.Contains(s.renderCaps, CapabilityCanvas) || !ok) {
+		return ViewResult{}, viewError(CodeUnsupported, "Canvas requires negotiated ui.canvas/1 and a canvas provider")
+	}
+	if _, ok := s.model.(BitmapProvider); HasBitmap(v.Root) && (!slices.Contains(s.renderCaps, CapabilityBitmap) || !ok) {
+		return ViewResult{}, viewError(CodeUnsupported, "Bitmap requires negotiated ui.bitmap/1 and a bitmap provider")
+	}
 	if v.Revision != req.Revision || !exists && v.ViewVersion != 1 || v.ViewVersion < previous.ViewVersion {
 		return ViewResult{}, viewError(CodeStale, "Invalid view version")
+	}
+	if err := CheckCanvasSceneVersions(s.canvasVersions[req.ViewID], v.Root); err != nil {
+		return ViewResult{}, err
+	}
+	if err := CheckBitmapFrameSeqs(s.bitmapSeqs[req.ViewID], v.Root); err != nil {
+		return ViewResult{}, err
 	}
 	// The provider may reuse its tree on a subsequent call. Freeze the
 	// validated controls before response encoding runs outside the gate.
 	root := cloneControl(*v.Root)
 	v.Root = &root
 	s.views[req.ViewID] = v
+	if cv := CollectCanvasSceneVersions(v.Root); len(cv) > 0 {
+		if s.canvasVersions == nil {
+			s.canvasVersions = make(map[string]map[string]uint64)
+		}
+		if s.canvasVersions[req.ViewID] == nil {
+			s.canvasVersions[req.ViewID] = make(map[string]uint64)
+		}
+		for nodeID, ver := range cv {
+			s.canvasVersions[req.ViewID][nodeID] = max(s.canvasVersions[req.ViewID][nodeID], ver)
+		}
+	}
+	if bs := CollectBitmapFrameSeqs(v.Root); len(bs) > 0 {
+		if s.bitmapSeqs == nil {
+			s.bitmapSeqs = make(map[string]map[string]uint64)
+		}
+		if s.bitmapSeqs[req.ViewID] == nil {
+			s.bitmapSeqs[req.ViewID] = make(map[string]uint64)
+		}
+		for nodeID, seq := range bs {
+			s.bitmapSeqs[req.ViewID][nodeID] = max(s.bitmapSeqs[req.ViewID][nodeID], seq)
+		}
+	}
 	return v, nil
 }
 
@@ -235,6 +280,7 @@ func cloneControl(n Node) Node {
 	n.Events = slices.Clone(n.Events)
 	n.Props.Options = slices.Clone(n.Props.Options)
 	n.Props.Items = slices.Clone(n.Props.Items)
+	cloneWidgetProps(&n.Props)
 	n.Children = slices.Clone(n.Children)
 	for i := range n.Children {
 		n.Children[i] = cloneControl(n.Children[i])
@@ -252,6 +298,9 @@ func (s *editorSession) detach(ctx context.Context, req DetachRequest) (OKResult
 		}
 	}
 	delete(s.views, req.ViewID)
+	delete(s.canvasVersions, req.ViewID)
+	delete(s.bitmapSeqs, req.ViewID)
+	s.detachViewSHMBuffers(req.ViewID)
 	s.effects = slices.DeleteFunc(s.effects, func(e effectReceipt) bool { return e.key.view == req.ViewID })
 	return OKResult{OK: true}, nil
 }
@@ -353,7 +402,7 @@ func (s *editorSession) apply(ctx context.Context, req EventRequest) (EventResul
 	changed := res.StateID != s.state.StateID
 	if effects := res.RequestedEffects(); len(effects) > 0 {
 		_, receiver := s.model.(EffectReceiver)
-		if !receiver || ValidateEffects(req, effects, s.caps) != nil {
+		if !receiver || ValidateEffectsForTree(v.Root, req, effects, s.caps) != nil {
 			return EventResult{}, errInconsistentState
 		}
 		copyEffects := EffectList(slices.Clone(effects))
@@ -364,9 +413,11 @@ func (s *editorSession) apply(ctx context.Context, req EventRequest) (EventResul
 		}
 	}
 	grid := s.grid && HasGrid(v.Root)
+	hasCanvas := HasCanvas(v.Root)
+	hasBitmap := HasBitmap(v.Root)
 	remapped := gridViewEvent(req.Type) && res.Refresh != "none"
 	if res.OpID != req.OpID || !ValidSurfaceID(res.StateID) || res.Revision > 1<<53-1 ||
-		changed && (s.open.Mode != "edit" || gridViewEvent(req.Type) || res.Revision != s.state.Revision+1) ||
+		changed && (IsReadOnlyEvent(v.Root, req, s.open.Mode != "edit") || res.Revision != s.state.Revision+1) ||
 		!changed && res.State != s.state ||
 		res.Refresh != "none" && res.Refresh != "data" && res.Refresh != "view" ||
 		remapped && v.ViewVersion == 1<<53-1 ||
@@ -376,7 +427,7 @@ func (s *editorSession) apply(ctx context.Context, req EventRequest) (EventResul
 		// mutated its model. Never serialize it as the last confirmed state.
 		return EventResult{}, errInconsistentState
 	}
-	if res.Refresh == "data" && grid {
+	if res.Refresh == "data" && grid && !hasCanvas && !hasBitmap {
 		// Only the initiating view confirmed its mapping at this revision.
 		// Other splits must refresh before reading or editing again.
 		v.Revision = res.Revision

@@ -344,6 +344,7 @@ func (a *App) xlsxPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 				ui.SearchField(c.Key(fmt.Sprintf("xlsx-search:%s:%d", absPath, activeIdx)), &curUI.filter).
 					Width(180).Placeholder(a.tr("筛选单元格...", "Filter cells..."))
 			}
+			a.renderBuiltInPluginEditorBtn(c, p, absPath)
 			if curSheet != nil {
 				if wincPillBtn(c, p, "xlsx-copy-csv", a.tr("复制 CSV", "Copy CSV"), false) {
 					c.WriteClipboard(docfmt.SheetToCSV(curSheet))
@@ -368,9 +369,12 @@ func (a *App) xlsxPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 				if loadErr != "" {
 					ui.Text(c, loadErr).FontSize(11.5).TextColor(p.Error)
 				}
-				if wincPillBtn(c, p, "xlsx-err-ext", a.tr("使用外部程序打开", "Open Externally"), true) {
-					openFileExternally(absPath)
-				}
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					a.renderBuiltInPluginEditorBtn(c, p, absPath)
+					if wincPillBtn(c, p, "xlsx-err-ext", a.tr("使用外部程序打开", "Open Externally"), true) {
+						openFileExternally(absPath)
+					}
+				})
 			})
 			return
 		}

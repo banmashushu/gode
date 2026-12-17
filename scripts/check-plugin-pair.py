@@ -13,12 +13,32 @@ import tempfile
 HOST = Path(__file__).resolve().parents[1]
 
 
+# Host-only tests that validate fixtures stored under gode/docs/plugin-extension/.
+HOST_ONLY_SDK_FILES = {"extensions_test.go", "grid_wire_test.go"}
+REQUIRED_SDK_CONTRACT_FILES = {
+    "contract_test.go",
+    "compatibility_test.go",
+    "testdata/csv-session.json",
+    "testdata/compatibility.json",
+}
+
+
 def inventory(root):
     sdk = root / "pkg/godeplugin"
-    sources = [f for f in sdk.glob("*.go") if not f.name.endswith("_test.go")]
-    sources += [sdk / name for name in ("contract_test.go", "compatibility_test.go",
-                                         "testdata/csv-session.json", "testdata/compatibility.json")]
-    return {str(p.relative_to(sdk)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
+    sources = sorted(sdk.rglob("*.go"))
+    testdata = sdk / "testdata"
+    if testdata.is_dir():
+        sources += sorted(testdata.rglob("*.json"))
+    out = {}
+    for p in sources:
+        rel = p.relative_to(sdk).as_posix()
+        if rel in HOST_ONLY_SDK_FILES:
+            continue
+        out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    missing = sorted(REQUIRED_SDK_CONTRACT_FILES - set(out))
+    if missing:
+        sys.exit(f"{root} missing required SDK contract files: {', '.join(missing)}")
+    return out
 
 
 def run(args, cwd=HOST, env=None):

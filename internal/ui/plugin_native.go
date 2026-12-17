@@ -16,23 +16,29 @@ type nativeSurfaceEmitter = func(nodeID, typ string, payload json.RawMessage)
 // Local to one view. The plugin owns acknowledged values and the document's
 // history. MyGo edits the stable fields below, never the plugin's node tree.
 type nativeSurfaceView struct {
-	grids        map[string]*nativeGridBinding
-	gridOrder    []string
-	pager        *gridPager
-	gridRoot     ui.Handle
-	gridEmit     nativeSurfaceEmitter
-	history      string
-	scroll       ui.ScrollState
-	root         *godeplugin.Node
-	readOnly     bool
-	fields       map[string]*nativeField
-	order        []*nativeField
-	unavailable  []*nativeField
-	pending      *nativeInteraction
-	action       *nativeInteraction
-	composition  *nativeComposition
-	focusID      string
-	requestFocus bool
+	grids          map[string]*nativeGridBinding
+	gridOrder      []string
+	pager          *gridPager
+	gridRoot       ui.Handle
+	gridEmit       nativeSurfaceEmitter
+	widgets        map[string]*nativeWidgetState
+	canvases       map[string]*nativeCanvasState
+	canvasHost     *canvasHost
+	bitmaps        map[string]*nativeBitmapState
+	bitmapHost     *bitmapHost
+	pendingLinkURL string
+	history        string
+	scroll         ui.ScrollState
+	root           *godeplugin.Node
+	readOnly       bool
+	fields         map[string]*nativeField
+	order          []*nativeField
+	unavailable    []*nativeField
+	pending        *nativeInteraction
+	action         *nativeInteraction
+	composition    *nativeComposition
+	focusID        string
+	requestFocus   bool
 }
 
 // A MyGo composition belongs to the exact widget path under its parents.
@@ -96,7 +102,36 @@ func (v *nativeSurfaceView) Dirty() bool {
 			return true
 		}
 	}
-	if v.pending != nil && v.pending.typ != "select" || v.action != nil && v.action.typ == "activate" {
+	for _, cv := range v.canvases {
+		if cv.dirty() {
+			return true
+		}
+	}
+	if v.pending != nil && v.pending.typ != "select" && !isViewOnlyWidgetEvent(v.pending.typ) && !(v.readOnly && (godeplugin.IsCanvasReadOnlyEvent(v.pending.typ) || godeplugin.IsBitmapReadOnlyEvent(v.pending.typ))) ||
+		v.action != nil && (v.action.typ == "activate" || v.action.typ == "list.activate" || v.action.typ == "tree.activate" || v.action.typ == "canvas.dragEnd") {
+		return true
+	}
+	for _, f := range v.fields {
+		if f.inputQueued || f.dirty() {
+			return true
+		}
+	}
+	return false
+}
+
+func (v *nativeSurfaceView) BlocksRefresh() bool {
+	for _, grid := range v.grids {
+		if grid.widget.Dirty() {
+			return true
+		}
+	}
+	for _, cv := range v.canvases {
+		if cv.blocksRefresh() {
+			return true
+		}
+	}
+	if v.pending != nil && v.pending.typ != "select" && !isViewOnlyWidgetEvent(v.pending.typ) && !(v.readOnly && (godeplugin.IsCanvasReadOnlyEvent(v.pending.typ) || godeplugin.IsBitmapReadOnlyEvent(v.pending.typ))) ||
+		v.action != nil && (v.action.typ == "activate" || v.action.typ == "list.activate" || v.action.typ == "tree.activate" || v.action.typ == "canvas.dragEnd") {
 		return true
 	}
 	for _, f := range v.fields {
@@ -108,7 +143,7 @@ func (v *nativeSurfaceView) Dirty() bool {
 }
 
 func (v *nativeSurfaceView) Focused(c *ui.Context) bool {
-	return v.scroll.FocusWithin(c) || len(v.gridOrder) > 0 && v.gridRoot.FocusWithin(c)
+	return v.scroll.FocusWithin(c) || (len(v.gridOrder) > 0 || hasFullHeightWidget(v.root)) && v.gridRoot.FocusWithin(c)
 }
 
 func (v *nativeSurfaceView) Focus(nodeID string) {
@@ -134,6 +169,18 @@ func (v *nativeSurfaceView) Flush(emit nativeSurfaceEmitter) (bool, error) {
 			if pending, err := b.widget.Flush(emit); pending || err != nil {
 				return pending, err
 			}
+		}
+	}
+	for _, cv := range v.canvases {
+		switch cv.dragState {
+		case canvasDragSubmitting:
+			return true, nil
+		case canvasDragDragging:
+			if cv.dragMoved {
+				return false, errors.New(tr("请先完成或按 Esc 取消画布拖拽", "Finish or press Esc to cancel the canvas drag before saving"))
+			}
+		case canvasDragConflict:
+			return false, errors.New(cmp.Or(cv.dragProblem, tr("请先解决画布拖拽冲突", "Resolve the canvas drag conflict before saving")))
 		}
 	}
 	for _, f := range v.order {
@@ -170,14 +217,24 @@ func (v *nativeSurfaceView) dispatch(emit nativeSurfaceEmitter, save bool) (bool
 	}
 	req := godeplugin.EventRequest{Type: ev.typ, NodeID: ev.id}
 	if ev.typ != "activate" {
-		key := "value"
-		if ev.typ == "select" {
-			key = "id"
+		if raw, ok := ev.value.(json.RawMessage); ok {
+			req.Payload = raw
+		} else {
+			key := "value"
+			if ev.typ == "select" || ev.typ == "list.select" || ev.typ == "list.activate" ||
+				ev.typ == "tree.select" || ev.typ == "tree.activate" || ev.typ == "tree.toggle" {
+				key = "id"
+			}
+			// The only values are strings and booleans.
+			req.Payload, _ = json.Marshal(map[string]any{key: ev.value})
 		}
-		// The only values are strings and booleans.
-		req.Payload, _ = json.Marshal(map[string]any{key: ev.value})
 	}
 	v.pending = ev
+	if ev.typ == "canvas.dragEnd" {
+		if cv := v.canvases[ev.id]; cv != nil && cv.dragState == canvasDragQueued {
+			cv.dragState = canvasDragSubmitting
+		}
+	}
 	err := godeplugin.ValidateEvent(v.root, req, v.readOnly)
 	if emit == nil {
 		err = errors.New(tr("编辑器不可用", "Editor unavailable"))
@@ -199,7 +256,24 @@ func (v *nativeSurfaceView) Resolve(nodeID string, err error) {
 		return
 	}
 	v.pending = nil
+	if ev.typ == "canvas.dragEnd" {
+		if cv := v.canvases[nodeID]; cv != nil && cv.dragState == canvasDragSubmitting {
+			if err != nil {
+				cv.dragState = canvasDragConflict
+				cv.dragProblem = err.Error()
+			} else {
+				cv.cancelDrag()
+			}
+		}
+	}
 	if err != nil {
+		// Dropping v.action must also release any queued canvas drag so it never
+		// becomes permanently stuck (H1).
+		if v.action != nil && v.action.typ == "canvas.dragEnd" {
+			if cv := v.canvases[v.action.id]; cv != nil && cv.dragState == canvasDragQueued {
+				cv.cancelDrag()
+			}
+		}
 		v.action = nil
 		for _, f := range v.fields {
 			f.queued = false
@@ -219,12 +293,22 @@ func (v *nativeSurfaceView) Resolve(nodeID string, err error) {
 
 func (v *nativeSurfaceView) Reset() {
 	v.pager.close()
+	v.closeCanvases()
+	v.closeBitmaps()
 	*v = nativeSurfaceView{scroll: v.scroll}
 }
 
 // Sync merges the authoritative values without clobbering an edit typed
 // while its predecessor was in flight. Missing dirty controls block save.
 func (v *nativeSurfaceView) Sync(root *godeplugin.Node, readOnly bool) {
+	if v.root != root {
+		v.pendingLinkURL = ""
+		// Drop queued bitmap/canvas interactions from a previous tree so they
+		// are never stamped with a newer revision/viewVersion (M5).
+		if v.action != nil && (godeplugin.IsBitmapReadOnlyEvent(v.action.typ) || godeplugin.IsCanvasReadOnlyEvent(v.action.typ)) {
+			v.action = nil
+		}
+	}
 	v.root, v.readOnly = root, readOnly
 	if v.fields == nil {
 		v.fields = make(map[string]*nativeField)
@@ -237,11 +321,26 @@ func (v *nativeSurfaceView) Sync(root *godeplugin.Node, readOnly bool) {
 	for _, b := range v.grids {
 		b.visible = false
 	}
+	for _, w := range v.widgets {
+		w.visible = false
+	}
+	for _, cv := range v.canvases {
+		cv.visible = false
+	}
+	for _, bm := range v.bitmaps {
+		bm.visible = false
+	}
 	v.unavailable = v.unavailable[:0]
 	if root != nil {
 		v.syncNode(root, false, false)
 	}
+	if v.composition != nil {
+		v.preserveCompositionWidgets(&v.composition.layout)
+	}
 	v.pruneGrids()
+	v.pruneWidgets()
+	v.pruneCanvases()
+	v.pruneBitmaps()
 	for id, f := range v.fields {
 		if !f.visible {
 			f.queued = false
@@ -263,10 +362,21 @@ func (v *nativeSurfaceView) syncNode(n *godeplugin.Node, disabled, locked bool) 
 	switch n.Type {
 	case "grid":
 		v.syncGrid(n, disabled, locked)
+	case "canvas":
+		v.syncCanvas(n, disabled, locked)
+	case "bitmap":
+		v.syncBitmap(n, disabled, locked)
 	case "row", "column":
 		for i := range n.Children {
 			v.syncNode(&n.Children[i], disabled, locked)
 		}
+	case "card", "split":
+		v.syncWidget(n, disabled, locked)
+		for i := range n.Children {
+			v.syncNode(&n.Children[i], disabled, locked)
+		}
+	case "badge", "divider", "progress", "markdown", "image", "list", "tree":
+		v.syncWidget(n, disabled, locked)
 	case "input", "toggle", "select", "button", "tabs":
 		f := v.fields[n.ID]
 		pending := v.pending != nil && v.pending.id == n.ID

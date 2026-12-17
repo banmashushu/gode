@@ -31,10 +31,14 @@ type SurfaceTarget struct {
 // SurfaceOptions opts a single provider into specific renderers. A panel
 // receives nil Snapshot and cannot participate in file save transactions.
 type SurfaceOptions struct {
-	Panel   bool `json:"panel,omitempty"`
-	Native  bool `json:"native,omitempty"`
-	Grid    bool `json:"grid,omitempty"`
-	WebView bool `json:"webview,omitempty"`
+	Panel     bool `json:"panel,omitempty"`
+	Native    bool `json:"native,omitempty"`
+	Grid      bool `json:"grid,omitempty"`
+	Widgets   bool `json:"widgets,omitempty"`
+	Canvas    bool `json:"canvas,omitempty"`
+	Bitmap    bool `json:"bitmap,omitempty"`
+	BitmapSHM bool `json:"bitmapShm,omitempty"`
+	WebView   bool `json:"webview,omitempty"`
 }
 
 const CapabilityProviders = "surface.providers/1"
@@ -50,8 +54,18 @@ func validJSONObject(data json.RawMessage, limit int) bool {
 // ValidateSurfaceView never treats a webview node inside a native tree as
 // an instruction to construct a browser. The renderer was chosen at open.
 func ValidateSurfaceView(v ViewResult, renderer string) error {
+	return ValidateSurfaceViewWithCapabilities(v, renderer, nil)
+}
+
+// ValidateSurfaceViewWithCapabilities validates a surface view against the
+// negotiated render capabilities for the active session. When renderCaps is
+// nil, legacy native validation (ui.native/1 + ui.grid/1) applies.
+func ValidateSurfaceViewWithCapabilities(v ViewResult, renderer string, renderCaps []string) error {
 	if renderer == "native" {
-		return ValidateView(v)
+		if renderCaps == nil {
+			return ValidateView(v)
+		}
+		return ValidateViewWithCapabilities(v, renderCaps)
 	}
 	n := v.Root
 	if renderer != "webview" || n == nil || n.Type != "webview" || !ValidSurfaceID(n.ID) || len(n.Children) != 0 ||
@@ -137,11 +151,23 @@ func (e Effect) Capability() string {
 }
 
 func ValidateEffects(event EventRequest, effects []Effect, caps []string) error {
+	return ValidateEffectsForTree(nil, event, effects, caps)
+}
+
+// ValidateEffectsForTree verifies that host effects originate exclusively from
+// a native button activation (when root is provided) and use negotiated caps.
+func ValidateEffectsForTree(root *Node, event EventRequest, effects []Effect, caps []string) error {
 	if len(effects) == 0 {
 		return nil
 	}
 	if event.Type != "activate" || event.NodeID == "" || len(effects) > MaxEffects {
 		return viewError(CodeForbidden, "Effects require a native activation")
+	}
+	if root != nil {
+		target := findControl(root, event.NodeID)
+		if target == nil || target.Type != "button" {
+			return viewError(CodeForbidden, "Effects require a native button activation")
+		}
 	}
 	b, err := json.Marshal(effects)
 	if err != nil || len(b) > MaxEffectBytes {

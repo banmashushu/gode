@@ -10,9 +10,11 @@ import (
 
 // The session gate protects admission and this list. Each reader closes
 // done without re-entering the gate, so a waiting writer blocks new readers
-// while the admitted queries finish on the same model snapshot.
-type gridRead struct {
+// while the admitted reads finish on the same model snapshot.
+type surfaceRead struct {
+	kind   string // "grid", "canvas", "bitmap"
 	viewID string
+	nodeID string
 	cancel context.CancelFunc
 	done   chan struct{}
 }
@@ -81,7 +83,18 @@ func (s *editorSession) beginQuery(ctx context.Context, req RangeRequest, cancel
 	if err := ValidateGridQuery(v.Root, req); err != nil {
 		return nil, nil, err
 	}
-	s.queries = slices.DeleteFunc(s.queries, func(q gridRead) bool {
+	done, err := s.admitReadLocked("grid", req.ViewID, req.NodeID, 2, false, cancel)
+	if err != nil {
+		return nil, nil, err
+	}
+	return provider, done, nil
+}
+
+// admitReadLocked registers a concurrent read while s.gate is held. When
+// perNode is true, maxConcurrent applies per (kind, viewID, nodeID); otherwise
+// per (kind, viewID).
+func (s *editorSession) admitReadLocked(kind, viewID, nodeID string, maxConcurrent int, perNode bool, cancel context.CancelFunc) (chan struct{}, error) {
+	s.queries = slices.DeleteFunc(s.queries, func(q surfaceRead) bool {
 		select {
 		case <-q.done:
 			return true
@@ -91,16 +104,39 @@ func (s *editorSession) beginQuery(ctx context.Context, req RangeRequest, cancel
 	})
 	active := 0
 	for _, q := range s.queries {
-		if q.viewID == req.ViewID {
+		if q.kind == kind && q.viewID == viewID && (!perNode || q.nodeID == nodeID) {
 			active++
 		}
 	}
-	if active >= 2 {
-		return nil, nil, viewError(CodeBusy, "Too many concurrent queries for this view")
+	if active >= maxConcurrent {
+		return nil, viewError(CodeBusy, "Too many concurrent %s reads for this view", kind)
 	}
 	done := make(chan struct{})
-	s.queries = append(s.queries, gridRead{viewID: req.ViewID, cancel: cancel, done: done})
-	return provider, done, nil
+	s.queries = append(s.queries, surfaceRead{kind: kind, viewID: viewID, nodeID: nodeID, cancel: cancel, done: done})
+	return done, nil
+}
+
+// waitNodeReads cancels and drains only concurrent reads matching (kind, viewID, nodeID).
+func (s *editorSession) waitNodeReads(ctx context.Context, kind, viewID, nodeID string) error {
+	var keep []surfaceRead
+	var wait []surfaceRead
+	for _, q := range s.queries {
+		if q.kind == kind && q.viewID == viewID && q.nodeID == nodeID {
+			q.cancel()
+			wait = append(wait, q)
+		} else {
+			keep = append(keep, q)
+		}
+	}
+	s.queries = keep
+	for _, q := range wait {
+		select {
+		case <-q.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return ctx.Err()
 }
 
 // waitQueries runs with the gate held. Detach, view replacement and close
