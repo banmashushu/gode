@@ -4092,3 +4092,343 @@ func TestSettingsExternalMCPD1StandaloneDiscoveringSettlesAfterPullOnlyApply(t *
 		})
 	}
 }
+
+// TestSettingsExternalMCPJ1ConcurrentRetryOnSameBatchSerializedAcrossWorkspaceBounce verifies J1:
+//   - Batch A1 writes File 1 (claude user) successfully and fails on File 2 (cursor user, read-only dir).
+//   - Fix File 2 permissions and launch Retry R1; wait until R1 writes File 2 on disk while its UI callback is still paused.
+//   - Bounce workspace A -> B -> A (clearing busy and temporarily showing pre-R1 A1).
+//   - Attempt a concurrent Retry R2 and Rollback on the SAME BatchID A1 -> BOTH MUST be rejected while R1 is in flight!
+//   - Drain R1's UI callback -> R1's File 2 success is preserved in A1 and the per-batch lock releases.
+//   - Rollback A1 -> verify BOTH File 1 AND File 2 are rolled back to their exact pre-A1 disk state!
+func TestSettingsExternalMCPJ1ConcurrentRetryOnSameBatchSerializedAcrossWorkspaceBounce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX chmod 0555 directory failure fixture")
+	}
+	app, home, rootA, _ := newExternalMCPTestApp(t)
+	rootB := t.TempDir()
+	t.Setenv("HOME", home)
+
+	claudePath := filepath.Join(home, ".claude.json")
+	origClaude := "{\n  \"mcpServers\": {}\n}\n"
+	writeTestFile(t, claudePath, origClaude)
+
+	cursorDir := filepath.Join(home, ".cursor")
+	if err := os.MkdirAll(cursorDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cursorPath := filepath.Join(cursorDir, "mcp.json")
+	origCursor := "{\n  \"mcpServers\": {}\n}\n"
+	writeTestFile(t, cursorPath, origCursor)
+
+	uiCallbacks := make(chan func(), 64)
+	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
+	t.Cleanup(func() {
+		app.winClosed.Store(true)
+		app.testPostUIHook = nil
+	})
+	drainQueuedNow := func() {
+		for {
+			select {
+			case fn := <-uiCallbacks:
+				if fn != nil {
+					fn()
+				}
+			default:
+				return
+			}
+		}
+	}
+
+	app.openNewExternalMCPForm()
+	app.extMCP.draftName = "j1-srv"
+	app.extMCP.draftTransport = mcpconfig.TransportHTTP
+	app.extMCP.draftURL = "https://j1.example.com/mcp"
+	if err := app.saveExternalMCPForm(); err != nil {
+		t.Fatalf("save j1-srv: %v", err)
+	}
+	app.refreshExternalMCPDiscovery()
+
+	srv := app.findManagedMCPByName("j1-srv")
+	claudeMeta, _ := mcpconfig.LookupTarget(mcpconfig.TargetClaudeUser, home, rootA)
+	cursorMeta, _ := mcpconfig.LookupTarget(mcpconfig.TargetCursorUser, home, rootA)
+	app.toggleExternalMCPMatrixCell(*srv, claudeMeta)
+	app.toggleExternalMCPMatrixCell(*srv, cursorMeta)
+	if err := app.buildExternalMCPPreview(); err != nil {
+		t.Fatalf("preview A1: %v", err)
+	}
+
+	// Force cursor write to fail via read-only directory while claude succeeds.
+	if err := os.Chmod(cursorDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(cursorDir, 0o755) })
+	if err := app.applyExternalMCPPreview(); err == nil {
+		t.Fatal("expected partial failure on cursor write")
+	}
+	if app.extMCP.lastBatch == nil || len(app.failedFilesInLastBatch()) != 1 {
+		t.Fatalf("expected 1 failed file in A1, got batch=%+v", app.extMCP.lastBatch)
+	}
+	batchA1ID := app.extMCP.lastBatch.BatchID
+
+	// Restore cursor directory permissions and launch Retry R1 async.
+	if err := os.Chmod(cursorDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	drainQueuedNow()
+	app.triggerRetryFailedExternalMCPBatch()
+	if !app.isBatchOpInFlight(batchA1ID) {
+		t.Fatal("expected inFlightBatchOps[A1] to be true after triggering R1")
+	}
+
+	// Wait until R1 has actually written cursorPath on disk while keeping R1's UI callback paused!
+	dl := time.Now().Add(5 * time.Second)
+	for time.Now().Before(dl) {
+		raw, _ := os.ReadFile(cursorPath)
+		if strings.Contains(string(raw), "j1-srv") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rawCur, _ := os.ReadFile(cursorPath)
+	if !strings.Contains(string(rawCur), "j1-srv") {
+		t.Fatalf("expected R1 to write j1-srv into cursorPath, got: %s", string(rawCur))
+	}
+	var cbR1 func()
+	select {
+	case cbR1 = <-uiCallbacks:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for R1 postUI callback")
+	}
+
+	// Bounce A -> B -> A while R1's UI callback is STILL paused!
+	app.switchWorkspace(rootB)
+	app.switchWorkspace(rootA)
+	drainQueuedNow()
+
+	if !app.isBatchOpInFlight(batchA1ID) {
+		t.Fatal("J1 violation: workspace switch cleared inFlightBatchOps[A1] while R1 was still in flight")
+	}
+
+	// Concurrent Retry R2 AND Rollback on the same BatchID MUST be rejected (no goroutine spawned)!
+	app.extMCP.lastApplyErr = ""
+	app.triggerRetryFailedExternalMCPBatch()
+	if app.extMCP.busy || app.extMCP.lastApplyErr == "" {
+		t.Fatalf("J1 violation: concurrent R2 on in-flight batch A1 was not rejected (busy=%v err=%q)", app.extMCP.busy, app.extMCP.lastApplyErr)
+	}
+	app.extMCP.lastRollbackErr = ""
+	app.triggerRollbackLastExternalMCPBatch()
+	if app.extMCP.busy || app.extMCP.lastRollbackErr == "" {
+		t.Fatalf("J1 violation: concurrent Rollback on in-flight batch A1 was not rejected (busy=%v err=%q)", app.extMCP.busy, app.extMCP.lastRollbackErr)
+	}
+
+	// Now deliver R1's UI callback -> lock releases and A1 records BOTH claudePath AND cursorPath succeeded!
+	cbR1()
+	if app.isBatchOpInFlight(batchA1ID) {
+		t.Fatal("expected inFlightBatchOps[A1] released after R1 callback completed")
+	}
+	if app.extMCP.lastBatch == nil || app.extMCP.lastBatch.BatchID != batchA1ID || len(app.failedFilesInLastBatch()) != 0 {
+		t.Fatalf("expected A1 settled with 0 failed files after R1, got batch=%+v", app.extMCP.lastBatch)
+	}
+
+	// Conditional rollback of A1 MUST restore BOTH claudePath AND cursorPath!
+	rep, err := app.rollbackLastExternalMCPBatch()
+	if err != nil {
+		t.Fatalf("rollback A1 after R1: %v (report=%+v)", err, rep)
+	}
+	gotClaude, _ := os.ReadFile(claudePath)
+	gotCursor, _ := os.ReadFile(cursorPath)
+	if strings.Contains(string(gotClaude), "j1-srv") || strings.Contains(string(gotCursor), "j1-srv") {
+		t.Fatalf("J1 violation: rollback missed one or both files! claude=%s cursor=%s", string(gotClaude), string(gotCursor))
+	}
+	if string(gotClaude) != origClaude || string(gotCursor) != origCursor {
+		t.Fatalf("J1 violation: rolled-back files differ from originals! claude=%q cursor=%q", string(gotClaude), string(gotCursor))
+	}
+	drainQueuedNow()
+}
+
+// TestSettingsExternalMCPJ2SiblingRebuiltManagerNotifiedWhenInitiatorCloses verifies J2:
+//   - Windows A (initiator) and B (sibling, same home, different rootB) are both open.
+//   - Window A starts applying a shared user server change (j2-user), paused via testBeforeDiskWriteHook.
+//   - Before disk write releases: Window B rebuilds its ai.mgr with stale v1 snapshot + active AuthOps on
+//     j2-user (user-scoped) and j2-proj (project-scoped in rootB), and Window A CLOSES (markWindowClosed)!
+//   - Release disk write -> Window A's UI callback does NOT execute, yet living Window B STILL receives
+//     sibling notification directly from the worker goroutine, invalidating rebuiltMgrB's j2-user AuthOp/Tools/ConfigRev,
+//     preserving j2-proj untouched, and refreshing Window B's discovery!
+func TestSettingsExternalMCPJ2SiblingRebuiltManagerNotifiedWhenInitiatorCloses(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX fake CLI binary")
+	}
+	appA, home, rootA, cfgPath := newExternalMCPTestApp(t)
+	rootB := t.TempDir()
+	t.Setenv("HOME", home)
+
+	engB, err := engine.New(rootB, "winB-j2")
+	if err != nil {
+		t.Fatalf("engine.New winB: %v", err)
+	}
+	t.Cleanup(func() { _ = engB.Close() })
+	appB := NewApp(engB, "WinB-J2", cfgPath)
+	cleanupTestApp(t, appB)
+	appB.mcpHomeDirOverride = home
+	appB.extMCP.backupDirOverride = filepath.Join(t.TempDir(), "bkp-b-j2")
+	appB.settingsOpen = true
+	appB.settingsPage = "mcp"
+
+	writeTestFile(t, filepath.Join(home, ".claude.json"), `{
+  "mcpServers": {
+    "j2-user": {"type": "http", "url": "https://j2-user-v1.example.com/mcp"}
+  }
+}`)
+	writeTestFile(t, filepath.Join(rootB, ".mcp.json"), `{
+  "mcpServers": {
+    "j2-proj": {"type": "http", "url": "https://j2-proj-v1.example.com/mcp"}
+  }
+}`)
+
+	winACallbacks := make(chan func(), 32)
+	winBCallbacks := make(chan func(), 32)
+	winACallbackRan := false
+	appA.testPostUIHook = func(fn func()) {
+		winACallbacks <- func() {
+			winACallbackRan = true
+			fn()
+		}
+	}
+	appB.testPostUIHook = func(fn func()) { winBCallbacks <- fn }
+	t.Cleanup(func() {
+		appA.winClosed.Store(true)
+		appA.testPostUIHook = nil
+		appB.winClosed.Store(true)
+		appB.testPostUIHook = nil
+	})
+
+	keyA := new(mygo.Window)
+	keyB := new(mygo.Window)
+	winRegMu.Lock()
+	if windowApps == nil {
+		windowApps = map[*mygo.Window]*App{}
+	}
+	windowApps[keyA] = appA
+	windowApps[keyB] = appB
+	winRegMu.Unlock()
+	t.Cleanup(func() {
+		winRegMu.Lock()
+		delete(windowApps, keyA)
+		delete(windowApps, keyB)
+		winRegMu.Unlock()
+	})
+
+	// Stage update to shared j2-user in Window A (v1 -> v2) and build frozen preview.
+	appA.openNewExternalMCPForm()
+	appA.extMCP.draftName = "j2-user"
+	appA.extMCP.draftTransport = mcpconfig.TransportHTTP
+	appA.extMCP.draftURL = "https://j2-user-v2.example.com/mcp"
+	if err := appA.saveExternalMCPForm(); err != nil {
+		t.Fatalf("save j2-user: %v", err)
+	}
+	appA.refreshExternalMCPDiscovery()
+	srvUser := appA.findManagedMCPByName("j2-user")
+	claudeMetaA, _ := mcpconfig.LookupTarget(mcpconfig.TargetClaudeUser, home, rootA)
+	appA.toggleExternalMCPMatrixCell(*srvUser, claudeMetaA)
+	if err := appA.buildExternalMCPPreview(); err != nil {
+		t.Fatalf("preview A (skip): %v", err)
+	}
+	for _, r := range append([]mcpconfig.PreviewRow(nil), appA.extMCP.frozenPlan.Rows...) {
+		appA.setPreviewRowConflictDecision(r, "overwrite")
+		drainPostUICallbacks(t, winACallbacks, func() bool { return !appA.extMCP.busy && appA.extMCP.frozenPlan != nil })
+	}
+	winACallbackRan = false
+
+	beforeEntered := make(chan struct{})
+	beforeRelease := make(chan struct{})
+	appA.extMCP.testBeforeDiskWriteHook = func() {
+		close(beforeEntered)
+		<-beforeRelease
+	}
+	appA.triggerApplyExternalMCPPreview()
+	appA.extMCP.testBeforeDiskWriteHook = nil
+	<-beforeEntered
+
+	// While disk write is paused: rebuild Window B's ai.mgr (not in A's origMgrs!)
+	// and seed stale v1 snapshot + active AuthOps on j2-user AND j2-proj.
+	fakeBin := filepath.Join(t.TempDir(), "fake-claude-j2")
+	writeTestFile(t, fakeBin, "#!/bin/sh\nexit 0\n")
+	_ = os.Chmod(fakeBin, 0o755)
+	rebuiltMgrB := ai.NewManager(appB.eng, ai.NewSessionStore(t.TempDir()), nil)
+	t.Cleanup(rebuiltMgrB.Close)
+	cbB := &ai.ClaudeCLIBackend{BinaryPath: fakeBin}
+	rebuiltMgrB.RegisterBackend(cbB)
+	appB.ai.mgr = rebuiltMgrB
+
+	sessB := &ai.Session{ID: "j2-rebuilt-b", WorkspaceRoot: rootB, BackendID: cbB.ID(), BackendKind: ai.BackendClaudeCLI}
+	rebuiltMgrB.PutSession(sessB)
+	if _, err := rebuiltMgrB.RefreshMCPStatus(context.Background(), sessB.ID); err != nil {
+		t.Fatalf("rebuiltMgrB initial RefreshMCPStatus: %v", err)
+	}
+	rebuiltMgrB.RecordMCPAuthIncident(sessB.ID, "j2-user", ai.MCPErrorOAuthExpired, "exp", nil)
+	rebuiltMgrB.RecordMCPAuthIncident(sessB.ID, "j2-proj", ai.MCPErrorOAuthExpired, "exp", nil)
+	userBindB, _, _, err := rebuiltMgrB.BeginMCPAuth(sessB.ID, "j2-user", false)
+	if err != nil {
+		t.Fatalf("BeginMCPAuth j2-user: %v", err)
+	}
+	projBindB, _, _, err := rebuiltMgrB.BeginMCPAuth(sessB.ID, "j2-proj", false)
+	if err != nil {
+		t.Fatalf("BeginMCPAuth j2-proj: %v", err)
+	}
+
+	// Close initiator Window A BEFORE releasing disk write!
+	appA.markWindowClosed()
+	winRegMu.Lock()
+	delete(windowApps, keyA)
+	winRegMu.Unlock()
+
+	close(beforeRelease)
+
+	// Drain Window B's UI callbacks until B processes the sibling notification & discovery finishes.
+	drainPostUICallbacks(t, winBCallbacks, func() bool {
+		snap := rebuiltMgrB.MCPSnapshot(sessB.ID)
+		for _, s := range snap.Servers {
+			if s.Name == "j2-user" && s.AuthOp == nil && s.ConfigRev != userBindB.ConfigRev {
+				return appB.extMCP.discoveryLoaded && !appB.extMCP.discovering
+			}
+		}
+		return false
+	})
+
+	// Window A was closed: its postUI hook must NOT have been invoked!
+	select {
+	case <-winACallbacks:
+		t.Fatal("J2 violation: closed initiator Window A received postUI callback")
+	default:
+	}
+	if winACallbackRan {
+		t.Fatal("J2 violation: closed initiator Window A callback ran")
+	}
+
+	// Living Window B's rebuiltMgrB MUST have invalidated j2-user while keeping j2-proj untouched!
+	snapB := rebuiltMgrB.MCPSnapshot(sessB.ID)
+	var gotUserB, gotProjB ai.MCPServerStatus
+	for _, s := range snapB.Servers {
+		switch s.Name {
+		case "j2-user":
+			gotUserB = s
+		case "j2-proj":
+			gotProjB = s
+		}
+	}
+	if gotUserB.AuthOp != nil || gotUserB.ConfigRev == userBindB.ConfigRev || len(gotUserB.Tools) != 0 || gotUserB.Status != ai.MCPStatusNeedsReload {
+		t.Fatalf("J2 violation: sibling Window B rebuilt Manager missed shared j2-user invalidation after Window A closed: %+v", gotUserB)
+	}
+	if gotProjB.AuthOp == nil || gotProjB.ConfigRev != projBindB.ConfigRev {
+		t.Fatalf("J2 violation: sibling Window B unrelated j2-proj was unexpectedly mutated: %+v", gotProjB)
+	}
+	var foundV2 bool
+	for _, n := range appB.extMCP.discoveredNodes {
+		if n.RawName == "j2-user" && n.URL == "https://j2-user-v2.example.com/mcp" {
+			foundV2 = true
+		}
+	}
+	if !foundV2 {
+		t.Fatalf("J2 violation: sibling Window B discovery did not refresh j2-user v2: %+v", appB.extMCP.discoveredNodes)
+	}
+}

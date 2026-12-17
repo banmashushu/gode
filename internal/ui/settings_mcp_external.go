@@ -110,6 +110,7 @@ type externalMCPSettingsUI struct {
 	activeBatchRoot      string
 	batchesByRoot        map[string]*extMCPWorkspaceBatchState
 	batchesByID          map[string]*extMCPWorkspaceBatchState // H1: independent archive per BatchID so batches/plans/reports never mix
+	inFlightBatchOps     map[string]bool                       // J1: serialized per-BatchID Retry/Rollback guard surviving workspace switches
 
 	// Feedback & test seams
 	statusMsg               string
@@ -174,6 +175,50 @@ func (a *App) hasExternalMCPAsyncDispatcher() bool {
 	has := a.win != nil || a.testPostUIHook != nil
 	a.winMu.RUnlock()
 	return has
+}
+
+func (a *App) hasLiveExternalMCPWindow() bool {
+	if a.winClosed.Load() {
+		return false
+	}
+	a.winMu.RLock()
+	live := a.win != nil
+	a.winMu.RUnlock()
+	return live
+}
+
+func (a *App) isBatchOpInFlight(batchID string) bool {
+	return batchID != "" && a.extMCP.inFlightBatchOps[batchID]
+}
+
+func (a *App) setBatchOpInFlight(batchID string, active bool) {
+	if batchID == "" {
+		return
+	}
+	if active {
+		if a.extMCP.inFlightBatchOps == nil {
+			a.extMCP.inFlightBatchOps = map[string]bool{}
+		}
+		a.extMCP.inFlightBatchOps[batchID] = true
+		return
+	}
+	delete(a.extMCP.inFlightBatchOps, batchID)
+}
+
+func (a *App) latestBatchSnapshotForID(batchID string) (*mcpconfig.ApplyBatch, *mcpconfig.FrozenPreviewPlan) {
+	b := a.extMCP.lastBatch
+	plan := a.extMCP.lastBatchPlan
+	if batchID != "" {
+		if st := a.extMCP.batchesByID[batchID]; st != nil && st.lastBatch != nil {
+			if b == nil || b.BatchID != batchID || st.eventSeq > a.extMCP.activeBatchEventSeq {
+				b = st.lastBatch
+				if st.lastBatchPlan != nil {
+					plan = st.lastBatchPlan
+				}
+			}
+		}
+	}
+	return b, plan
 }
 
 func (a *App) triggerSettingsCLIProbe(force bool) {
@@ -790,7 +835,7 @@ func (a *App) notifyRebuiltCurrentManagerIfNeeded(
 			break
 		}
 	}
-	if needsDiskRead && a.hasExternalMCPAsyncDispatcher() {
+	if (needsDiskRead && a.hasExternalMCPAsyncDispatcher()) || a.hasLiveExternalMCPWindow() {
 		go func(m *ai.Manager, ch []ai.MCPConfigNodeChange) {
 			m.NotifyMCPConfigNodesChanged(ch)
 		}(curMgr, applicable)
@@ -821,11 +866,33 @@ func (a *App) reconcileCurrentWindowAfterCrossRootSharedChange(
 	a.refreshExternalMCPDiscoveryAsync()
 }
 
-func notifySiblingAppsMCPConfigChanged(siblings []*App, proj, home string, origMgrs []*ai.Manager, changes []ai.MCPConfigNodeChange) {
-	for _, other := range siblings {
-		if other == nil {
-			continue
+// notifySiblingAppsMCPConfigChanged dispatches node-change notifications directly to
+// every living sibling window sharing home (union of launch-time siblings and current
+// open windows), completely independent of whether the initiator window is still open (J2).
+func notifySiblingAppsMCPConfigChanged(initiator *App, initialSiblings []*App, proj, home string, origMgrs []*ai.Manager, changes []ai.MCPConfigNodeChange) {
+	if len(changes) == 0 {
+		return
+	}
+	wantHome := cleanExtMCPHomeForCompare(home)
+	seen := make(map[*App]bool, len(initialSiblings)+4)
+	var targets []*App
+	addTarget := func(other *App) {
+		if other == nil || other == initiator || seen[other] || other.winClosed.Load() {
+			return
 		}
+		if cleanExtMCPHomeForCompare(other.externalMCPHomeDir()) != wantHome {
+			return
+		}
+		seen[other] = true
+		targets = append(targets, other)
+	}
+	for _, other := range initialSiblings {
+		addTarget(other)
+	}
+	for _, other := range snapshotWindowApps() {
+		addTarget(other)
+	}
+	for _, other := range targets {
 		target := other
 		target.postUI(func() {
 			target.notifyRebuiltCurrentManagerIfNeeded(proj, home, origMgrs, changes)
@@ -2596,7 +2663,6 @@ func (a *App) finishExternalMCPApply(proj, home string, plan *mcpconfig.FrozenPr
 		if len(res.nodeChanges) > 0 {
 			a.notifyRebuiltCurrentManagerIfNeeded(proj, home, origMgrs, res.nodeChanges)
 			a.ai.mcp.autoRefreshedSess = nil
-			notifySiblingAppsMCPConfigChanged(siblings, proj, home, origMgrs, res.nodeChanges)
 		}
 		if res.applyErr != nil {
 			a.extMCP.previewError = res.applyErr.Error()
@@ -2665,6 +2731,7 @@ func (a *App) applyExternalMCPPreview() error {
 		mgrs,
 		a.extMCP.testBeforeDiskWriteHook,
 	)
+	notifySiblingAppsMCPConfigChanged(a, siblings, proj, home, mgrs, res.nodeChanges)
 	return a.finishExternalMCPApply(proj, home, plan, res, mgrs, siblings, createSeq, eventSeq, opDiscSeq)
 }
 
@@ -2711,6 +2778,9 @@ func (a *App) triggerApplyExternalMCPPreview() {
 
 	go func() {
 		res := executeFrozenApplyWork(cfgPath, home, proj, backupDir, managedSnap, plan, hasPull, hasForward, mgrs, beforeWriteHook)
+		// J2: Notify living sibling windows directly from the worker goroutine so
+		// closing the initiator window mid-flight never strands rebuilt sibling Managers.
+		notifySiblingAppsMCPConfigChanged(a, siblings, proj, home, mgrs, res.nodeChanges)
 		a.postUI(func() {
 			if a.extMCP.opSeq == opSeq {
 				a.extMCP.busy = false
@@ -2741,7 +2811,6 @@ func (a *App) triggerApplyExternalMCPPreview() {
 					}
 					if len(res.nodeChanges) > 0 {
 						a.ai.mcp.autoRefreshedSess = nil
-						notifySiblingAppsMCPConfigChanged(siblings, proj, home, mgrs, res.nodeChanges)
 					}
 				}
 				if res.pullErr == nil && res.applyErr == nil {
@@ -2865,7 +2934,6 @@ func (a *App) finishExternalMCPRetry(proj, home, origBatchID string, origPlan *m
 	if len(res.nodeChanges) > 0 {
 		a.notifyRebuiltCurrentManagerIfNeeded(proj, home, origMgrs, res.nodeChanges)
 		a.ai.mcp.autoRefreshedSess = nil
-		notifySiblingAppsMCPConfigChanged(siblings, proj, home, origMgrs, res.nodeChanges)
 	}
 	batchAccepted := false
 	if res.batch != nil {
@@ -2972,29 +3040,42 @@ func (a *App) retryFailedExternalMCPBatch() error {
 		a.extMCP.lastApplyErr = err.Error()
 		return err
 	}
+	origBatchID := a.extMCP.lastBatch.BatchID
+	if a.isBatchOpInFlight(origBatchID) {
+		err := fmt.Errorf("%s", a.tr("该批次仍有进行中的重试/回滚操作，请等待完成后再试", "An operation for this batch is already in progress; wait for it to finish"))
+		a.extMCP.lastApplyErr = err.Error()
+		a.extMCP.statusErr = err.Error()
+		return err
+	}
 	home := a.externalMCPHomeDir()
 	proj := a.externalMCPProjectRoot()
-	origBatchID := a.extMCP.lastBatch.BatchID
+	latestBatch, origPlan := a.latestBatchSnapshotForID(origBatchID)
 	origCreate := a.batchCreateSeqForID(origBatchID, a.extMCP.activeBatchCreateSeq)
 	eventSeq := a.nextExternalMCPBatchEventSeq()
 	a.extMCP.discoverSeq++
 	opDiscSeq := a.extMCP.discoverSeq
-	origPlan := a.extMCP.lastBatchPlan
 	mgrs, siblings := a.collectMCPNotifyTargets(home)
 	res := executeRetryFailedWork(
 		home,
 		proj,
 		a.extMCP.backupDirOverride,
 		a.managedMCPMap(),
-		cloneApplyBatch(a.extMCP.lastBatch),
+		cloneApplyBatch(latestBatch),
 		origPlan,
 		mgrs,
 	)
+	notifySiblingAppsMCPConfigChanged(a, siblings, proj, home, mgrs, res.nodeChanges)
 	return a.finishExternalMCPRetry(proj, home, origBatchID, origPlan, res, mgrs, siblings, origCreate, eventSeq, opDiscSeq)
 }
 
 func (a *App) triggerRetryFailedExternalMCPBatch() {
 	if a.extMCP.busy || a.winClosed.Load() {
+		return
+	}
+	if a.extMCP.lastBatch != nil && a.isBatchOpInFlight(a.extMCP.lastBatch.BatchID) {
+		msg := a.tr("该批次仍有进行中的重试/回滚操作，请等待完成后再试", "An operation for this batch is already in progress; wait for it to finish")
+		a.extMCP.lastApplyErr = msg
+		a.extMCP.statusErr = msg
 		return
 	}
 	if !a.hasExternalMCPAsyncDispatcher() || a.extMCP.lastBatch == nil {
@@ -3005,12 +3086,14 @@ func (a *App) triggerRetryFailedExternalMCPBatch() {
 	a.extMCP.opSeq++
 	opSeq := a.extMCP.opSeq
 	wsGen := a.extMCP.workspaceGen
-	batchCopy := cloneApplyBatch(a.extMCP.lastBatch)
-	origBatchID := batchCopy.BatchID
+	origBatchID := a.extMCP.lastBatch.BatchID
+	latestBatch, lastBatchPlan := a.latestBatchSnapshotForID(origBatchID)
+	batchCopy := cloneApplyBatch(latestBatch)
 	origCreate := a.batchCreateSeqForID(origBatchID, a.extMCP.activeBatchCreateSeq)
 	eventSeq := a.nextExternalMCPBatchEventSeq()
 	a.extMCP.discoverSeq++
 	opDiscSeq := a.extMCP.discoverSeq
+	a.setBatchOpInFlight(origBatchID, true)
 	a.extMCP.busy = true
 	a.extMCP.busyLabel = a.tr("正在重试失败项…", "Retrying failed operations…")
 
@@ -3018,12 +3101,14 @@ func (a *App) triggerRetryFailedExternalMCPBatch() {
 	proj := a.externalMCPProjectRoot()
 	backupDir := a.extMCP.backupDirOverride
 	managedMap := a.managedMCPMap()
-	lastBatchPlan := a.extMCP.lastBatchPlan
 	mgrs, siblings := a.collectMCPNotifyTargets(home)
 
 	go func() {
 		res := executeRetryFailedWork(home, proj, backupDir, managedMap, batchCopy, lastBatchPlan, mgrs)
+		// J2: Notify living sibling windows off the initiator's UI callback.
+		notifySiblingAppsMCPConfigChanged(a, siblings, proj, home, mgrs, res.nodeChanges)
 		a.postUI(func() {
+			a.setBatchOpInFlight(origBatchID, false)
 			if a.extMCP.opSeq == opSeq {
 				a.extMCP.busy = false
 				a.extMCP.busyLabel = ""
@@ -3047,7 +3132,6 @@ func (a *App) triggerRetryFailedExternalMCPBatch() {
 					}
 					if len(res.nodeChanges) > 0 {
 						a.ai.mcp.autoRefreshedSess = nil
-						notifySiblingAppsMCPConfigChanged(siblings, proj, home, mgrs, res.nodeChanges)
 					}
 					if workspaceBatchKey(a.externalMCPProjectRoot()) == workspaceBatchKey(proj) {
 						a.notifyRebuiltCurrentManagerIfNeeded(proj, home, mgrs, res.nodeChanges)
@@ -3128,7 +3212,6 @@ func (a *App) finishExternalMCPRollback(proj, home, origBatchID string, res extM
 	if len(res.nodeChanges) > 0 {
 		a.notifyRebuiltCurrentManagerIfNeeded(proj, home, origMgrs, res.nodeChanges)
 		a.ai.mcp.autoRefreshedSess = nil
-		notifySiblingAppsMCPConfigChanged(siblings, proj, home, origMgrs, res.nodeChanges)
 	}
 	batchAccepted := false
 	if sameVisibleBatch {
@@ -3159,16 +3242,23 @@ func (a *App) finishExternalMCPRollback(proj, home, origBatchID string, res extM
 
 // rollbackLastExternalMCPBatch conditionally rolls back config files modified by
 // lastBatch, skipping any file modified externally and notifying node-granular changes
-// across all affected workspace windows (P0-7, R7, H1, I1).
+// across all affected workspace windows (P0-7, R7, H1, I1, J1, J2).
 func (a *App) rollbackLastExternalMCPBatch() (*mcpconfig.RollbackReport, error) {
 	if a.extMCP.lastBatch == nil {
 		err := fmt.Errorf("%s", a.tr("当前没有可回滚的应用批次", "No apply batch available to roll back"))
 		a.extMCP.lastRollbackErr = err.Error()
 		return nil, err
 	}
+	origBatchID := a.extMCP.lastBatch.BatchID
+	if a.isBatchOpInFlight(origBatchID) {
+		err := fmt.Errorf("%s", a.tr("该批次仍有进行中的重试/回滚操作，请等待完成后再试", "An operation for this batch is already in progress; wait for it to finish"))
+		a.extMCP.lastRollbackErr = err.Error()
+		a.extMCP.statusErr = err.Error()
+		return nil, err
+	}
 	home := a.externalMCPHomeDir()
 	proj := a.externalMCPProjectRoot()
-	origBatchID := a.extMCP.lastBatch.BatchID
+	latestBatch, _ := a.latestBatchSnapshotForID(origBatchID)
 	origCreate := a.batchCreateSeqForID(origBatchID, a.extMCP.activeBatchCreateSeq)
 	eventSeq := a.nextExternalMCPBatchEventSeq()
 	a.extMCP.discoverSeq++
@@ -3177,14 +3267,21 @@ func (a *App) rollbackLastExternalMCPBatch() (*mcpconfig.RollbackReport, error) 
 	res := executeRollbackWork(
 		home,
 		proj,
-		cloneApplyBatch(a.extMCP.lastBatch),
+		cloneApplyBatch(latestBatch),
 		mgrs,
 	)
+	notifySiblingAppsMCPConfigChanged(a, siblings, proj, home, mgrs, res.nodeChanges)
 	return a.finishExternalMCPRollback(proj, home, origBatchID, res, mgrs, siblings, origCreate, eventSeq, opDiscSeq)
 }
 
 func (a *App) triggerRollbackLastExternalMCPBatch() {
 	if a.extMCP.busy || a.winClosed.Load() {
+		return
+	}
+	if a.extMCP.lastBatch != nil && a.isBatchOpInFlight(a.extMCP.lastBatch.BatchID) {
+		msg := a.tr("该批次仍有进行中的重试/回滚操作，请等待完成后再试", "An operation for this batch is already in progress; wait for it to finish")
+		a.extMCP.lastRollbackErr = msg
+		a.extMCP.statusErr = msg
 		return
 	}
 	if !a.hasExternalMCPAsyncDispatcher() || a.extMCP.lastBatch == nil {
@@ -3195,12 +3292,14 @@ func (a *App) triggerRollbackLastExternalMCPBatch() {
 	a.extMCP.opSeq++
 	opSeq := a.extMCP.opSeq
 	wsGen := a.extMCP.workspaceGen
-	batchCopy := cloneApplyBatch(a.extMCP.lastBatch)
-	origBatchID := batchCopy.BatchID
+	origBatchID := a.extMCP.lastBatch.BatchID
+	latestBatch, _ := a.latestBatchSnapshotForID(origBatchID)
+	batchCopy := cloneApplyBatch(latestBatch)
 	origCreate := a.batchCreateSeqForID(origBatchID, a.extMCP.activeBatchCreateSeq)
 	eventSeq := a.nextExternalMCPBatchEventSeq()
 	a.extMCP.discoverSeq++
 	opDiscSeq := a.extMCP.discoverSeq
+	a.setBatchOpInFlight(origBatchID, true)
 	a.extMCP.busy = true
 	a.extMCP.busyLabel = a.tr("正在执行条件回滚…", "Rolling back batch files…")
 
@@ -3210,7 +3309,10 @@ func (a *App) triggerRollbackLastExternalMCPBatch() {
 
 	go func() {
 		res := executeRollbackWork(home, proj, batchCopy, mgrs)
+		// J2: Notify living sibling windows off the initiator's UI callback.
+		notifySiblingAppsMCPConfigChanged(a, siblings, proj, home, mgrs, res.nodeChanges)
 		a.postUI(func() {
+			a.setBatchOpInFlight(origBatchID, false)
 			if a.extMCP.opSeq == opSeq {
 				a.extMCP.busy = false
 				a.extMCP.busyLabel = ""
@@ -3246,7 +3348,6 @@ func (a *App) triggerRollbackLastExternalMCPBatch() {
 				}
 				if len(res.nodeChanges) > 0 {
 					a.ai.mcp.autoRefreshedSess = nil
-					notifySiblingAppsMCPConfigChanged(siblings, proj, home, mgrs, res.nodeChanges)
 				}
 				if workspaceBatchKey(a.externalMCPProjectRoot()) == workspaceBatchKey(proj) {
 					a.notifyRebuiltCurrentManagerIfNeeded(proj, home, mgrs, res.nodeChanges)
@@ -3427,7 +3528,7 @@ func (a *App) notifyInboundMCPConfigMutated(clientID, configPath string, deleted
 			notifyMCPManagersChanged(mgrs, changes)
 		}
 	}
-	notifySiblingAppsMCPConfigChanged(siblings, proj, home, mgrs, changes)
+	notifySiblingAppsMCPConfigChanged(a, siblings, proj, home, mgrs, changes)
 	a.extMCP.discoveryLoaded = false
 	a.refreshExternalMCPDiscoveryAsync()
 }
@@ -4365,15 +4466,16 @@ func (a *App) renderExternalMCPBatchSection(c *ui.Context, p theme.Palette) {
 				ui.Textf(c, a.tr("最近应用批次 %s（第 %d 次尝试）", "Last Apply Batch %s (Attempt #%d)"), b.BatchID, len(b.Attempts)).
 					FontSize(11).Bold().TextColor(p.Text)
 				ui.Box(c).Grow(1)
+				batchInFlight := a.isBatchOpInFlight(b.BatchID)
 				if failed := a.failedFilesInLastBatch(); len(failed) > 0 {
-					if a.extMCP.busy {
+					if a.extMCP.busy || batchInFlight {
 						extMCPDisabledPill(c, p, "extmcp-retry-busy", a.tr("仅重试失败项", "Retry Failed Only"))
 					} else if wincPillBtn(c, p, "extmcp-retry-failed", a.tr("仅重试失败项", "Retry Failed Only"), true) {
 						a.triggerRetryFailedExternalMCPBatch()
 					}
 				}
 				if a.lastBatchHasRollbackableFiles() {
-					if a.extMCP.busy {
+					if a.extMCP.busy || batchInFlight {
 						extMCPDisabledPill(c, p, "extmcp-rollback-busy", a.tr("条件回滚本批文件", "Conditional Rollback"))
 					} else if wincDangerBtn(c, p, "extmcp-rollback-btn", a.tr("条件回滚本批文件", "Conditional Rollback")) {
 						a.triggerRollbackLastExternalMCPBatch()
