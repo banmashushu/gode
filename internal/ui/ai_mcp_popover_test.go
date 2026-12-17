@@ -109,120 +109,70 @@ func TestAIMCPStatusPillExcludesDisabledAndConflictsFromDenominator(t *testing.T
 	}
 }
 
-func TestMCPRecoveryCardNarrowInlineTrayAndWideLayout(t *testing.T) {
+func TestMCPRecoveryStaysInPopoverNotChatAndSupportsNarrowWidth(t *testing.T) {
 	bk := &mcpTestBackend{id: "claude_mock", name: "Claude Mock", kind: ai.BackendClaudeCLI}
 	app, sess := setupMCPTestSession(t, bk)
-
-	longName := "enterprise-devops-production-gateway-mcp"
-	app.ai.mgr.RecordMCPAuthIncident(sess.ID, longName, ai.MCPErrorOAuthExpired, "OAuth token expired", nil)
-
-	const winW float32 = 1280
-	tt := ui.NewTester(app.view, int(winW), 840)
-
-	// 1. Narrow sidebar (< 340px): test 300px, 321px, 339px.
-	for _, w := range []float32{300, 321, 339} {
-		app.ai.width = w
-		app.ai.mcp.openOverflowCard = ""
-		tt.Frame()
-		tt.Advance(200 * time.Millisecond)
-		tt.Frame()
-
-		if !tt.HasText("⋯") {
-			t.Fatalf("width %g: expected compact '⋯' overflow trigger button; texts=%v", w, tt.Texts())
-		}
-		if tt.HasText("在终端登录") || tt.HasText("忽略此条") {
-			t.Fatalf("width %g: secondary buttons must be collapsed inside inline tray before clicking '⋯'", w)
-		}
-
-		// Open inline collapsible tray via '⋯' button
-		chatClick(t, tt, "更多操作 "+longName)
-		if !tt.HasText("在终端登录") || !tt.HasText("忽略此条") {
-			t.Fatalf("width %g: expected inline tray secondary actions after clicking '⋯'; texts=%v", w, tt.Texts())
-		}
-
-		// Verify zero horizontal left/right clipping inside sidebar bounds at 300px!
-		sidebarLeft := winW - w - 1
-		for _, label := range []string{"在终端登录 " + longName, "忽略 " + longName} {
-			r, ok := tt.Find(label)
-			if !ok {
-				t.Fatalf("width %g: inline tray button %q not found", w, label)
-			}
-			if r.X < sidebarLeft || r.X+r.W > winW+1 {
-				t.Fatalf("width %g: inline tray button %q clipped horizontally: rect=%+v sidebar=[%g,%g]", w, label, r, sidebarLeft, winW)
-			}
-		}
-
-		// Pressing Escape closes the inline tray cleanly.
-		tt.Key(0, ui.KeyEscape)
-		tt.Frame()
-		if app.ai.mcp.openOverflowCard != "" || tt.HasText("在终端登录") {
-			t.Fatalf("width %g: expected Esc to close inline tray, openOverflowCard=%q", w, app.ai.mcp.openOverflowCard)
-		}
-	}
-
-	// 2. Wide sidebar (>= 340px): 340px and 380px show inline secondary buttons directly without '⋯'.
-	for _, w := range []float32{340, 380} {
-		app.ai.width = w
-		tt.Frame()
-		tt.Advance(200 * time.Millisecond)
-		tt.Frame()
-
-		if tt.HasText("⋯") {
-			t.Fatalf("width %g: should not render '⋯' button at >= 340px", w)
-		}
-		if !tt.HasText("在终端登录") || !tt.HasText("忽略此条") {
-			t.Fatalf("width %g: expected inline secondary buttons; texts=%v", w, tt.Texts())
-		}
-	}
-}
-
-func TestMCPRecoveryMultiIncidentIndependentDismissAndResurface(t *testing.T) {
-	bk := &mcpTestBackend{id: "claude_mock", name: "Claude Mock", kind: ai.BackendClaudeCLI}
-	app, sess := setupMCPTestSession(t, bk)
-	app.ai.width = 390
 
 	// Record 3 distinct incident kinds simultaneously.
 	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "devops", ai.MCPErrorOAuthExpired, "OAuth token expired", nil)
 	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "billing-api", ai.MCPErrorStaticHeader401, "401 invalid X-API-Key", nil)
 	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "sec-audit", ai.MCPErrorForbidden403, "403 insufficient_scope", []string{"read:ci", "deploy:prod"})
 
-	tt := ui.NewTester(app.view, 1280, 900)
-	tt.Frame()
+	const winW float32 = 1280
+	tt := ui.NewTester(app.view, int(winW), 900)
 
-	// All 3 cards visible with distinct copy/actions; 401 & 403 NEVER offer OAuth login!
-	for _, want := range []string{
-		"devops", "登录 devops", "在终端登录",
-		"billing-api", "更新凭据",
-		"sec-audit", "查看设置", "read:ci", "deploy:prod",
-	} {
-		if !tt.HasText(want) {
-			t.Fatalf("expected %q in multi-incident recovery stack; texts=%v", want, tt.Texts())
+	// 1. Incidents MUST NOT pop recovery cards into the conversation view above the composer
+	// at any sidebar width (narrow 300px or wide 400px).
+	for _, w := range []float32{300, 380} {
+		app.ai.width = w
+		app.ai.popover = ""
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+
+		for _, forbidden := range []string{"登录 devops", "更新凭据", "忽略此条", "在终端登录"} {
+			if tt.HasText(forbidden) {
+				t.Fatalf("width %g: MCP incident must NOT pop %q into chat view; texts=%v", w, forbidden, tt.Texts())
+			}
 		}
 	}
-	if tt.HasText("登录 billing-api") || tt.HasText("登录 sec-audit") {
-		t.Fatalf("static-header-401 and forbidden-403 MUST NOT offer OAuth login; texts=%v", tt.Texts())
-	}
 
-	// Dismiss ONLY devops card -> billing-api and sec-audit remain visible!
-	chatClick(t, tt, "忽略 devops")
-	if tt.HasText("登录 devops") {
-		t.Fatalf("expected devops card to be dismissed")
-	}
-	if !tt.HasText("billing-api") || !tt.HasText("更新凭据") || !tt.HasText("sec-audit") || !tt.HasText("read:ci") {
-		t.Fatalf("dismissing devops must NOT hide billing-api or sec-audit; texts=%v", tt.Texts())
-	}
-
-	// New incident on devops bumps IncidentSeq -> card re-surfaces automatically!
-	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "devops", ai.MCPErrorOAuthExpired, "OAuth token expired again", nil)
+	// 2. Opening the MCP popover exposes all 3 incidents with capability-gated actions
+	// inside the MCP manager, and pressing Esc closes the popover cleanly.
+	app.ai.width = 390
+	app.ai.popover = "mcp"
 	tt.Frame()
-	if !tt.HasText("登录 devops") {
-		t.Fatalf("expected new incident on devops (bumped IncidentSeq) to re-surface recovery card; texts=%v", tt.Texts())
+
+	for _, want := range []string{"devops", "登录", "billing-api", "改凭据", "sec-audit", "查看设置"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q inside MCP popover; texts=%v", want, tt.Texts())
+		}
 	}
 
-	// Clicking "更新凭据" on static-header-401 opens Settings -> mcp page.
-	chatClick(t, tt, "更新凭据")
+	// Expanding sec-audit drawer shows missing scopes; expanding devops drawer shows terminal login.
+	chatClick(t, tt, "展开详情 sec-audit")
+	if !tt.HasText("read:ci, deploy:prod") {
+		t.Fatalf("expected missing scopes in sec-audit popover drawer; texts=%v", tt.Texts())
+	}
+	chatClick(t, tt, "展开详情 devops")
+	if !tt.HasText("在终端登录") {
+		t.Fatalf("expected terminal login action in devops popover drawer; texts=%v", tt.Texts())
+	}
+
+	// Clicking "改凭据" on static-header-401 opens Settings -> mcp page.
+	chatClick(t, tt, "改凭据")
 	if !app.settingsOpen || app.settingsPage != "mcp" {
-		t.Fatalf("expected '更新凭据' to open Settings page 'mcp', got open=%v page=%q", app.settingsOpen, app.settingsPage)
+		t.Fatalf("expected '改凭据' to open Settings page 'mcp', got open=%v page=%q", app.settingsOpen, app.settingsPage)
+	}
+
+	// Esc closes open MCP popover cleanly.
+	app.settingsOpen = false
+	app.ai.popover = "mcp"
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if app.ai.popover != "" {
+		t.Fatalf("expected Esc to close MCP popover, got %q", app.ai.popover)
 	}
 }
 
@@ -528,14 +478,15 @@ func TestAIMCPAuthTwoStepBackgroundFlowAndCancel(t *testing.T) {
 	})
 	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "devops", ai.MCPErrorOAuthExpired, "OAuth token expired", nil)
 
+	app.ai.popover = "mcp"
 	tt := ui.NewTester(app.view, 1280, 860)
 	tt.Frame()
 
-	// 1. Clicking "登录 devops" starts background auth (BeginMCPAuth off UI thread)
-	// and immediately renders "步骤 1/2 等待授权…".
-	chatClick(t, tt, "登录 devops")
-	if !tt.HasText("步骤 1/2 等待授权…") {
-		t.Fatalf("expected in-flight auth spinner text '步骤 1/2 等待授权…'; texts=%v", tt.Texts())
+	// 1. Clicking "登录" inside MCP popover starts background auth (BeginMCPAuth off UI thread)
+	// and immediately renders "授权中".
+	chatClick(t, tt, "登录")
+	if !tt.HasText("授权中") {
+		t.Fatalf("expected in-flight auth spinner text '授权中'; texts=%v", tt.Texts())
 	}
 
 	// Drain BeginMCPAuth postUI callback so launchMCPAuthAfterBegin registers activeAuthCancel
@@ -589,8 +540,9 @@ func TestAIMCPAuthTwoStepBackgroundFlowAndCancel(t *testing.T) {
 	// 3. Verify cancelling an in-flight auth kills child process & clears AuthOp cleanly without error toast.
 	_ = os.Remove(releaseFile)
 	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "devops", ai.MCPErrorOAuthExpired, "expired again", nil)
+	app.ai.popover = "mcp"
 	tt.Frame()
-	chatClick(t, tt, "登录 devops")
+	chatClick(t, tt, "登录")
 	select {
 	case fn := <-callbacks:
 		fn()
@@ -599,7 +551,7 @@ func TestAIMCPAuthTwoStepBackgroundFlowAndCancel(t *testing.T) {
 	}
 	tt.Frame()
 	beforeToasts := len(app.pendingToasts)
-	chatClick(t, tt, "取消 devops 授权")
+	chatClick(t, tt, "取消授权")
 
 	snap := app.ai.mgr.MCPSnapshot(sess.ID)
 	for _, srv := range snap.Servers {
@@ -623,54 +575,6 @@ drainLoop:
 	}
 	if len(app.pendingToasts) != beforeToasts {
 		t.Fatalf("cancelled MCP auth must silently discard stale callback without error toast; toasts=%+v", app.pendingToasts[beforeToasts:])
-	}
-}
-
-func TestMCPRecoveryNarrowEscReturnsFocusToOverflowTrigger(t *testing.T) {
-	bk := &mcpTestBackend{id: "claude_mock", name: "Claude Mock", kind: ai.BackendClaudeCLI}
-	app, sess := setupMCPTestSession(t, bk)
-	app.ai.width = 300
-
-	longName := "enterprise-devops-production-gateway-mcp"
-	app.ai.mgr.RecordMCPAuthIncident(sess.ID, longName, ai.MCPErrorOAuthExpired, "OAuth token expired", nil)
-
-	var handleFocused bool
-	view := func(c *ui.Context) {
-		app.view(c)
-		handleFocused = app.ai.mcp.overflowHandle.Focused(c)
-	}
-
-	tt := ui.NewTester(view, 1280, 840)
-	tt.Frame()
-	tt.Advance(200 * time.Millisecond)
-	tt.Frame()
-
-	moreLabel := "更多操作 " + longName
-	chatClick(t, tt, moreLabel)
-	if app.ai.mcp.openOverflowCard == "" || app.ai.mcp.lastOverflowCard != app.ai.mcp.openOverflowCard {
-		t.Fatalf("expected openOverflowCard and lastOverflowCard set, got open=%q last=%q", app.ai.mcp.openOverflowCard, app.ai.mcp.lastOverflowCard)
-	}
-
-	// Move focus away from the '⋯' trigger into the composer before pressing Esc.
-	chatClick(t, tt, "对话输入框")
-	if tt.Focused(moreLabel) || handleFocused {
-		t.Fatalf("expected focus to leave '⋯' after focusing composer")
-	}
-
-	// Esc closes the inline tray AND returns focus directly to the '⋯' trigger.
-	tt.Key(0, ui.KeyEscape)
-	tt.Frame()
-	if app.ai.mcp.openOverflowCard != "" || tt.HasText("在终端登录") {
-		t.Fatalf("expected Esc to close inline tray, openOverflowCard=%q", app.ai.mcp.openOverflowCard)
-	}
-	if !tt.Focused(moreLabel) || !handleFocused {
-		t.Fatalf("expected Esc to return keyboard focus to '⋯' trigger (tt.Focused=%v handleFocused=%v)", tt.Focused(moreLabel), handleFocused)
-	}
-
-	// Extra frame with closed tray remains stable and keeps handle valid.
-	tt.Frame()
-	if !tt.Focused(moreLabel) || !handleFocused {
-		t.Fatalf("expected focus on '⋯' trigger to persist on follow-up frame (tt.Focused=%v handleFocused=%v)", tt.Focused(moreLabel), handleFocused)
 	}
 }
 
@@ -997,8 +901,8 @@ func TestMCPRecoveryMultiIncidentBoundedHeightPreservesComposerInShortViewport(t
 	if pillRect.Y+pillRect.H > winH+1 {
 		t.Fatalf("composer toolbar clipped below short viewport (winH=%g): pill=%+v", winH, pillRect)
 	}
-	if app.ai.mcp.recoveryScroll.MaxY <= 0 {
-		t.Fatalf("expected multi-incident recovery scroll container to cap height and enable vertical scroll, got MaxY=%g", app.ai.mcp.recoveryScroll.MaxY)
+	if tt.HasText("更新凭据") || tt.HasText("忽略此条") {
+		t.Fatalf("MCP incidents must not pop inline recovery cards into short chat viewport; texts=%v", tt.Texts())
 	}
 }
 
@@ -1036,10 +940,11 @@ func TestMCPRecoveryUpdateCredsDeepLinksToServer(t *testing.T) {
 	}
 
 	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "billing-api", ai.MCPErrorStaticHeader401, "401 X-API-Key rejected", nil)
+	app.ai.popover = "mcp"
 	tt := ui.NewTester(app.view, 1280, 860)
 	tt.Frame()
 
-	chatClick(t, tt, "更新凭据")
+	chatClick(t, tt, "改凭据")
 	if !app.settingsOpen || app.settingsPage != "mcp" {
 		t.Fatalf("expected Settings page 'mcp' open, got open=%v page=%q", app.settingsOpen, app.settingsPage)
 	}
@@ -1047,7 +952,7 @@ func TestMCPRecoveryUpdateCredsDeepLinksToServer(t *testing.T) {
 		t.Fatalf("expected extMCP.focusedServerName='billing-api', got %q", app.extMCP.focusedServerName)
 	}
 	if len(openedServers) != 1 || openedServers[0] != "billing-api" {
-		t.Fatalf("expected '更新凭据' to deep-link to server 'billing-api', got %v", openedServers)
+		t.Fatalf("expected '改凭据' to deep-link to server 'billing-api', got %v", openedServers)
 	}
 
 	// `/mcp settings billing-api` also targets the named server directly.
@@ -1242,6 +1147,15 @@ func TestMCPHonestCompletionToastTonesAndBackendSlashHints(t *testing.T) {
 		t.Fatalf("expected success toast only when server verified connected, got %+v", app.pendingToasts)
 	}
 
+	// 4b. ErrMCPAuthAwaitingBrowser -> calm info toast (never warning failure toast).
+	app.pendingToasts = nil
+	app.reportMCPAuthResult("claude.ai Gendo", ai.MCPSessionSnapshot{
+		Servers: []ai.MCPServerStatus{{Name: "claude.ai Gendo", Status: ai.MCPStatusNeedsAuth}},
+	}, "请在浏览器完成授权", ai.ErrMCPAuthAwaitingBrowser)
+	if len(app.pendingToasts) != 1 || app.pendingToasts[0].Type != "info" {
+		t.Fatalf("expected calm info toast for ErrMCPAuthAwaitingBrowser, got %+v", app.pendingToasts)
+	}
+
 	// 5. Backend-specific /mcp slash hints include settings and match each backend's capabilities.
 	directHint, _ := app.mcpSlashCommandHints(ai.Session{BackendID: "openai_direct", BackendKind: ai.BackendOpenAICompat})
 	if !strings.Contains(directHint, "settings") || strings.Contains(directHint, "reconnect") {
@@ -1361,46 +1275,25 @@ func TestMCPRecoveryAndPopoverDeepLinkPassesConfigPathAndScope(t *testing.T) {
 		calls = append(calls, deepLinkCall{name: name, configPath: configPath, scope: scope})
 	}
 
+	wantBilling := deepLinkCall{name: "billing-api", configPath: projectMCPPath, scope: "project"}
+	wantAudit := deepLinkCall{name: "sec-audit", configPath: userClaudePath, scope: "user"}
+
+	// 1. Popover row "改凭据" (static-header-401) passes exact project ConfigPath & Scope.
+	app.ai.popover = "mcp"
 	tt := ui.NewTester(app.view, 1280, 900)
 	tt.Frame()
-
-	// 1. Recovery card "更新凭据" (static-header-401) passes exact project ConfigPath & Scope.
-	chatClick(t, tt, "更新凭据")
+	chatClick(t, tt, "改凭据")
 	if !app.settingsOpen || app.settingsPage != "mcp" {
 		t.Fatalf("expected Settings page 'mcp' open, got open=%v page=%q", app.settingsOpen, app.settingsPage)
 	}
-	wantBilling := deepLinkCall{name: "billing-api", configPath: projectMCPPath, scope: "project"}
-	if len(calls) != 1 || calls[0] != wantBilling {
-		t.Fatalf("static-header-401 recovery card deep-link = %+v, want [%+v]", calls, wantBilling)
-	}
-
-	// 2. Recovery card "查看设置" (forbidden-403) passes exact user ConfigPath & Scope.
-	app.settingsOpen = false
-	tt.Frame()
-	chatClick(t, tt, "查看设置")
-	wantAudit := deepLinkCall{name: "sec-audit", configPath: userClaudePath, scope: "user"}
-	if len(calls) != 2 || calls[1] != wantAudit {
-		t.Fatalf("forbidden-403 recovery card deep-link = %+v, want last=%+v", calls, wantAudit)
-	}
-
-	// Dismiss recovery cards so popover row buttons are clicked unambiguously.
-	app.settingsOpen = false
-	tt.Frame()
-	chatClick(t, tt, "忽略 billing-api")
-	chatClick(t, tt, "忽略 sec-audit")
-
-	// 3. Popover row "改凭据" (static-header-401) passes exact project ConfigPath & Scope.
-	app.ai.popover = "mcp"
-	tt.Frame()
-	chatClick(t, tt, "改凭据")
 	if app.ai.popover != "" {
 		t.Fatalf("expected popover closed after clicking '改凭据', got %q", app.ai.popover)
 	}
-	if len(calls) != 3 || calls[2] != wantBilling {
-		t.Fatalf("popover row '改凭据' deep-link = %+v, want last=%+v", calls, wantBilling)
+	if len(calls) != 1 || calls[0] != wantBilling {
+		t.Fatalf("popover row '改凭据' deep-link = %+v, want [%+v]", calls, wantBilling)
 	}
 
-	// 4. Popover row "查看设置" (forbidden-403) passes exact user ConfigPath & Scope.
+	// 2. Popover row "查看设置" (forbidden-403) passes exact user ConfigPath & Scope.
 	app.settingsOpen = false
 	app.ai.popover = "mcp"
 	tt.Frame()
@@ -1408,24 +1301,24 @@ func TestMCPRecoveryAndPopoverDeepLinkPassesConfigPathAndScope(t *testing.T) {
 	if app.ai.popover != "" {
 		t.Fatalf("expected popover closed after clicking popover '查看设置', got %q", app.ai.popover)
 	}
-	if len(calls) != 4 || calls[3] != wantAudit {
+	if len(calls) != 2 || calls[1] != wantAudit {
 		t.Fatalf("popover row '查看设置' deep-link = %+v, want last=%+v", calls, wantAudit)
 	}
 
-	// 5. `/mcp settings billing-api` resolves session snapshot ConfigPath & Scope cleanly.
+	// 3. `/mcp settings billing-api` resolves session snapshot ConfigPath & Scope cleanly.
 	app.settingsOpen = false
 	app.ai.input = "/mcp settings billing-api"
 	app.submitAIComposer()
-	if len(calls) != 5 || calls[4] != wantBilling {
+	if len(calls) != 3 || calls[2] != wantBilling {
 		t.Fatalf("/mcp settings billing-api deep-link = %+v, want last=%+v", calls, wantBilling)
 	}
 
-	// 6. `/mcp settings unknown-srv` falls back cleanly with empty ConfigPath & Scope.
+	// 4. `/mcp settings unknown-srv` falls back cleanly with empty ConfigPath & Scope.
 	app.settingsOpen = false
 	app.ai.input = "/mcp settings unknown-srv"
 	app.submitAIComposer()
 	wantUnknown := deepLinkCall{name: "unknown-srv", configPath: "", scope: ""}
-	if len(calls) != 6 || calls[5] != wantUnknown {
+	if len(calls) != 4 || calls[3] != wantUnknown {
 		t.Fatalf("/mcp settings unknown-srv deep-link = %+v, want last=%+v", calls, wantUnknown)
 	}
 }

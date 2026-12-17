@@ -1797,6 +1797,11 @@ func (a *App) triggerDeleteManagedMCPServer(id string) {
 // credentials into settings.json (P0-1): if plaintext credentials are detected, it
 // opens the Add form pre-filled with the masked draft and a clear guidance banner.
 func (a *App) prepareCopyDiscoveredNodeToManaged(node mcpconfig.DiscoveredNode) (mcpconfig.ManagedServer, error) {
+	if node.ManagedByGodeGateway {
+		err := fmt.Errorf("%s", a.tr(`该条目为 Gode 自身的本地 Passenger 网关，请在下方「外部 Passenger MCP 网关」中管理`, `This entry is Gode's own local Passenger MCP gateway; manage it in the Passenger Gateway section below`))
+		a.extMCP.statusErr = err.Error()
+		return mcpconfig.ManagedServer{}, err
+	}
 	if node.ReservedConflict || strings.EqualFold(strings.TrimSpace(node.RawName), "gode") {
 		err := fmt.Errorf("%s", a.tr(`保留名 "gode" 已隔离，不能复制到外部托管库`, `Reserved name "gode" is quarantined and cannot be copied`))
 		a.extMCP.statusErr = err.Error()
@@ -3798,7 +3803,9 @@ func (a *App) renderExternalMCPLocalTab(c *ui.Context, p theme.Palette) {
 						}
 						extMCPBadge(c, p, a.externalMCPClientLabel(node.ClientID)+" · "+a.externalMCPScopeLabel(node.Scope), p.Accent)
 						extMCPBadge(c, p, strings.ToUpper(string(node.Transport)), p.TextMuted)
-						if node.ReservedConflict {
+						if node.ManagedByGodeGateway {
+							extMCPBadge(c, p, a.tr("Gode 网关(下方管理)", "Gode Gateway (Managed Below)"), p.Accent)
+						} else if node.ReservedConflict {
 							extMCPBadge(c, p, a.tr("保留名冲突(已隔离)", "Reserved Conflict (Quarantined)"), p.Error)
 						} else if node.Effective {
 							extMCPBadge(c, p, a.tr("实际生效", "Effective"), p.Success)
@@ -3818,7 +3825,7 @@ func (a *App) renderExternalMCPLocalTab(c *ui.Context, p theme.Palette) {
 					}
 				})
 
-				if !node.ReservedConflict {
+				if !node.ReservedConflict && !node.ManagedByGodeGateway {
 					if a.extMCP.busy {
 						extMCPDisabledPill(c, p, fmt.Sprintf("extmcp-copy-busy-%d", idx), a.tr("复制到托管库", "Copy to Managed"))
 					} else if wincPillBtn(c, p, fmt.Sprintf("extmcp-copy-%d", idx), a.tr("复制到托管库", "Copy to Managed"), false) {

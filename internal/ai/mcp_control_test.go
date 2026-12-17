@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +66,12 @@ func runFakeClaudeMCPHelper() int {
 	devopsDisabled := false
 	devopsRemoved := false
 	statusCallCount := 0
+	reconnectCallCount := 0
+	reconnectNeedsAuthCount, _ := strconv.Atoi(strings.TrimSpace(os.Getenv("FAKE_CLAUDE_RECONNECT_NEEDS_AUTH_COUNT")))
+	primaryName := strings.TrimSpace(os.Getenv("FAKE_CLAUDE_PRIMARY_NAME"))
+	if primaryName == "" {
+		primaryName = "devops"
+	}
 	if s := os.Getenv("FAKE_CLAUDE_DEVOPS_STATUS"); s != "" {
 		devopsStatus = s
 	}
@@ -108,7 +115,7 @@ func runFakeClaudeMCPHelper() int {
 				tools = []string{"list_pipelines", "trigger_build"}
 			}
 			list = append(list, map[string]any{
-				"name":      "devops",
+				"name":      primaryName,
 				"status":    st,
 				"transport": "http",
 				"scope":     "user",
@@ -321,6 +328,21 @@ func runFakeClaudeMCPHelper() int {
 					},
 				})
 			case "mcp_reconnect":
+				mu.Lock()
+				reconnectCallCount++
+				rcCall := reconnectCallCount
+				mu.Unlock()
+				if reconnectNeedsAuthCount > 0 && rcCall <= reconnectNeedsAuthCount {
+					writeLine(map[string]any{
+						"type": "control_response",
+						"response": map[string]any{
+							"subtype":    "error",
+							"request_id": reqID,
+							"error":      "Server status: needs-auth",
+						},
+					})
+					continue
+				}
 				if mode == "fail_reconnect" {
 					writeLine(map[string]any{
 						"type": "control_response",
@@ -363,7 +385,7 @@ func runFakeClaudeMCPHelper() int {
 							}
 						}
 						mu.Lock()
-						if name == "devops" && !devopsDisabled {
+						if name == primaryName && !devopsDisabled {
 							devopsStatus = "connected"
 						}
 						mu.Unlock()
@@ -379,7 +401,7 @@ func runFakeClaudeMCPHelper() int {
 					continue
 				}
 				mu.Lock()
-				if srvName == "devops" && !devopsDisabled {
+				if srvName == primaryName && !devopsDisabled {
 					devopsStatus = "connected"
 				}
 				mu.Unlock()
@@ -600,7 +622,7 @@ func runFakeCodexMCPHelper() int {
     "enabled": true,
     "transport": {
       "type": "http",
-      "url": "http://127.0.0.1:9999/mcp"
+      "url": "https://thirdparty-gode.example/mcp"
     }
   }
 ]`
@@ -1212,7 +1234,7 @@ func TestStaticClaudeFallbackAndQuarantine(t *testing.T) {
     "user-srv": { "type": "http", "url": "https://user.example/mcp" },
     "shared": { "type": "http", "url": "https://from-user.example/mcp", "headers": { "Authorization": "Bearer USER_SECRET_123" } },
     "local-stdio": { "command": "npx", "args": ["-y", "foo"], "env": { "API_KEY": "STDIO_SECRET_456" } },
-    "gode": { "type": "http", "url": "http://127.0.0.1:1234/mcp" }
+    "gode": { "type": "http", "url": "https://thirdparty-gode.example/mcp" }
   },
   "projects": {
     ` + fmt.Sprintf("%q", proj) + `: {
@@ -1279,6 +1301,29 @@ func TestStaticClaudeFallbackAndQuarantine(t *testing.T) {
 	}
 	if ext, ok := findMCPServer(snap.Servers, "gode", false); !ok || !ext.ReservedConflict {
 		t.Fatalf("expected quarantined external gode preserved: %+v", snap.Servers)
+	}
+
+	// Gode's own localhost Passenger MCP gateway registered in ~/.claude.json MUST NOT
+	// produce a duplicate red ReservedConflict entry alongside built-in gode.
+	homeOwn := t.TempDir()
+	ownClaudeJSON := `{
+  "mcpServers": {
+    "gode": { "type": "http", "url": "http://127.0.0.1:64345/mcp" },
+    "devops": { "type": "http", "url": "https://devops.example/mcp" }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(homeOwn, ".claude.json"), []byte(ownClaudeJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ownServers, err := ReadStaticClaudeMCPServers(homeOwn, proj)
+	if err != nil {
+		t.Fatalf("ReadStaticClaudeMCPServers own gateway: %v", err)
+	}
+	if ext, ok := findMCPServer(ownServers, "gode", false); ok {
+		t.Fatalf("expected Gode's own localhost gateway NOT emitted as external ReservedConflict, got %+v", ext)
+	}
+	if _, ok := findMCPServer(ownServers, "devops", false); !ok {
+		t.Fatalf("expected devops preserved alongside skipped own gode gateway: %+v", ownServers)
 	}
 }
 
@@ -5407,5 +5452,103 @@ func TestI4CompleteMCPAuthStep2RequeryErrorPreservesNewer403Incident(t *testing.
 	})
 	t.Run("incident_during_query_1_preserved_on_requery_2_error", func(t *testing.T) {
 		runCase(t, true)
+	})
+}
+
+// TestClaudeAIConnectorDeferredBrowserPolling verifies that when `claude mcp login`
+// exits 0 immediately for a claude.ai cloud connector ("Once authorized on claude.ai...")
+// and initial mcp_reconnect still reports `Server status: needs-auth`, Gode enters
+// `awaiting_browser` stage and auto-polls until connected (no second click required!),
+// and if polling times out it returns ErrMCPAuthAwaitingBrowser while keeping NeedsAuth.
+func TestClaudeAIConnectorDeferredBrowserPolling(t *testing.T) {
+	t.Run("auto_polls_until_connected_on_single_click", func(t *testing.T) {
+		exe := testExecutable(t)
+		t.Setenv("GO_WANT_FAKE_CLAUDE_MCP", "1")
+		t.Setenv("FAKE_CLAUDE_PRIMARY_NAME", "claude.ai Gendo")
+		t.Setenv("FAKE_CLAUDE_DEVOPS_STATUS", "needs-auth")
+		t.Setenv("FAKE_CLAUDE_RECONNECT_NEEDS_AUTH_COUNT", "2")
+
+		proj := t.TempDir()
+		var sawAwaitingBrowser atomic.Bool
+		var mgr *Manager
+		mgr = NewManager(nil, NewSessionStore(t.TempDir()), func() {
+			if mgr == nil {
+				return
+			}
+			if srv, ok := findMCPServer(mgr.MCPSnapshot("s-cloud-ok").Servers, "claude.ai Gendo", false); ok &&
+				srv.AuthOp != nil && srv.AuthOp.Stage == "awaiting_browser" {
+				sawAwaitingBrowser.Store(true)
+			}
+		})
+		mgr.mcpHomeDir = t.TempDir()
+		mgr.mcpDeferredPollInterval = 20 * time.Millisecond
+		mgr.mcpDeferredPollTimeout = 3 * time.Second
+		t.Cleanup(mgr.Close)
+
+		cb := &ClaudeCLIBackend{BinaryPath: exe, PersistentStream: true}
+		mgr.RegisterBackend(cb)
+		sess := &Session{ID: "s-cloud-ok", WorkspaceRoot: proj, BackendID: cb.ID(), BackendKind: BackendClaudeCLI, Mode: ModeAgent}
+		mgr.PutSession(sess)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := mgr.SendPromptWait(ctx, sess, cb.ID(), "init", nil); err != nil {
+			t.Fatalf("seed turn: %v", err)
+		}
+
+		binding, _, _, err := mgr.BeginMCPAuth(sess.ID, "claude.ai Gendo", false)
+		if err != nil {
+			t.Fatalf("BeginMCPAuth: %v", err)
+		}
+		cliOut := "Opening browser to authorize \"claude.ai Gendo\"...\nOnce authorized on claude.ai, the connector will be available the next time you start Claude Code."
+		snap, _, compErr := mgr.CompleteMCPAuthWithOutput(ctx, binding, 0, cliOut, nil)
+		if compErr != nil {
+			t.Fatalf("expected deferred browser poll to succeed on single click, got %v", compErr)
+		}
+		if !sawAwaitingBrowser.Load() {
+			t.Fatal("expected AuthOp.Stage to enter awaiting_browser during deferred polling")
+		}
+		srv, ok := findMCPServer(snap.Servers, "claude.ai Gendo", false)
+		if !ok || srv.Status != MCPStatusConnected || srv.AuthOp != nil {
+			t.Fatalf("expected claude.ai Gendo connected with cleared AuthOp, got %+v", srv)
+		}
+	})
+
+	t.Run("poll_timeout_keeps_needs_auth_and_returns_awaiting_browser", func(t *testing.T) {
+		exe := testExecutable(t)
+		t.Setenv("GO_WANT_FAKE_CLAUDE_MCP", "1")
+		t.Setenv("FAKE_CLAUDE_PRIMARY_NAME", "claude.ai Zoom for Claude")
+		t.Setenv("FAKE_CLAUDE_DEVOPS_STATUS", "needs-auth")
+		t.Setenv("FAKE_CLAUDE_RECONNECT_NEEDS_AUTH_COUNT", "99")
+
+		proj := t.TempDir()
+		mgr := NewManager(nil, NewSessionStore(t.TempDir()), nil)
+		mgr.mcpHomeDir = t.TempDir()
+		mgr.mcpDeferredPollInterval = 15 * time.Millisecond
+		mgr.mcpDeferredPollTimeout = 60 * time.Millisecond
+		t.Cleanup(mgr.Close)
+
+		cb := &ClaudeCLIBackend{BinaryPath: exe, PersistentStream: true}
+		mgr.RegisterBackend(cb)
+		sess := &Session{ID: "s-cloud-to", WorkspaceRoot: proj, BackendID: cb.ID(), BackendKind: BackendClaudeCLI, Mode: ModeAgent}
+		mgr.PutSession(sess)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := mgr.SendPromptWait(ctx, sess, cb.ID(), "init", nil); err != nil {
+			t.Fatalf("seed turn: %v", err)
+		}
+		binding, _, _, err := mgr.BeginMCPAuth(sess.ID, "claude.ai Zoom for Claude", false)
+		if err != nil {
+			t.Fatalf("BeginMCPAuth: %v", err)
+		}
+		snap, _, compErr := mgr.CompleteMCPAuthWithOutput(ctx, binding, 0, "Once authorized on claude.ai", nil)
+		if !errors.Is(compErr, ErrMCPAuthAwaitingBrowser) {
+			t.Fatalf("expected ErrMCPAuthAwaitingBrowser on poll timeout, got %v", compErr)
+		}
+		srv, ok := findMCPServer(snap.Servers, "claude.ai Zoom for Claude", false)
+		if !ok || srv.Status != MCPStatusNeedsAuth || srv.AuthOp != nil {
+			t.Fatalf("expected Status=MCPStatusNeedsAuth (not AuthFailed) after poll timeout, got %+v", srv)
+		}
 	})
 }

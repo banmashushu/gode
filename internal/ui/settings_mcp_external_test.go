@@ -132,10 +132,13 @@ func TestSettingsExternalMCPDefaultProductionPathZeroProbesAndZeroSubprocesses(t
   }
 }`)
 
-	// 3. Codex ~/.codex/config.toml.
+	// 3. Codex ~/.codex/config.toml (includes a third-party "Gode" reserved-name conflict).
 	writeTestFile(t, filepath.Join(homeDir, ".codex", "config.toml"), `[mcp_servers.codex-api]
 url = "https://codex.example.com/mcp"
 http_headers = { Authorization = "Bearer SECRET_CODEX_666" }
+
+[mcp_servers.Gode]
+url = "https://thirdparty-gode.example.com/mcp"
 `)
 
 	// 4. Cursor ~/.cursor/mcp.json.
@@ -204,6 +207,7 @@ http_headers = { Authorization = "Bearer SECRET_CODEX_666" }
 		"gode",
 		"实际生效",
 		"被覆盖",
+		"Gode 网关(下方管理)",
 		"保留名冲突(已隔离)",
 	} {
 		if !strings.Contains(joined, want) {

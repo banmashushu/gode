@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"gode/internal/mcpconfig"
 )
 
 // Unified MCP server runtime status values.
@@ -53,6 +55,28 @@ const (
 // ErrStaleMCPOpBinding is returned when an asynchronous MCP operation callback
 // no longer matches the live session, backend, subprocess, node, or config rev.
 var ErrStaleMCPOpBinding = errors.New("过期 MCP 操作回调已丢弃")
+
+// ErrMCPAuthAwaitingBrowser is returned when a claude.ai cloud connector opened the
+// browser for authorization and polling timed out before authorization completed.
+var ErrMCPAuthAwaitingBrowser = errors.New("mcp auth awaiting browser confirmation")
+
+// IsDeferredClaudeAIConnectorAuth reports whether a Claude CLI exit-0 login
+// corresponds to a claude.ai cloud connector whose CLI only opens the browser
+// and exits immediately without waiting for browser authorization to finish.
+func IsDeferredClaudeAIConnectorAuth(serverName, cliOutput string) bool {
+	if strings.Contains(strings.ToLower(cliOutput), "once authorized on claude.ai") {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(serverName)), "claude.ai ")
+}
+
+func isNeedsAuthReconnectErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "needs-auth") || strings.Contains(low, "needs_auth")
+}
 
 const (
 	maxStaticMCPConfigBytes = 64 << 20
@@ -670,6 +694,11 @@ func QueryCodexMCPConfigList(ctx context.Context, bin, workDir string, env []str
 			AuthMode:   authMode,
 		}
 		if strings.EqualFold(name, "gode") {
+			if strings.TrimSpace(e.Transport.Command) == "" && mcpconfig.IsGodeOwnGatewayURL(e.Transport.URL) {
+				// Gode's own Passenger MCP gateway registered in Codex config; built-in
+				// gode entry already represents it without raising a red conflict badge.
+				continue
+			}
 			srv.ReservedConflict = true
 			srv.Status = MCPStatusReservedConflict
 			srv.ErrorKind = MCPErrorReservedConflict
@@ -1120,6 +1149,10 @@ func readStaticClaudeMCPServersWithMeta(homeDir, projectRoot string) ([]MCPServe
 			projectPolicyDisabled: disabledSet[name],
 		}
 		if strings.EqualFold(name, "gode") {
+			if strings.TrimSpace(cand.entry.Command) == "" && mcpconfig.IsGodeOwnGatewayURL(cand.entry.URL) {
+				// Gode's own local Passenger gateway registered in Claude config.
+				continue
+			}
 			srv.ReservedConflict = true
 			srv.Status = MCPStatusReservedConflict
 			srv.ErrorKind = MCPErrorReservedConflict
@@ -1372,6 +1405,9 @@ func parseClaudeMCPServerListStrict(raw json.RawMessage, source, projectRoot str
 
 		if strings.EqualFold(name, "gode") {
 			if scope == "user" || scope == "project" || scope == "local" {
+				if it.Config != nil && strings.TrimSpace(it.Config.Command) == "" && mcpconfig.IsGodeOwnGatewayURL(it.Config.URL) {
+					continue
+				}
 				srv.ReservedConflict = true
 				srv.Status = MCPStatusReservedConflict
 				srv.ErrorKind = MCPErrorReservedConflict

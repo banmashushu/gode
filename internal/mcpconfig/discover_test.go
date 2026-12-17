@@ -69,7 +69,7 @@ bearer_token_env_var = "LINEAR_TOKEN"
 enabled = false
 
 [mcp_servers.Gode]
-url = "http://127.0.0.1:9999/mcp"
+url = "https://thirdparty-gode.example/mcp"
 `
 	if err := os.WriteFile(filepath.Join(home, ".codex", "config.toml"), []byte(codexTOML), 0o644); err != nil {
 		t.Fatal(err)
@@ -152,14 +152,15 @@ url = "http://127.0.0.1:9999/mcp"
 		t.Fatalf("expected claude 'shared' DisabledInProject=true, got %+v", shared)
 	}
 
-	// Quarantine external "gode" / "Gode".
+	// Gode's own localhost Passenger MCP gateway is recognized cleanly (NOT red conflict),
+	// while a third-party external "Gode" server is still quarantined as ReservedConflict.
 	claudeGode := find("claude", ScopeUser, "gode")
-	if claudeGode == nil || !claudeGode.ReservedConflict || claudeGode.Effective {
-		t.Fatalf("expected claude external gode quarantined, got %+v", claudeGode)
+	if claudeGode == nil || !claudeGode.ManagedByGodeGateway || claudeGode.ReservedConflict || !claudeGode.Effective {
+		t.Fatalf("expected claude localhost gode recognized as ManagedByGodeGateway, got %+v", claudeGode)
 	}
 	codexGode := find("codex", ScopeUser, "Gode")
-	if codexGode == nil || !codexGode.ReservedConflict || codexGode.Effective {
-		t.Fatalf("expected codex external Gode quarantined, got %+v", codexGode)
+	if codexGode == nil || codexGode.ManagedByGodeGateway || !codexGode.ReservedConflict || codexGode.Effective {
+		t.Fatalf("expected codex third-party Gode quarantined, got %+v", codexGode)
 	}
 
 	// Codex linear parsed bearer_token_env_var and enabled=false.

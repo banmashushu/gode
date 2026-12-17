@@ -98,17 +98,19 @@ type Manager struct {
 	mcpInternalToken string
 	hasCfg           bool
 
-	mcpRuntime           map[string]*MCPSessionSnapshot
-	mcpSessionInvalidSeq map[string]uint64 // per-session refresh invalidation floor (even before first snapshot, F4)
-	mcpOpSeq             atomic.Uint64
-	mcpIncidentSeq       atomic.Uint64
-	mcpCfgRev            atomic.Uint64
-	mcpSnapshotRev       atomic.Uint64
-	mcpRefreshSeq        atomic.Uint64
-	mcpHomeDir           string // optional override for deterministic tests
-	mcpCodexBin          string // optional override for deterministic tests
-	mcpStaticReadHook    func() // optional deterministic synchronization hook for tests
-	mcpNotifyPhase0Hook  func() // optional deterministic synchronization hook inside Phase 0 RLock for tests
+	mcpRuntime              map[string]*MCPSessionSnapshot
+	mcpSessionInvalidSeq    map[string]uint64 // per-session refresh invalidation floor (even before first snapshot, F4)
+	mcpOpSeq                atomic.Uint64
+	mcpIncidentSeq          atomic.Uint64
+	mcpCfgRev               atomic.Uint64
+	mcpSnapshotRev          atomic.Uint64
+	mcpRefreshSeq           atomic.Uint64
+	mcpHomeDir              string        // optional override for deterministic tests
+	mcpCodexBin             string        // optional override for deterministic tests
+	mcpStaticReadHook       func()        // optional deterministic synchronization hook for tests
+	mcpNotifyPhase0Hook     func()        // optional deterministic synchronization hook inside Phase 0 RLock for tests
+	mcpDeferredPollInterval time.Duration // optional override for claude.ai connector browser polling tests
+	mcpDeferredPollTimeout  time.Duration // optional override for claude.ai connector browser polling tests
 }
 
 // NewManager creates an AI session Manager wired to eng and store.
@@ -3168,8 +3170,19 @@ func (m *Manager) validateMCPBindingLocked(binding MCPOpBinding) (*Session, *MCP
 // + status re-query) so stale callbacks after backend switch, disable, removal &
 // re-add, session delete, or proc restart are always discarded cleanly.
 func (m *Manager) CompleteMCPAuth(ctx context.Context, binding MCPOpBinding, exitCode int, cliErr error) (MCPSessionSnapshot, string, error) {
+	return m.CompleteMCPAuthWithOutput(ctx, binding, exitCode, "", cliErr)
+}
+
+// CompleteMCPAuthWithOutput finishes an in-flight MCP login flow bound to binding,
+// using sanitized CLI output to recognize claude.ai cloud connectors whose CLI exits 0
+// immediately after opening the browser and auto-polling ReconnectMCP until browser
+// authorization completes (no second click required).
+func (m *Manager) CompleteMCPAuthWithOutput(ctx context.Context, binding MCPOpBinding, exitCode int, cliOutput string, cliErr error) (MCPSessionSnapshot, string, error) {
 	if m == nil {
 		return MCPSessionSnapshot{}, "", errors.New("AI 管理器未初始化")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 
 	m.mu.Lock()
@@ -3212,6 +3225,8 @@ func (m *Manager) CompleteMCPAuth(ctx context.Context, binding MCPOpBinding, exi
 		return out, note, retErr
 	}
 
+	deferredCloudAuth := binding.BackendKind == BackendClaudeCLI && IsDeferredClaudeAIConnectorAuth(serverName, cliOutput)
+
 	// Exit code 0 & nil cliErr:
 	// Codex or Claude without an active subprocess -> mark authorized-pending-reload.
 	if binding.BackendKind == BackendACP || liveProcID == "" {
@@ -3226,6 +3241,9 @@ func (m *Manager) CompleteMCPAuth(ctx context.Context, binding MCPOpBinding, exi
 		m.notify()
 		if binding.BackendKind == BackendACP {
 			return out, "已完成 Codex MCP 授权，请重载 Codex MCP 以生效", nil
+		}
+		if deferredCloudAuth {
+			return out, "已在浏览器打开 claude.ai 授权页，完成授权后将在下次会话连接时生效", nil
 		}
 		return out, "已完成 Claude MCP 授权（当前无活跃会话进程，将在下次连接时加载）", nil
 	}
@@ -3245,10 +3263,94 @@ func (m *Manager) CompleteMCPAuth(ctx context.Context, binding MCPOpBinding, exi
 	step2TargetIncidentSeq := srv.IncidentSeq
 	m.touchMCPSnapshotLocked(snap)
 	step2InitialReqSeq := m.mcpRefreshSeq.Add(1)
+	pollInterval := m.mcpDeferredPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 2500 * time.Millisecond
+	}
+	pollTimeout := m.mcpDeferredPollTimeout
+	if pollTimeout <= 0 {
+		pollTimeout = 120 * time.Second
+	}
 	m.mu.Unlock()
 	m.notify()
 
 	recErr := cb.ReconnectMCP(ctx, binding.SessionID, serverName)
+
+	// For claude.ai cloud connectors (`claude.ai Gendo`, `claude.ai Zoom for Claude`, etc.),
+	// `claude mcp login` only opens the browser and exits 0 immediately before the user clicks
+	// Allow. When the immediate ReconnectMCP returns `needs-auth`, keep AuthOp in stage
+	// "awaiting_browser" and poll gently until browser authorization lands (no 2nd click needed!).
+	deferredPollTimedOut := false
+	if recErr != nil && isNeedsAuthReconnectErr(recErr) && deferredCloudAuth {
+		m.mu.Lock()
+		_, pSnap, pIdx, _, _, pStale := m.validateMCPBindingLocked(binding)
+		canPoll := pStale == "" && pSnap.Servers[pIdx].IncidentSeq == step2TargetIncidentSeq
+		if canPoll && pSnap.Servers[pIdx].AuthOp != nil {
+			pSnap.Servers[pIdx].AuthOp.Stage = "awaiting_browser"
+			m.touchMCPSnapshotLocked(pSnap)
+		}
+		m.mu.Unlock()
+		if canPoll {
+			m.notify()
+			deadline := time.Now().Add(pollTimeout)
+			for {
+				wait := pollInterval
+				if rem := time.Until(deadline); rem <= 0 {
+					deferredPollTimedOut = true
+					break
+				} else if rem < wait {
+					wait = rem
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					m.mu.Lock()
+					_, cSnap, cIdx, _, _, cStale := m.validateMCPBindingLocked(binding)
+					if cStale == "" {
+						cSnap.Servers[cIdx].AuthOp = nil
+						m.touchMCPSnapshotLocked(cSnap)
+					}
+					cur := m.mcpSnapshotLocked(binding.SessionID)
+					m.mu.Unlock()
+					if cStale == "" {
+						m.notify()
+					}
+					return cur, "已取消 MCP 授权", ctx.Err()
+				case <-timer.C:
+				}
+
+				m.mu.Lock()
+				_, pSnap2, pIdx2, _, _, pStale2 := m.validateMCPBindingLocked(binding)
+				if pStale2 != "" {
+					cur := m.mcpSnapshotLocked(binding.SessionID)
+					m.mu.Unlock()
+					return cur, pStale2, fmt.Errorf("%w: %s", ErrStaleMCPOpBinding, pStale2)
+				}
+				if pSnap2.Servers[pIdx2].IncidentSeq != step2TargetIncidentSeq {
+					m.mu.Unlock()
+					break
+				}
+				m.mu.Unlock()
+
+				recErr = cb.ReconnectMCP(ctx, binding.SessionID, serverName)
+				if recErr == nil {
+					m.mu.Lock()
+					if _, vSnap, vIdx, _, _, vStale := m.validateMCPBindingLocked(binding); vStale == "" && vSnap.Servers[vIdx].AuthOp != nil {
+						vSnap.Servers[vIdx].AuthOp.Stage = "verifying"
+						m.touchMCPSnapshotLocked(vSnap)
+					}
+					m.mu.Unlock()
+					m.notify()
+					break
+				}
+				if !isNeedsAuthReconnectErr(recErr) {
+					break
+				}
+			}
+		}
+	}
+
 	var (
 		servers     []MCPServerStatus
 		afterProcID string
@@ -3331,6 +3433,17 @@ func (m *Manager) CompleteMCPAuth(ctx context.Context, binding MCPOpBinding, exi
 			return out, msg, fmt.Errorf("%s: %w", msg, diagErr)
 		}
 		return out, msg, errors.New(msg)
+	}
+
+	if deferredPollTimedOut && recErr != nil && isNeedsAuthReconnectErr(recErr) {
+		srv2.Status = MCPStatusNeedsAuth
+		srv2.ErrorDetail = ""
+		m.touchMCPSnapshotLocked(snap2)
+		note := fmt.Sprintf("已在浏览器打开 %s 的 claude.ai 授权页，暂未检测到授权完成；在网页点完授权后点击重连即可", serverName)
+		out := snap2.clone()
+		m.mu.Unlock()
+		m.notify()
+		return out, note, ErrMCPAuthAwaitingBrowser
 	}
 
 	if recErr != nil {

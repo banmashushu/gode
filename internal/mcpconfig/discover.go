@@ -304,24 +304,27 @@ func buildDiscoveredNode(
 	disabled bool,
 	fileHash string,
 ) DiscoveredNode {
-	reserved := strings.EqualFold(strings.TrimSpace(rawName), "gode")
+	isGodeName := strings.EqualFold(strings.TrimSpace(rawName), "gode")
+	managedByGode := isGodeName && IsGodeOwnGatewaySpec(spec)
+	reserved := isGodeName && !managedByGode
 	rawNodeDigest, _ := ComputeRawNodeDigest(rawEntry)
 	return DiscoveredNode{
-		UID:              BuildNodeUID(clientID, scope, resolvedPath, projectRoot, rawName),
-		TargetID:         targetID,
-		ClientID:         clientID,
-		Scope:            scope,
-		ConfigPath:       resolvedPath,
-		ProjectRoot:      projectRoot,
-		ExecCwd:          execCwd,
-		RawName:          rawName,
-		ServerSpec:       spec,
-		Disabled:         disabled,
-		ReservedConflict: reserved,
-		ConfigDigest:     ComputeConfigDigest(spec),
-		CredentialDigest: ComputeCredentialDigest(spec),
-		RawNodeDigest:    rawNodeDigest,
-		FileHash:         fileHash,
+		UID:                  BuildNodeUID(clientID, scope, resolvedPath, projectRoot, rawName),
+		TargetID:             targetID,
+		ClientID:             clientID,
+		Scope:                scope,
+		ConfigPath:           resolvedPath,
+		ProjectRoot:          projectRoot,
+		ExecCwd:              execCwd,
+		RawName:              rawName,
+		ServerSpec:           spec,
+		Disabled:             disabled,
+		ManagedByGodeGateway: managedByGode,
+		ReservedConflict:     reserved,
+		ConfigDigest:         ComputeConfigDigest(spec),
+		CredentialDigest:     ComputeCredentialDigest(spec),
+		RawNodeDigest:        rawNodeDigest,
+		FileHash:             fileHash,
 	}
 }
 

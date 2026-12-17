@@ -33,16 +33,10 @@ func mcpReloadTimeoutForBackend(kind ai.BackendKind, serverName string) time.Dur
 }
 
 // aiMCPPopoverState holds all UI-thread-only state for the AI sidebar's MCP
-// status pill, floating /mcp popover, sticky multi-incident recovery cards,
-// and in-flight auth cancellation handles.
+// status pill, floating /mcp popover, and in-flight auth cancellation handles.
 type aiMCPPopoverState struct {
 	scroll                     ui.ScrollState
-	recoveryScroll             ui.ScrollState
 	expandedTools              map[string]bool                            // keyed by "sessionID::serverName"
-	dismissedIncidents         map[string]uint64                          // keyed by "sessionID::serverName::errorKind" -> incidentSeq
-	openOverflowCard           string                                     // cardKey of currently expanded <340px inline tray
-	lastOverflowCard           string                                     // preserves overflowHandle binding across Esc close
-	overflowHandle             ui.Handle                                  // trigger handle for Esc focus return
 	refreshingSession          string                                     // sessionID currently refreshing
 	busyOps                    map[string]string                          // keyed by "sessionID::serverName" -> op verb
 	autoRefreshedSess          map[string]bool                            // keyed by "sessionID::backendID" -> single guarded refresh
@@ -180,10 +174,6 @@ func effectiveMCPErrorKind(srv ai.MCPServerStatus) string {
 	}
 }
 
-func mcpIncidentCardKey(sessionID string, srv ai.MCPServerStatus) string {
-	return fmt.Sprintf("%s::%s::%s", sessionID, srv.Name, effectiveMCPErrorKind(srv))
-}
-
 func (a *App) mcpBackendInfo(sess ai.Session) (kind ai.BackendKind, isCodexACP bool, backend ai.Backend) {
 	kind = sess.BackendKind
 	if a.ai.mgr != nil {
@@ -262,15 +252,11 @@ func (a *App) resetAIMCPStateForWorkspaceSwitch() {
 	a.ai.mcp.workspaceGen++
 	a.cancelAllMCPAuthOps()
 	a.ai.mcp.expandedTools = nil
-	a.ai.mcp.dismissedIncidents = nil
-	a.ai.mcp.openOverflowCard = ""
-	a.ai.mcp.lastOverflowCard = ""
 	a.ai.mcp.refreshingSession = ""
 	a.ai.mcp.busyOps = nil
 	a.ai.mcp.autoRefreshedSess = nil
 	a.ai.mcp.pendingAuthStart = nil
 	a.ai.mcp.scroll = ui.ScrollState{}
-	a.ai.mcp.recoveryScroll = ui.ScrollState{}
 	a.invalidateExternalMCPForWorkspaceSwitch()
 }
 
@@ -307,27 +293,6 @@ func (a *App) tryHandleReadOnlyMCPSlash(sess ai.Session, raw string) bool {
 		}
 	}
 	return a.handleMCPSlashCommand(rtSess, sess, args)
-}
-
-func (a *App) dismissMCPIncident(cardKey string, seq uint64) {
-	if a.ai.mcp.dismissedIncidents == nil {
-		a.ai.mcp.dismissedIncidents = make(map[string]uint64)
-	}
-	a.ai.mcp.dismissedIncidents[cardKey] = seq
-	if a.ai.mcp.openOverflowCard == cardKey {
-		a.ai.mcp.openOverflowCard = ""
-	}
-	if a.ai.mcp.lastOverflowCard == cardKey {
-		a.ai.mcp.lastOverflowCard = ""
-	}
-}
-
-func (a *App) isMCPIncidentDismissed(cardKey string, seq uint64) bool {
-	if a.ai.mcp.dismissedIncidents == nil {
-		return false
-	}
-	dismissedSeq, ok := a.ai.mcp.dismissedIncidents[cardKey]
-	return ok && dismissedSeq == seq
 }
 
 // aiMCPStatusPill renders the compact MCP status pill inside the AI composer's
@@ -408,369 +373,6 @@ func (a *App) aiMCPStatusPill(c *ui.Context, p theme.Palette, sess ai.Session) {
 			a.refreshSessionMCPAsync(sess.ID)
 		}
 	}
-}
-
-type mcpRecoverySecondaryAction struct {
-	key     string
-	label   string
-	a11y    string
-	tooltip string
-	onClick func()
-}
-
-// aiMCPRecoveryCards renders sticky multi-incident recovery cards pinned above
-// the AI composer. Each active incident card is independently dismissible by
-// (sessionID, serverName, errorKind, incidentSeq) and collapses secondary
-// actions into an inline full-width tray when sidebar width < 340px.
-func (a *App) aiMCPRecoveryCards(c *ui.Context, p theme.Palette, sess ai.Session, hasPending bool) {
-	if a.ai.mgr == nil || sess.ID == "" {
-		return
-	}
-	kind, _, _ := a.mcpBackendInfo(sess)
-	if kind == ai.BackendOpenAICompat {
-		return
-	}
-	snap := a.ai.mgr.MCPSnapshot(sess.ID)
-	if len(snap.Servers) == 0 {
-		return
-	}
-
-	var incidents []ai.MCPServerStatus
-	for _, srv := range snap.Servers {
-		if srv.Builtin || srv.ReservedConflict || srv.DisabledInProject || srv.Status == ai.MCPStatusDisabled {
-			continue
-		}
-		isIncident := srv.Status == ai.MCPStatusNeedsAuth ||
-			srv.Status == ai.MCPStatusAuthFailed ||
-			srv.Status == ai.MCPStatusForbidden
-		if !isIncident && srv.AuthOp == nil {
-			continue
-		}
-		cardKey := mcpIncidentCardKey(sess.ID, srv)
-		if srv.AuthOp == nil && a.isMCPIncidentDismissed(cardKey, srv.IncidentSeq) {
-			continue
-		}
-		incidents = append(incidents, srv)
-	}
-	if len(incidents) == 0 {
-		a.ai.mcp.openOverflowCard = ""
-		a.ai.mcp.lastOverflowCard = ""
-		return
-	}
-
-	narrow := a.ai.width > 0 && a.ai.width < mcpNarrowSidebarBreakpoint
-	if !narrow && a.ai.mcp.openOverflowCard != "" {
-		a.ai.mcp.openOverflowCard = ""
-		a.ai.mcp.lastOverflowCard = ""
-	}
-	if narrow && a.ai.mcp.openOverflowCard != "" && !hasPending && a.ai.popover == "" && !a.hasBlockingModal() && c.Shortcut(0, ui.KeyEscape) {
-		a.ai.mcp.lastOverflowCard = a.ai.mcp.openOverflowCard
-		a.ai.mcp.openOverflowCard = ""
-		a.ai.mcp.overflowHandle.Focus(c)
-	}
-
-	maxH := float32(220)
-	if hasPending {
-		maxH = 140
-	}
-	if _, winH := c.Size(); winH > 0 {
-		if limit := winH * 0.28; limit < maxH {
-			maxH = max(float32(96), limit)
-		}
-	}
-	ui.Scroll(c.Key("ai-mcp-recovery-scroll")).FillWidth().MaxHeight(maxH).MinHeight(0).Shrink(1).
-		TrackScroll(&a.ai.mcp.recoveryScroll).Children(func() {
-		ui.Column(c.Key("ai-mcp-recovery-stack")).FillWidth().Children(func() {
-			for _, item := range incidents {
-				srv := item
-				errKind := effectiveMCPErrorKind(srv)
-				cardKey := mcpIncidentCardKey(sess.ID, srv)
-				a.aiMCPRecoveryCard(c, p, sess, kind, srv, errKind, cardKey, narrow)
-			}
-		})
-	})
-}
-
-func (a *App) aiMCPRecoveryCard(
-	c *ui.Context,
-	p theme.Palette,
-	sess ai.Session,
-	backendKind ai.BackendKind,
-	srv ai.MCPServerStatus,
-	errKind string,
-	cardKey string,
-	narrow bool,
-) {
-	accent := p.Warning
-	cardBg := p.Warning.Alpha(0.07)
-	borderCol := p.Warning.Alpha(0.55)
-	icon := theme.IconAlert
-	kindTag := a.tr("需授权", "Auth Required")
-	desc := a.tr("该 MCP 服务 OAuth 授权已过期或未登录，完成后将自动复查会话状态。", "OAuth login expired or required. Session status will be verified after login.")
-
-	authStarting := a.ai.mcp.pendingAuthStart[sess.ID+"::"+srv.Name]
-	switch errKind {
-	case ai.MCPErrorStaticHeader401:
-		accent = p.Error
-		cardBg = p.Error.Alpha(0.065)
-		borderCol = p.Error.Alpha(0.55)
-		icon = theme.IconErrorCircle
-		kindTag = a.tr("凭据无效 401", "Invalid Header 401")
-		desc = a.tr("该 MCP 使用静态 Header / Token 认证（非 OAuth），请更新配置中的凭据后重新应用。", "This MCP server uses static header/token authentication (not OAuth). Update credentials in Settings.")
-	case ai.MCPErrorForbidden403:
-		accent = p.Error
-		cardBg = p.Error.Alpha(0.065)
-		borderCol = p.Error.Alpha(0.55)
-		icon = theme.IconErrorCircle
-		kindTag = a.tr("权限不足 403", "Forbidden 403")
-		desc = a.tr("当前账号缺少所需权限范围（HTTP 403），重新登录不会自动授予缺失权限。", "Missing required scopes (HTTP 403). Re-authenticating will not automatically grant missing scopes.")
-	default:
-		if srv.AuthOp != nil {
-			if srv.AuthOp.Stage == "verifying" {
-				kindTag = a.tr("复查中", "Verifying")
-				desc = a.tr("步骤 2/2 复查中… 正在重连并校验 MCP 会话状态。", "Step 2/2 verifying… Reconnecting and checking MCP status.")
-			} else {
-				kindTag = a.tr("等待授权", "Authorizing")
-				desc = a.tr("步骤 1/2 等待授权… 请在浏览器或终端中完成 OAuth 登录。", "Step 1/2 awaiting authorization… Complete OAuth login in browser or terminal.")
-			}
-		} else if authStarting {
-			kindTag = a.tr("等待授权", "Authorizing")
-			desc = a.tr("步骤 1/2 等待授权… 正在准备 MCP OAuth 登录。", "Step 1/2 awaiting authorization… Preparing MCP OAuth login.")
-		} else if srv.Status == ai.MCPStatusAuthFailed {
-			kindTag = a.tr("授权失败", "Auth Failed")
-			desc = a.tr("OAuth 登录未完成或复查失败，请重新登录或切换在终端登录。", "OAuth login failed or verification did not succeed. Retry or login in terminal.")
-		}
-	}
-
-	var secondary []mcpRecoverySecondaryAction
-	switch errKind {
-	case ai.MCPErrorStaticHeader401, ai.MCPErrorForbidden403:
-		// Static header 401 and HTTP 403 MUST NEVER offer OAuth login.
-		secondary = append(secondary, mcpRecoverySecondaryAction{
-			key:     "dismiss",
-			label:   a.tr("忽略此条", "Dismiss"),
-			a11y:    fmt.Sprintf(a.tr("忽略 %s", "Dismiss %s"), srv.Name),
-			tooltip: fmt.Sprintf(a.tr("忽略 %s 的此条异常提示", "Dismiss this notice for %s"), srv.Name),
-			onClick: func() { a.dismissMCPIncident(cardKey, srv.IncidentSeq) },
-		})
-	default:
-		if srv.AuthOp != nil {
-			opCopy := *srv.AuthOp
-			secondary = append(secondary, mcpRecoverySecondaryAction{
-				key:     "cancel",
-				label:   a.tr("取消授权", "Cancel Login"),
-				a11y:    fmt.Sprintf(a.tr("取消 %s 授权", "Cancel login %s"), srv.Name),
-				tooltip: a.tr("取消进行中的 OAuth 授权", "Cancel in-flight OAuth login"),
-				onClick: func() { a.cancelMCPAuthFlow(sess.ID, opCopy) },
-			})
-		} else if !authStarting {
-			if ok, _ := ai.CheckMCPActionCapability(srv, backendKind, "auth"); ok {
-				secondary = append(secondary, mcpRecoverySecondaryAction{
-					key:     "terminal",
-					label:   a.tr("在终端登录", "Login in Terminal"),
-					a11y:    fmt.Sprintf(a.tr("在终端登录 %s", "Login %s in terminal"), srv.Name),
-					tooltip: fmt.Sprintf(a.tr("在内置终端中执行 %s OAuth 登录", "Run OAuth login for %s in terminal"), srv.Name),
-					onClick: func() { a.startMCPAuthFlow(sess.ID, srv.Name, true) },
-				})
-			}
-		}
-		secondary = append(secondary, mcpRecoverySecondaryAction{
-			key:     "dismiss",
-			label:   a.tr("忽略此条", "Dismiss"),
-			a11y:    fmt.Sprintf(a.tr("忽略 %s", "Dismiss %s"), srv.Name),
-			tooltip: fmt.Sprintf(a.tr("忽略 %s 的此条异常提示", "Dismiss this notice for %s"), srv.Name),
-			onClick: func() { a.dismissMCPIncident(cardKey, srv.IncidentSeq) },
-		})
-	}
-
-	ui.Column(c.Key("ai-mcp-rec-"+cardKey)).FillWidth().Shrink(0).Padding(7, 10).Gap(4).
-		Background(cardBg).BorderWidth(1, 0, 0, 0).BorderColor(borderCol).Children(func() {
-		// Card Header: icon + server name (single-line ellipsis + tooltip) + kind pill
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			theme.DrawIcon(c, icon, 13, accent)
-			ui.Text(c, srv.Name).Bold().FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0).
-				SingleLine().Ellipsis("…").Tooltip(srv.Name)
-			ui.Row(c).Height(18).Padding(0, 6).Center().Radius(4).Background(accent.Alpha(0.15)).Shrink(0).Children(func() {
-				ui.Text(c, kindTag).FontSize(10).Bold().TextColor(accent).SingleLine()
-			})
-		})
-
-		// Description copy
-		ui.Text(c, desc).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
-
-		// Missing scopes for HTTP 403
-		if errKind == ai.MCPErrorForbidden403 && len(srv.MissingScopes) > 0 {
-			ui.Row(c.Key("mcp-rec-scopes-" + cardKey)).FillWidth().Wrap().Gap(4).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, a.tr("缺失权限：", "Missing scopes:")).FontSize(10.5).Bold().TextColor(p.Error).SingleLine()
-				for i, sc := range srv.MissingScopes {
-					ui.Row(c.Key(fmt.Sprintf("mcp-sc-%s-%d", cardKey, i))).Height(18).Padding(0, 6).Center().
-						Radius(4).Background(p.Error.Alpha(0.12)).BorderWidth(1).BorderColor(p.Error.Alpha(0.32)).Children(func() {
-						ui.Text(c, sc).Font("monospace").FontSize(10).TextColor(p.Error).SingleLine()
-					})
-				}
-			})
-		}
-
-		// Sanitized error detail (if present and distinct)
-		if detail := strings.TrimSpace(srv.ErrorDetail); detail != "" {
-			ui.Text(c, detail).FillWidth().Wrap().FontSize(10).TextColor(p.TextDim)
-		}
-
-		// Actions row
-		trayOpen := narrow && a.ai.mcp.openOverflowCard == cardKey
-		ui.Row(c.Key("mcp-rec-actions-" + cardKey)).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			switch errKind {
-			case ai.MCPErrorStaticHeader401:
-				if mcpActionPillBtn(c, p, "mcp-rec-cred-"+cardKey, a.tr("更新凭据", "Update Credentials"), "", true, narrow) {
-					a.ai.popover = ""
-					a.openMCPServerSettingsSource(srv.Name, srv.ConfigPath, srv.Scope)
-				}
-			case ai.MCPErrorForbidden403:
-				if mcpActionPillBtn(c, p, "mcp-rec-set-"+cardKey, a.tr("查看设置", "Open Settings"), "", true, narrow) {
-					a.ai.popover = ""
-					a.openMCPServerSettingsSource(srv.Name, srv.ConfigPath, srv.Scope)
-				}
-			default:
-				if srv.AuthOp != nil || authStarting {
-					stageLbl := a.tr("步骤 1/2 等待授权…", "Step 1/2 awaiting auth…")
-					if srv.AuthOp != nil && srv.AuthOp.Stage == "verifying" {
-						stageLbl = a.tr("步骤 2/2 复查中…", "Step 2/2 verifying…")
-					}
-					statusPill := ui.Row(c.Key("mcp-rec-prog-"+cardKey)).Height(24).Padding(0, 8).Gap(6).
-						AlignItems(ui.Center).Radius(theme.RadiusRow).Background(p.Warning.Alpha(0.16)).
-						BorderWidth(1).BorderColor(p.Warning.Alpha(0.4))
-					if narrow {
-						statusPill.Grow(1).MinWidth(0)
-					} else {
-						statusPill.Shrink(0)
-					}
-					statusPill.Children(func() {
-						loading.Arc(c, loading.Options{Size: 11, Color: p.Warning})
-						ui.Text(c, stageLbl).FontSize(11).Bold().TextColor(p.Warning).MinWidth(0).SingleLine().Ellipsis("…")
-					})
-				} else {
-					canAuth, authReason := ai.CheckMCPActionCapability(srv, backendKind, "auth")
-					loginLbl := fmt.Sprintf(a.tr("登录 %s", "Login %s"), srv.Name)
-					if canAuth {
-						if mcpActionPillBtn(c, p, "mcp-rec-login-"+cardKey, loginLbl, loginLbl, true, narrow) {
-							a.startMCPAuthFlow(sess.ID, srv.Name, false)
-						}
-					} else {
-						if mcpActionPillBtn(c, p, "mcp-rec-open-set-"+cardKey, a.tr("查看设置", "Open Settings"), authReason, false, narrow) {
-							a.ai.popover = ""
-							a.openMCPServerSettingsSource(srv.Name, srv.ConfigPath, srv.Scope)
-						}
-					}
-				}
-			}
-
-			if !narrow {
-				ui.Box(c).Grow(1)
-				for _, act := range secondary {
-					sec := act
-					btn := ui.Row(c.Key("mcp-rec-sec-"+cardKey+"-"+sec.key)).Height(24).Padding(0, 8).Center().Shrink(0).
-						Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Role(ui.RoleButton).
-						Label(sec.a11y).Tooltip(sec.tooltip).
-						Background(p.Hover).BorderWidth(1).BorderColor(p.Border)
-					if btn.Hovered() {
-						btn.Background(p.CurrentFile)
-					}
-					btn.Children(func() {
-						ui.Text(c, sec.label).FontSize(11).TextColor(p.Text).SingleLine()
-					})
-					if btn.Clicked() {
-						sec.onClick()
-					}
-				}
-			} else if len(secondary) > 0 {
-				moreBtn := ui.Row(c.Key("mcp-rec-more-" + cardKey)).Width(28).Height(24).Center().Shrink(0).
-					Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Focusable().Role(ui.RoleButton).
-					Label(a.tr("更多操作 ", "More actions ") + srv.Name).
-					Tooltip(a.tr("展开次要操作", "More actions")).
-					Background(p.Hover).BorderWidth(1).BorderColor(p.Border)
-				if trayOpen || (a.ai.mcp.openOverflowCard == "" && a.ai.mcp.lastOverflowCard == cardKey) {
-					moreBtn.Bind(&a.ai.mcp.overflowHandle)
-				}
-				if trayOpen {
-					moreBtn.Background(p.Selected).BorderColor(p.Accent.Alpha(0.5))
-				} else if moreBtn.Hovered() {
-					moreBtn.Background(p.CurrentFile)
-				}
-				moreBtn.Children(func() {
-					ui.Text(c, "⋯").FontSize(13).Bold().TextColor(p.Text).SingleLine()
-				})
-				if moreBtn.Clicked() {
-					if trayOpen {
-						a.ai.mcp.openOverflowCard = ""
-					} else {
-						a.ai.mcp.openOverflowCard = cardKey
-						a.ai.mcp.lastOverflowCard = cardKey
-					}
-				}
-			}
-		})
-
-		// P2-1: Narrow (<340px) inline collapsible secondary action tray INSIDE the card
-		// (full card width, zero horizontal clipping at 300px).
-		if trayOpen && len(secondary) > 0 {
-			ui.Column(c.Key("mcp-rec-tray-" + cardKey)).FillWidth().Padding(6).Gap(4).
-				Radius(5).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
-				for _, act := range secondary {
-					sec := act
-					row := ui.Row(c.Key("mcp-rec-tray-act-"+cardKey+"-"+sec.key)).FillWidth().Height(26).Padding(0, 8).Gap(6).
-						AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-						Role(ui.RoleButton).Label(sec.a11y).Tooltip(sec.tooltip)
-					if row.Hovered() {
-						row.Background(p.Hover)
-					}
-					row.Children(func() {
-						if sec.key == "terminal" {
-							theme.DrawIcon(c, theme.IconTerm, 11.5, p.TextMuted)
-						}
-						ui.Text(c, sec.label).FontSize(11).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-					})
-					if row.Clicked() {
-						a.ai.mcp.openOverflowCard = ""
-						sec.onClick()
-					}
-				}
-			})
-		}
-	})
-}
-
-func mcpActionPillBtn(c *ui.Context, p theme.Palette, key, label, tip string, primary, expand bool) bool {
-	btn := ui.Row(c.Key(key)).Height(24).Padding(0, 10).Gap(5).Center().
-		Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(label).
-		Transition(theme.HoverTransition())
-	if tip != "" {
-		btn.Tooltip(tip)
-	}
-	if expand {
-		btn.Grow(1).MinWidth(0)
-	} else {
-		btn.Shrink(1).MinWidth(0).MaxWidth(200)
-	}
-	fg := p.Text
-	if primary {
-		btn.Background(p.AccentFill)
-		if btn.Hovered() {
-			btn.Background(p.Accent)
-		}
-		fg = p.OnAccent
-	} else {
-		btn.Background(p.Hover).BorderWidth(1).BorderColor(p.Border)
-		if btn.Hovered() {
-			btn.Background(p.CurrentFile)
-		}
-	}
-	btn.Children(func() {
-		txt := ui.Text(c, label).FontSize(11).TextColor(fg).MinWidth(0).SingleLine().Ellipsis("…")
-		if primary {
-			txt.Bold()
-		}
-	})
-	return btn.Clicked()
 }
 
 // aiMCPPopover renders the floating glass /mcp popover inside the AI sidebar.
@@ -1095,8 +697,13 @@ func (a *App) aiMCPServerRow(
 
 					if srv.AuthOp != nil || authStarting {
 						stageTxt := a.tr("授权中", "Auth…")
-						if srv.AuthOp != nil && srv.AuthOp.Stage == "verifying" {
-							stageTxt = a.tr("复查中", "Check…")
+						if srv.AuthOp != nil {
+							switch srv.AuthOp.Stage {
+							case "awaiting_browser":
+								stageTxt = a.tr("等待浏览器…", "Browser…")
+							case "verifying":
+								stageTxt = a.tr("复查中", "Check…")
+							}
 						}
 						ui.Row(c).Height(20).Padding(0, 5).Gap(4).AlignItems(ui.Center).Radius(4).
 							Background(p.Warning.Alpha(0.14)).Children(func() {
@@ -1615,10 +1222,10 @@ func (a *App) launchMCPAuthAfterBegin(
 
 	go func() {
 		defer cancel()
-		exitCode, _, cliErr := ai.RunMCPLoginCLI(ctx, argv, workDir, nil)
-		completeCtx, completeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		exitCode, cliOutput, cliErr := ai.RunMCPLoginCLI(ctx, argv, workDir, nil)
+		completeCtx, completeCancel := context.WithTimeout(ctx, 150*time.Second)
 		defer completeCancel()
-		snap, note, completeErr := origMgr.CompleteMCPAuth(completeCtx, binding, exitCode, cliErr)
+		snap, note, completeErr := origMgr.CompleteMCPAuthWithOutput(completeCtx, binding, exitCode, cliOutput, cliErr)
 		a.postUI(func() {
 			if !a.mcpAsyncContextValid(origMgr, origGen) {
 				return
@@ -1635,13 +1242,20 @@ func (a *App) finishMCPAuthAsync(origMgr *ai.Manager, origGen uint64, binding ai
 	if !a.mcpAsyncContextValid(origMgr, origGen) {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	if a.ai.mcp.activeAuthCancel == nil {
+		a.ai.mcp.activeAuthCancel = make(map[uint64]context.CancelFunc)
+	}
+	a.ai.mcp.activeAuthCancel[binding.OpSeq] = cancel
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		snap, note, completeErr := origMgr.CompleteMCPAuth(ctx, binding, exitCode, cliErr)
+		snap, note, completeErr := origMgr.CompleteMCPAuthWithOutput(ctx, binding, exitCode, "", cliErr)
 		a.postUI(func() {
 			if !a.mcpAsyncContextValid(origMgr, origGen) {
 				return
+			}
+			if a.ai.mcp.activeAuthCancel != nil {
+				delete(a.ai.mcp.activeAuthCancel, binding.OpSeq)
 			}
 			a.reportMCPAuthResult(serverName, snap, note, completeErr)
 		})
@@ -1667,6 +1281,15 @@ func (a *App) cancelMCPAuthFlow(sessionID string, binding ai.MCPOpBinding) {
 func (a *App) reportMCPAuthResult(serverName string, snap ai.MCPSessionSnapshot, note string, err error) {
 	if errors.Is(err, ai.ErrStaleMCPOpBinding) || errors.Is(err, context.Canceled) {
 		// Stale/cancelled operation callbacks are silently discarded without mutating UI state.
+		return
+	}
+	if errors.Is(err, ai.ErrMCPAuthAwaitingBrowser) {
+		msg := strings.TrimSpace(note)
+		if msg == "" {
+			msg = fmt.Sprintf(a.tr("已在浏览器打开 %s 的授权页，完成授权后点击重连即可", "Opened browser for %s login; click Reconnect after authorizing"), serverName)
+		}
+		a.statusMsg = msg
+		a.notifyToast(fmt.Sprintf(a.tr("等待浏览器授权 · %s", "Awaiting Browser Auth · %s"), serverName), msg, "info")
 		return
 	}
 	if err != nil {

@@ -2246,7 +2246,6 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			}
 
 			a.chatGrantBar(c, p, sess.ID)
-			a.aiMCPRecoveryCards(c, p, sess, pending != nil || pendingQ != nil)
 			// 10. Composer Card (Chips + TextArea + / @ 🖼 Settings ⚡ Scope · MCP · Context% · Send/Stop)
 			a.aiComposerView(c, p, sess, running, pending != nil || pendingQ != nil, caps, suggestions)
 		})

@@ -267,6 +267,46 @@ func isInternalGatewayURL(s string) bool {
 		strings.Contains(lower, "[::1]:64345")
 }
 
+// IsGodeOwnGatewayURL reports whether rawURL points to Gode's own local Passenger
+// HTTP/SSE MCP gateway (loopback host serving /mcp or /sse, e.g. http://127.0.0.1:64345/mcp).
+func IsGodeOwnGatewayURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return false
+	}
+	path := strings.TrimRight(strings.ToLower(strings.TrimSpace(u.Path)), "/")
+	return path == "/mcp" || path == "/sse"
+}
+
+// IsGodeOwnGatewaySpec reports whether an external "gode" entry corresponds to Gode's
+// own local Passenger MCP gateway rather than a conflicting third-party server.
+func IsGodeOwnGatewaySpec(spec ServerSpec) bool {
+	if strings.TrimSpace(spec.Command) != "" {
+		return false
+	}
+	if IsGodeOwnGatewayURL(spec.URL) {
+		return true
+	}
+	for k := range spec.Headers {
+		if strings.EqualFold(strings.TrimSpace(k), "X-Gode-Internal-Token") {
+			return true
+		}
+	}
+	return false
+}
+
 func containsInternalTokenMarker(s string) bool {
 	upper := strings.ToUpper(s)
 	return strings.Contains(upper, "GODE_INTERNAL_TOKEN") ||

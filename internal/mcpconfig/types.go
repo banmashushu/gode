@@ -389,15 +389,16 @@ type DiscoveredNode struct {
 	ExecCwd     string   `json:"exec_cwd,omitempty"`
 	RawName     string   `json:"raw_name"`
 	ServerSpec
-	DisabledInProject bool   `json:"disabled_in_project,omitempty"`
-	Disabled          bool   `json:"disabled,omitempty"`
-	ReservedConflict  bool   `json:"reserved_conflict,omitempty"`
-	Effective         bool   `json:"effective"`
-	ShadowedBy        string `json:"shadowed_by,omitempty"`
-	ConfigDigest      string `json:"config_digest"`
-	CredentialDigest  string `json:"credential_digest"`
-	RawNodeDigest     string `json:"raw_node_digest,omitempty"`
-	FileHash          string `json:"file_hash"`
+	DisabledInProject    bool   `json:"disabled_in_project,omitempty"`
+	Disabled             bool   `json:"disabled,omitempty"`
+	ManagedByGodeGateway bool   `json:"managed_by_gode_gateway,omitempty"`
+	ReservedConflict     bool   `json:"reserved_conflict,omitempty"`
+	Effective            bool   `json:"effective"`
+	ShadowedBy           string `json:"shadowed_by,omitempty"`
+	ConfigDigest         string `json:"config_digest"`
+	CredentialDigest     string `json:"credential_digest"`
+	RawNodeDigest        string `json:"raw_node_digest,omitempty"`
+	FileHash             string `json:"file_hash"`
 }
 
 // BuildNodeUID builds a deterministic physical node key from
