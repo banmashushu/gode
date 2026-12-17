@@ -73,7 +73,13 @@ func TestHelperScheduledACPPermission(t *testing.T) {
 		reply := map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}}
 		switch msg.Method {
 		case "initialize":
-			reply["result"] = map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]bool{"loadSession": true}}
+			reply["result"] = map[string]any{
+				"protocolVersion": 1,
+				"agentCapabilities": map[string]any{
+					"loadSession":     true,
+					"mcpCapabilities": map[string]bool{"http": true},
+				},
+			}
 		case "session/new", "session/load":
 			mode := "read-only"
 			if os.Getenv("GODE_TEST_SCHEDULE_ACP_VARIANT") == "missing" {

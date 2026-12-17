@@ -177,6 +177,7 @@ type App struct {
 	mcpClientsCheckedAt time.Time
 	mcpLogSourceFilter  string // "", "external", "builtin"
 	mcpHomeDirOverride  string // optional test seam for client config detection/install
+	extMCP              externalMCPSettingsUI
 	onWorkspaceSwitch   func(*engine.Engine)
 	onOpenNewWindow     func(string)
 	onWindowClosed      func()
@@ -947,7 +948,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 	a.initAI()
 	a.initPlugins()
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
-	_ = config.Save(cfgPath, a.cfg)
+	_ = config.SavePreservingManagedMCP(cfgPath, a.cfg)
 	if cfgPath == config.DefaultPath() {
 		a.runConfigs = config.LoadRunConfigs(eng.RootDir())
 	}

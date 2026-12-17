@@ -128,7 +128,20 @@ func (b *syncBytesBuffer) String() string {
 	return b.buf.String()
 }
 
+// ErrNoActiveClaudeProc is returned when a session-scoped Claude MCP control
+// request is attempted without an active persistent Claude CLI process.
+var ErrNoActiveClaudeProc = errors.New("当前会话暂无活跃 Claude 进程")
+
+type claudeControlResp struct {
+	Subtype   string          `json:"subtype"`
+	RequestID string          `json:"request_id"`
+	Error     string          `json:"error"`
+	Response  json.RawMessage `json:"response"`
+}
+
 type claudeSessionProc struct {
+	procID       string
+	primaryRoot  string
 	reviewSource string
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
@@ -139,8 +152,19 @@ type claudeSessionProc struct {
 	mcpCfgPath   string
 	configSig    string
 
-	writeMu   sync.Mutex
-	closeOnce sync.Once
+	turnMu     sync.Mutex
+	turnActive bool
+	turnEndCh  chan struct{}
+
+	writeGate   chan struct{} // cap-1 cancellable writer serialization gate
+	writeMu     sync.Mutex
+	stdinMu     sync.Mutex
+	stdinClosed bool
+	closeOnce   sync.Once
+
+	pendingCtrlMu sync.Mutex
+	pendingCtrl   map[string]chan claudeControlResp
+	ctrlClosed    bool
 
 	mu        sync.Mutex
 	cliSessID string
@@ -148,12 +172,186 @@ type claudeSessionProc struct {
 	waitErr   error
 }
 
+func (p *claudeSessionProc) setTurnActive(active bool) {
+	if p == nil {
+		return
+	}
+	p.turnMu.Lock()
+	defer p.turnMu.Unlock()
+	if active {
+		if !p.turnActive {
+			p.turnActive = true
+			p.turnEndCh = make(chan struct{})
+		}
+		return
+	}
+	if p.turnActive {
+		p.turnActive = false
+		if p.turnEndCh != nil {
+			close(p.turnEndCh)
+			p.turnEndCh = nil
+		}
+	}
+}
+
+func (p *claudeSessionProc) activeTurnSignal() (chan struct{}, bool) {
+	p.turnMu.Lock()
+	ch := p.turnEndCh
+	active := p.turnActive
+	p.turnMu.Unlock()
+	return ch, active
+}
+
+// tryDispatchControlResponse intercepts `control_response` lines on the single
+// stdout reader goroutine so they never enter `linesCh` and never require a
+// second reader goroutine. Late or unmatched responses are silently discarded.
+func (p *claudeSessionProc) tryDispatchControlResponse(line string) bool {
+	if !strings.Contains(line, `"control_response"`) {
+		return false
+	}
+	var env struct {
+		Type     string             `json:"type"`
+		Response *claudeControlResp `json:"response"`
+	}
+	if json.Unmarshal([]byte(line), &env) != nil || env.Type != "control_response" {
+		return false
+	}
+	if env.Response != nil && env.Response.RequestID != "" {
+		p.pendingCtrlMu.Lock()
+		ch, ok := p.pendingCtrl[env.Response.RequestID]
+		if ok {
+			delete(p.pendingCtrl, env.Response.RequestID)
+		}
+		p.pendingCtrlMu.Unlock()
+		if ok && ch != nil {
+			select {
+			case ch <- *env.Response:
+			default:
+			}
+		}
+	}
+	return true
+}
+
+func (p *claudeSessionProc) closePendingControl() {
+	p.pendingCtrlMu.Lock()
+	p.ctrlClosed = true
+	pending := p.pendingCtrl
+	p.pendingCtrl = nil
+	p.pendingCtrlMu.Unlock()
+	for _, ch := range pending {
+		close(ch)
+	}
+}
+
+func (p *claudeSessionProc) sendControlRequest(ctx context.Context, subtype string, payload map[string]any) (json.RawMessage, error) {
+	if p == nil {
+		return nil, ErrNoActiveClaudeProc
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	reqID := "gode_ctrl_" + rand.Text()
+	reqBody := make(map[string]any, len(payload)+1)
+	for k, v := range payload {
+		reqBody[k] = v
+	}
+	reqBody["subtype"] = subtype
+
+	raw, err := json.Marshal(map[string]any{
+		"type":       "control_request",
+		"request_id": reqID,
+		"request":    reqBody,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ch := make(chan claudeControlResp, 1)
+	p.pendingCtrlMu.Lock()
+	if p.ctrlClosed {
+		p.pendingCtrlMu.Unlock()
+		return nil, errors.New("Claude CLI 进程已退出")
+	}
+	if p.pendingCtrl == nil {
+		p.pendingCtrl = make(map[string]chan claudeControlResp)
+	}
+	p.pendingCtrl[reqID] = ch
+	p.pendingCtrlMu.Unlock()
+
+	defer func() {
+		p.pendingCtrlMu.Lock()
+		delete(p.pendingCtrl, reqID)
+		p.pendingCtrlMu.Unlock()
+	}()
+
+	if err := p.writeLineCtx(ctx, string(raw)+"\n"); err != nil {
+		return nil, fmt.Errorf("发送 Claude 控制请求 %s 失败: %w", subtype, err)
+	}
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return nil, errors.New("Claude CLI 进程在响应控制请求前已退出")
+		}
+		if resp.Subtype == "error" || strings.TrimSpace(resp.Error) != "" {
+			msg := strings.TrimSpace(resp.Error)
+			if msg == "" {
+				msg = "unknown control error"
+			}
+			return nil, fmt.Errorf("Claude 控制请求 %s 返回错误: %s", subtype, sanitizeMCPOutput(msg))
+		}
+		return resp.Response, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.stopCh:
+		return nil, errors.New("Claude CLI 进程已关闭")
+	}
+}
+
 func (p *claudeSessionProc) isDone() bool {
+	if p == nil || p.doneCh == nil {
+		return false
+	}
 	select {
 	case <-p.doneCh:
 		return true
 	default:
 		return false
+	}
+}
+
+func (p *claudeSessionProc) isStopped() bool {
+	if p == nil {
+		return true
+	}
+	if p.stopCh != nil {
+		select {
+		case <-p.stopCh:
+			return true
+		default:
+		}
+	}
+	p.stdinMu.Lock()
+	closed := p.stdinClosed
+	p.stdinMu.Unlock()
+	return closed
+}
+
+func (p *claudeSessionProc) closeStdin() {
+	if p == nil {
+		return
+	}
+	p.stdinMu.Lock()
+	alreadyClosed := p.stdinClosed
+	p.stdinClosed = true
+	w := p.stdin
+	p.stdinMu.Unlock()
+	if !alreadyClosed && w != nil {
+		_ = w.Close()
 	}
 }
 
@@ -173,10 +371,94 @@ func (p *claudeSessionProc) getCLISessionID() string {
 }
 
 func (p *claudeSessionProc) writeLine(line string) error {
+	return p.writeLineCtx(context.Background(), line)
+}
+
+func (p *claudeSessionProc) writeLineCtx(ctx context.Context, line string) error {
+	if p == nil {
+		return ErrNoActiveClaudeProc
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.writeGate != nil {
+		select {
+		case p.writeGate <- struct{}{}:
+			defer func() { <-p.writeGate }()
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-p.stopCh:
+			return errors.New("Claude CLI 进程已关闭")
+		}
+	}
 	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
-	_, err := io.WriteString(p.stdin, line)
-	return err
+	p.stdinMu.Lock()
+	closed := p.stdinClosed || p.stdin == nil
+	w := p.stdin
+	p.stdinMu.Unlock()
+	if closed {
+		p.writeMu.Unlock()
+		return errors.New("Claude CLI 进程 stdin 已关闭")
+	}
+	if p.stopCh != nil {
+		select {
+		case <-p.stopCh:
+			p.writeMu.Unlock()
+			return errors.New("Claude CLI 进程已关闭")
+		default:
+		}
+	}
+
+	if ctx.Done() == nil {
+		_, err := io.WriteString(w, line)
+		p.writeMu.Unlock()
+		return err
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(w, line)
+		writeDone <- err
+	}()
+
+	select {
+	case err := <-writeDone:
+		p.writeMu.Unlock()
+		return err
+	case <-ctx.Done():
+		// Child stdin pipe is wedged: close stdin and kill child proc group so
+		// the blocked write unblocks immediately and the broken stream is never reused.
+		p.closeStdin()
+		if p.cmd != nil {
+			killChildProcGroup(p.cmd)
+		}
+		select {
+		case <-writeDone:
+			p.writeMu.Unlock()
+		case <-time.After(20 * time.Millisecond):
+			go func() {
+				<-writeDone
+				p.writeMu.Unlock()
+			}()
+		}
+		go p.close()
+		return ctx.Err()
+	case <-p.stopCh:
+		p.closeStdin()
+		select {
+		case <-writeDone:
+			p.writeMu.Unlock()
+		case <-time.After(20 * time.Millisecond):
+			go func() {
+				<-writeDone
+				p.writeMu.Unlock()
+			}()
+		}
+		return errors.New("Claude CLI 进程已关闭")
+	}
 }
 
 func (p *claudeSessionProc) drainIdleLines() {
@@ -194,16 +476,21 @@ func (p *claudeSessionProc) drainIdleLines() {
 
 func (p *claudeSessionProc) close() {
 	p.closeOnce.Do(func() {
-		close(p.stopCh)
-		if p.stdin != nil {
-			_ = p.stdin.Close()
+		if p.stopCh != nil {
+			close(p.stopCh)
 		}
+		p.setTurnActive(false)
+		// Kill child process group and close stdin without taking writeMu so any
+		// in-flight write blocked on a full pipe unblocks immediately with zero deadlock.
 		if p.cmd != nil {
 			killChildProcGroup(p.cmd)
 		}
-		select {
-		case <-p.doneCh:
-		case <-time.After(1500 * time.Millisecond):
+		p.closeStdin()
+		if p.doneCh != nil {
+			select {
+			case <-p.doneCh:
+			case <-time.After(1500 * time.Millisecond):
+			}
 		}
 		if p.mcpCfgPath != "" {
 			_ = os.Remove(p.mcpCfgPath)
@@ -250,6 +537,109 @@ func (b *ClaudeCLIBackend) dropSessionProc(sessionID string, proc *claudeSession
 	if proc != nil {
 		proc.close()
 	}
+}
+
+func (b *ClaudeCLIBackend) activeSessionProc(sessionID string) *claudeSessionProc {
+	if b == nil || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	b.mu.Lock()
+	proc := b.procs[sessionID]
+	b.mu.Unlock()
+	if proc == nil || proc.isDone() || proc.isStopped() {
+		return nil
+	}
+	return proc
+}
+
+func (b *ClaudeCLIBackend) customBinaryPath() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	custom := b.BinaryPath
+	b.mu.Unlock()
+	return custom
+}
+
+// ResolvedBinaryPath returns the resolved local `claude` CLI binary path.
+func (b *ClaudeCLIBackend) ResolvedBinaryPath() string {
+	return ResolveClaudeMCPBinary(b.customBinaryPath())
+}
+
+// SessionProcID returns the unique process instance ID of the active persistent
+// Claude CLI subprocess bound to sessionID, or "" when no live process exists.
+func (b *ClaudeCLIBackend) SessionProcID(sessionID string) string {
+	proc := b.activeSessionProc(sessionID)
+	if proc == nil {
+		return ""
+	}
+	return proc.procID
+}
+
+// QueryMCPStatus queries live MCP server status via the persistent Claude CLI
+// control channel (`mcp_status`), returning parsed server statuses and procID.
+func (b *ClaudeCLIBackend) QueryMCPStatus(ctx context.Context, sessionID string) ([]MCPServerStatus, string, error) {
+	proc := b.activeSessionProc(sessionID)
+	if proc == nil {
+		return nil, "", ErrNoActiveClaudeProc
+	}
+	raw, err := proc.sendControlRequest(ctx, "mcp_status", nil)
+	if err != nil {
+		if proc.isStopped() || proc.isDone() {
+			b.dropSessionProc(sessionID, proc)
+		}
+		return nil, proc.procID, err
+	}
+	servers, present, parseErr := parseClaudeMCPServerListStrict(raw, "claude_control", proc.primaryRoot)
+	if parseErr != nil {
+		return nil, proc.procID, fmt.Errorf("解析 Claude mcp_status 响应失败: %w", parseErr)
+	}
+	if !present {
+		return nil, proc.procID, errors.New("Claude mcp_status 响应缺少服务列表")
+	}
+	return servers, proc.procID, nil
+}
+
+// ReconnectMCP asks the active Claude CLI subprocess to reconnect serverName
+// via the stream-json `mcp_reconnect` control request.
+func (b *ClaudeCLIBackend) ReconnectMCP(ctx context.Context, sessionID, serverName string) error {
+	name, err := validateMCPServerName(serverName)
+	if err != nil {
+		return err
+	}
+	proc := b.activeSessionProc(sessionID)
+	if proc == nil {
+		return ErrNoActiveClaudeProc
+	}
+	_, err = proc.sendControlRequest(ctx, "mcp_reconnect", map[string]any{
+		"serverName": name,
+	})
+	if err != nil && (proc.isStopped() || proc.isDone()) {
+		b.dropSessionProc(sessionID, proc)
+	}
+	return err
+}
+
+// ToggleMCP enables or disables serverName for the active Claude CLI project
+// via the stream-json `mcp_toggle` control request.
+func (b *ClaudeCLIBackend) ToggleMCP(ctx context.Context, sessionID, serverName string, enabled bool) error {
+	name, err := validateMCPServerName(serverName)
+	if err != nil {
+		return err
+	}
+	proc := b.activeSessionProc(sessionID)
+	if proc == nil {
+		return ErrNoActiveClaudeProc
+	}
+	_, err = proc.sendControlRequest(ctx, "mcp_toggle", map[string]any{
+		"serverName": name,
+		"enabled":    enabled,
+	})
+	if err != nil && (proc.isStopped() || proc.isDone()) {
+		b.dropSessionProc(sessionID, proc)
+	}
+	return err
 }
 
 func (b *ClaudeCLIBackend) usePersistentStream(req TurnRequest) bool {
@@ -1043,7 +1433,7 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 	existing := b.procs[req.SessionID]
 	b.mu.Unlock()
 
-	if existing != nil && !existing.isDone() && existing.configSig == sig && !req.ForkCLISession {
+	if existing != nil && !existing.isDone() && !existing.isStopped() && existing.configSig == sig && !req.ForkCLISession {
 		existingSID := existing.getCLISessionID()
 		reqSID := strings.TrimSpace(req.CLISessionID)
 		if reqSID == "" || existingSID == "" || reqSID == existingSID {
@@ -1097,6 +1487,8 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 	}
 
 	proc := &claudeSessionProc{
+		procID:       rand.Text(),
+		primaryRoot:  req.PrimaryRoot,
 		reviewSource: req.reviewSource,
 		cmd:          cmd,
 		stdin:        stdin,
@@ -1106,7 +1498,9 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 		stderr:       stderrBuf,
 		mcpCfgPath:   mcpCfgPath,
 		configSig:    sig,
+		writeGate:    make(chan struct{}, 1),
 		cliSessID:    strings.TrimSpace(req.CLISessionID),
+		pendingCtrl:  make(map[string]chan claudeControlResp),
 	}
 
 	go func() {
@@ -1115,6 +1509,7 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 			proc.mu.Lock()
 			proc.waitErr = waitErr
 			proc.mu.Unlock()
+			proc.closePendingControl()
 			close(proc.linesCh)
 			close(proc.doneCh)
 		}()
@@ -1125,10 +1520,40 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 			if line == "" {
 				continue
 			}
-			select {
-			case proc.linesCh <- line:
-			case <-proc.stopCh:
-				return
+			if proc.tryDispatchControlResponse(line) {
+				continue
+			}
+			delivered := false
+			if turnEndCh, active := proc.activeTurnSignal(); active {
+				select {
+				case proc.linesCh <- line:
+					delivered = true
+				case <-turnEndCh:
+					// Turn ended while linesCh was full; switch immediately to idle
+					// drop-oldest delivery so control_response dispatch never stalls.
+				case <-proc.stopCh:
+					return
+				}
+			}
+			if !delivered {
+				// While idle between turns, never allow a burst of non-control
+				// lines to fill `linesCh` and block upstream `control_response` dispatch.
+				select {
+				case proc.linesCh <- line:
+				case <-proc.stopCh:
+					return
+				default:
+					select {
+					case <-proc.linesCh:
+					default:
+					}
+					select {
+					case proc.linesCh <- line:
+					case <-proc.stopCh:
+						return
+					default:
+					}
+				}
 			}
 		}
 		if err := scanner.Err(); err != nil {
@@ -1170,10 +1595,15 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 		if req.bindReviewSource != nil {
 			req.bindReviewSource(p.reviewSource)
 		}
+		p.setTurnActive(true)
 		if recovery {
 			// Continue the same CLI session. Never replay user input, attachments,
 			// a command, or a previous approval response.
-			return p.writeLine(claudeStreamUserLine(req.CLISessionID, []map[string]any{{"type": "text", "text": claudeRecoveryPrompt}}))
+			if err := p.writeLineCtx(ctx, claudeStreamUserLine(req.CLISessionID, []map[string]any{{"type": "text", "text": claudeRecoveryPrompt}})); err != nil {
+				p.setTurnActive(false)
+				return err
+			}
+			return nil
 		}
 		if isReused {
 			p.drainIdleLines()
@@ -1188,7 +1618,11 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 				turnReq.CLISessionID = "reused"
 			}
 		}
-		return p.writeLine(buildClaudeStreamJSONUserInput(turnReq))
+		if err := p.writeLineCtx(ctx, buildClaudeStreamJSONUserInput(turnReq)); err != nil {
+			p.setTurnActive(false)
+			return err
+		}
+		return nil
 	}
 
 	if err := sendUser(proc, reused); err != nil {
@@ -1208,13 +1642,19 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 		}
 		if err != nil {
 			b.dropSessionProc(req.SessionID, proc)
+			if ctx.Err() != nil {
+				emit(Event{Kind: EventDone, StopReason: "cancelled"})
+				return ctx.Err()
+			}
 			emit(Event{Kind: EventError, Err: err.Error()})
 			return err
 		}
 	}
+	defer func() { proc.setTurnActive(false) }()
 
 	permissions := &claudePermissions{ctx: ctx, req: req, broker: b.Broker, requests: make(map[string]context.CancelFunc), seen: make(map[string]bool), answers: make(chan claudePermissionAnswer)}
 	defer permissions.cancelAll()
+	parser.procID = proc.procID
 	parser.permissions = permissions
 	if !req.interactiveAt.IsZero() {
 		parser.background = &claudeBackground{}
@@ -1235,13 +1675,15 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 			b.dropSessionProc(req.SessionID, proc)
 			return errClaudeNoSummary
 		case <-ctx.Done():
-			// Try graceful stream-json interrupt before terminating the process group.
+			// Try bounded graceful stream-json interrupt before terminating the process group.
 			intLine, _ := json.Marshal(map[string]any{
 				"type":       "control_request",
 				"request_id": fmt.Sprintf("gode_int_%d", time.Now().UnixNano()),
 				"request":    map[string]any{"subtype": "interrupt"},
 			})
-			_ = proc.writeLine(string(intLine) + "\n")
+			intCtx, intCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+			_ = proc.writeLineCtx(intCtx, string(intLine)+"\n")
+			intCancel()
 			b.dropSessionProc(req.SessionID, proc)
 			emit(Event{Kind: EventDone, StopReason: "cancelled"})
 			return ctx.Err()
@@ -1249,6 +1691,10 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 		case answer := <-permissions.answers:
 			if err := permissions.reply(proc, answer); err != nil {
 				b.dropSessionProc(req.SessionID, proc)
+				if ctx.Err() != nil {
+					emit(Event{Kind: EventDone, StopReason: "cancelled"})
+					return ctx.Err()
+				}
 				return err
 			}
 		case line, ok := <-proc.linesCh:
@@ -1376,6 +1822,7 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 	}()
 
 	parser := newClaudeStreamParser(emit)
+	parser.procID = "oneshot:" + rand.Text()
 	parser.observeModel(b.ResolveContextModel(req.Model))
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
@@ -1420,6 +1867,7 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 // --- Claude Code stream-json NDJSON parser ---
 
 type claudeStreamParser struct {
+	procID      string
 	permissions *claudePermissions
 	background  *claudeBackground
 	lastCost    float64
@@ -1529,6 +1977,7 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		Model             string            `json:"model"`
 		SlashCommands     []string          `json:"slash_commands"`
 		Skills            []string          `json:"skills"`
+		MCPServers        json.RawMessage   `json:"mcp_servers"`
 		IsError           bool              `json:"is_error"`
 		PermissionDenials []json.RawMessage `json:"permission_denials"`
 		AgentStats        struct {
@@ -1593,13 +2042,22 @@ func (p *claudeStreamParser) FeedLine(line string) {
 			p.observeModel(env.Model)
 		}
 		if env.Subtype == "init" || (env.Subtype == "" && env.SessionID != "") {
-			p.emit(Event{
+			servers, hasMCP, parseErr := parseClaudeMCPServerListStrict(env.MCPServers, "claude_init", "")
+			ev := Event{
 				Kind:          EventSessionInit,
 				CLISessionID:  env.SessionID,
 				Model:         env.Model,
 				SlashCommands: env.SlashCommands,
 				Skills:        env.Skills,
-			})
+				MCPProcID:     p.procID,
+			}
+			if parseErr != nil {
+				ev.Err = "解析 Claude MCP 列表失败: " + parseErr.Error()
+			} else if hasMCP {
+				ev.MCPServers = servers
+				ev.HasMCPServers = true
+			}
+			p.emit(ev)
 		}
 
 	case "prompt_suggestion":
@@ -1638,7 +2096,7 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		}
 		if env.SessionID != "" {
 			p.lastSessionID = env.SessionID
-			p.emit(Event{Kind: EventSessionInit, CLISessionID: env.SessionID})
+			p.emit(Event{Kind: EventSessionInit, CLISessionID: env.SessionID, MCPProcID: p.procID})
 		}
 		ctxWin := reportedClaudeWindow(env.ModelUsage, p.lastModel)
 		estimated := ctxWin <= 0
@@ -1936,6 +2394,7 @@ func (p *claudeStreamParser) handleUserToolResults(raw, result json.RawMessage) 
 		meta := ClassifyTool(st.name, st.inputJSON)
 		p.emit(Event{
 			Kind:              EventToolDone,
+			MCPProcID:         p.procID,
 			ToolCallID:        blk.ToolUseID,
 			permissionHandled: p.permissions != nil && p.permissions.seen[blk.ToolUseID],
 			InputJSON:         st.inputJSON,

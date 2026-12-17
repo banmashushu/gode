@@ -105,7 +105,8 @@ type aiUIState struct {
 	aiStreamScroll
 
 	// Interactive UI toggles
-	popover              string // "", "sessions", "backend", "settings", "slash", "at", "scope"
+	popover              string // "", "sessions", "backend", "settings", "slash", "at", "scope", "context", "mcp"
+	mcp                  aiMCPPopoverState
 	reviewTrayExpanded   map[string]bool
 	reviewNames          map[string]string
 	reviewConfirm        *workspaceReviewDecision
@@ -250,6 +251,7 @@ func (a *App) syncAIBackends() {
 }
 
 func (a *App) resetAIForWorkspaceSwitch() {
+	a.resetAIMCPStateForWorkspaceSwitch()
 	a.cancelAttachmentPick()
 	a.cancelVoice()
 	a.ai.images.thumbs = nil
@@ -1406,6 +1408,10 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		}
 		return true
 
+	case "mcp":
+		clearInput()
+		return a.handleMCPSlashCommand(sess, snap, args)
+
 	case "delegate":
 		if snap.Mode != ai.ModeAgent {
 			a.ai.popover = ""
@@ -1483,7 +1489,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 
 	case "help":
 		clearInput()
-		a.ai.mgr.AppendLocalNote(snap.ID, "/help", buildAISlashHelpMarkdown())
+		a.ai.mgr.AppendLocalNote(snap.ID, "/help", a.buildAISlashHelpMarkdown(snap))
 		return true
 
 	case "compact":
@@ -1592,7 +1598,8 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 	return true
 }
 
-func buildAISlashHelpMarkdown() string {
+func (a *App) buildAISlashHelpMarkdown(sess ai.Session) string {
+	mcpArgs, mcpDesc := a.mcpSlashCommandHints(sess)
 	return strings.TrimSpace(`
 ### 可用斜杠命令（输入 ` + "`/`" + ` 唤起）
 
@@ -1601,6 +1608,7 @@ func buildAISlashHelpMarkdown() string {
 - ` + "`/effort [default|minimal|low|medium|high|xhigh|max]`" + `：切换模型思考强度
 - ` + "`/fast [on|off]`" + `：切换 ⚡ Fast 低延迟模式（` + "`priority / fast`" + `）
 - ` + "`/permission [review|auto|bypass|dontAsk]`" + `：切换权限策略（别名 ` + "`/perm`" + `）
+- ` + "`/mcp " + mcpArgs + "`" + `：` + mcpDesc + `
 - ` + "`/agent`" + ` · ` + "`/plan [任务]`" + ` · ` + "`/ask [问题]`" + `：切换工作模式（` + "`⇧Tab`" + ` 快速开关 Plan 模式）
 - ` + "`/review`" + ` · ` + "`/test`" + ` · ` + "`/fix`" + ` · ` + "`/explain`" + ` · ` + "`/debug`" + ` · ` + "`/diff`" + `：自动挂载 IDE 上下文并执行任务
 - ` + "`/new`" + `（` + "`/clear`" + `）· ` + "`/import`" + ` · ` + "`/fork`" + ` · ` + "`/compact`" + ` · ` + "`/export`" + `：会话管理与按项目导入本机历史
@@ -2126,10 +2134,20 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 	}
 
 	// Scoped shortcuts for Sticky Approval Card / Question Card when visible!
-	if a.hasBlockingModal() || pending != nil && a.ai.popover != "" {
+	if a.hasBlockingModal() {
 		// Modal controls own Enter and Escape.
 	} else if a.ai.voice != nil && c.Shortcut(0, ui.KeyEscape) {
 		a.cancelVoice()
+	} else if (pending != nil || pendingQ != nil) && a.ai.popover != "" {
+		// Any open popover (e.g. /mcp, /slash) owns Escape without dismissing
+		// the underlying approval or question card, and suppresses ⌘↵ approval.
+		if c.Shortcut(0, ui.KeyEscape) {
+			if a.ai.popover == "slash" || (a.ai.popover == "at" && a.ai.atFromTyping) {
+				a.ai.dismissedInlinePop = a.ai.input
+			}
+			a.ai.popover = ""
+			a.ai.atFromTyping = false
+		}
 	} else if pending != nil {
 		if c.Shortcut(ui.Cmd, ui.KeyEnter) && a.ai.commands.checkingID != pending.ID && (pending.Command == nil || pending.Command.Complete()) {
 			a.allowChatCommand(pending, ai.DecisionAllowOnce, false)
@@ -2228,11 +2246,12 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			}
 
 			a.chatGrantBar(c, p, sess.ID)
-			// 10. Composer Card (Chips + TextArea + / @ 🖼 Settings ⚡ Scope · Context% · Send/Stop)
+			a.aiMCPRecoveryCards(c, p, sess, pending != nil || pendingQ != nil)
+			// 10. Composer Card (Chips + TextArea + / @ 🖼 Settings ⚡ Scope · MCP · Context% · Send/Stop)
 			a.aiComposerView(c, p, sess, running, pending != nil || pendingQ != nil, caps, suggestions)
 		})
 
-		// Floating Popovers inside the AI Island (Conversation List / Backend / Session Settings / Slash / @ Context / Scope)
+		// Floating Popovers inside the AI Island (Conversation List / Backend / Session Settings / Slash / @ Context / Scope / MCP)
 		switch a.ai.popover {
 		case "sessions":
 			a.aiSessionsPopover(c, p, sess)
@@ -2248,6 +2267,8 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			a.aiScopePopover(c, p, sess)
 		case "context":
 			a.aiContextPopover(c, p, sess, running, pending != nil || pendingQ != nil)
+		case "mcp":
+			a.aiMCPPopover(c, p, sess)
 		}
 	})
 }
@@ -3255,9 +3276,18 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 									k.SetText(next)
 									return true
 								case ui.KeyEnter:
+									chosen := filtered[a.ai.slashIdx]
+									if hasPending {
+										if chosen.Name == "mcp" {
+											a.ai.input = cur
+											a.ai.lastObservedInput = cur
+											a.activateSlashCommandItem(sess, chosen)
+											k.SetText(a.ai.input)
+										}
+										return true
+									}
 									a.ai.input = cur
 									a.ai.lastObservedInput = cur
-									chosen := filtered[a.ai.slashIdx]
 									a.activateSlashCommandItem(sess, chosen)
 									k.SetText(a.ai.input)
 									return true
@@ -3274,6 +3304,9 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						// Plain Enter (or ⌘↵ when no approval card is pending) sends the message!
 						if k.Key == ui.KeyEnter && (k.Mods == 0 || k.Mods == ui.Cmd) {
 							if hasPending {
+								if k.Mods == 0 && a.tryHandleReadOnlyMCPSlash(sess, cur) {
+									k.SetText(a.ai.input)
+								}
 								return true
 							}
 							a.ai.input = cur
@@ -3416,7 +3449,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 			}
 			ctxUsed, ctxWin, ctxPct, ctxEst := a.aiSessionContextStats(sess)
 			hasFollowUpBtn := running && (strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0)
-			twoRows := a.ai.width < 360 || (a.ai.width < 470 && (hasFollowUpBtn || hasPending || ctxPct >= 75 || a.eng.IsMultiRoot()))
+			twoRows := a.ai.width < 360 || (a.ai.width < 470 && (hasFollowUpBtn || hasPending || ctxPct >= 75 || a.eng.IsMultiRoot() || a.aiMCPHasNotice(sess)))
 			if twoRows {
 				ui.Row(c.Key("ai-toolbar-options")).FillWidth().Height(22).Gap(3).AlignItems(ui.Center).Children(modelControls)
 			}
@@ -3472,6 +3505,8 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 				}
 
 				ui.Box(c).Grow(1)
+
+				a.aiMCPStatusPill(c, p, sess)
 
 				// Context Window Usage Meter (always visible, clickable for details & /compact)
 				highCtx := ctxPct >= 75
@@ -4550,7 +4585,7 @@ func (a *App) aiSlashPopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 			a.ai.dismissedInlinePop = a.ai.input
 		}
 
-		ui.Column(c.Key("ai-slash-pop")).Absolute().Bottom(118).Left(8).Right(8).MaxHeight(320).
+		ui.Column(c.Key("ai-slash-pop")).Absolute().Bottom(118).Left(8).Right(8).MaxHeight(360).
 			Radius(theme.RadiusPopup).Material(glass.Glass{Tint: p.PopupBg.Alpha(0.96), Clarity: 0.25}).
 			BorderWidth(1).BorderColor(p.PopupBorder).Shadow(0, 10, 28, 0, ui.RGBA(0, 0, 0, 0.28)).Clip().Children(func() {
 			ui.Row(c).FillWidth().Padding(7, 10).Gap(6).AlignItems(ui.Center).
@@ -4559,7 +4594,7 @@ func (a *App) aiSlashPopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 				ui.Text(c, a.tr("↑↓ 选择 · Tab 补全 · Enter 执行", "↑↓ Nav · Tab Complete · Enter Run")).FontSize(9.5).TextColor(p.TextDim)
 			})
 
-			ui.Scroll(c.Key("ai-slash-scroll")).Grow(1).FillWidth().MaxHeight(274).TrackScroll(&a.ai.slashScroll).Children(func() {
+			ui.Scroll(c.Key("ai-slash-scroll")).Grow(1).FillWidth().MaxHeight(316).TrackScroll(&a.ai.slashScroll).Children(func() {
 				ui.Column(c).FillWidth().Padding(5, 6).Gap(2).Children(func() {
 					if len(filtered) == 0 {
 						ui.Box(c).FillWidth().Padding(14, 8).Center().Children(func() {
@@ -4571,6 +4606,9 @@ func (a *App) aiSlashPopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 					for i, cmd := range filtered {
 						idx := i
 						item := cmd
+						if item.Name == "mcp" {
+							item.ArgsHint, item.Description = a.mcpSlashCommandHints(sess)
+						}
 						sel := idx == a.ai.slashIdx
 						row := ui.Row(c.Key("ai-sl-"+item.Source+"-"+item.Name)).FillWidth().Padding(5, 8).Gap(6).
 							AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
@@ -4615,6 +4653,25 @@ func (a *App) aiSlashPopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 }
 
 func (a *App) activateSlashCommandItem(sess ai.Session, item ai.SlashCommand) {
+	hasPending := a.ai.mgr != nil && (a.ai.mgr.PendingApproval(sess.ID) != nil || a.ai.mgr.PendingQuestion(sess.ID) != nil)
+	if hasPending && item.Name != "mcp" {
+		a.ai.popover = ""
+		a.statusMsg = a.tr("请先处理 AI 面板中待确认的操作或问题", "Resolve pending AI approval or question first")
+		return
+	}
+	if item.Name == "mcp" {
+		a.ai.input = ""
+		a.ai.lastObservedInput = ""
+		a.ai.popover = ""
+		var rtSess *ai.Session
+		if a.ai.mgr != nil {
+			if rt := a.ai.mgr.GetRuntime(sess.WorkspaceRoot, sess.ID); rt != nil {
+				rtSess = rt.Session
+			}
+		}
+		a.handleMCPSlashCommand(rtSess, sess, "")
+		return
+	}
 	// Instant IDE / mode / quick-task commands run directly when clicked!
 	if item.Source == "builtin" {
 		if rt := a.ai.mgr.GetRuntime(sess.WorkspaceRoot, sess.ID); rt != nil && rt.Session != nil {

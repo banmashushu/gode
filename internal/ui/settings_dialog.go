@@ -72,6 +72,12 @@ func (a *App) openSettings(page string) {
 	a.settingsOpen = true
 	a.editingActionID = ""
 	a.lspExcludeSynced = false
+	if a.settingsPage == "mcp" {
+		a.extMCP.focusedServerName = ""
+		a.extMCP.focusedConfigPath = ""
+		a.extMCP.focusedScope = ""
+		a.refreshExternalMCPDiscoveryAsync()
+	}
 }
 
 func (a *App) persistSettings() {
@@ -99,7 +105,10 @@ func (a *App) persistSettings() {
 		})
 	}
 	a.syncPluginConfigSnapshot()
-	_ = config.Save(a.cfgPath, a.cfg)
+	// ManagedMCPServers are persisted exclusively through transactional config
+	// helpers; SavePreservingManagedMCP splices the latest on-disk catalog and
+	// preserves unknown JSON fields atomically under settingsSaveMu (R3).
+	_ = config.SavePreservingManagedMCP(a.cfgPath, a.cfg)
 }
 
 func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
@@ -165,6 +174,12 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 					if row.Clicked() {
 						a.settingsPage = item.id
 						a.editingActionID = ""
+						if item.id == "mcp" {
+							a.extMCP.focusedServerName = ""
+							a.extMCP.focusedConfigPath = ""
+							a.extMCP.focusedScope = ""
+							a.refreshExternalMCPDiscoveryAsync()
+						}
 					}
 				}
 				ui.Box(c).Grow(1)
@@ -2650,9 +2665,8 @@ func (a *App) settingsModulesPage(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
-	a.probeLocalCLIsAsync(false)
-
 	// 1. Unified Auto-Discovered Local Coding CLIs (Claude Code native + ACP CLIs: Antigravity, Codex, Cursor, OpenCode, Gemini, *-acp)
+	// P1-6: Never auto-probe local CLIs during view build; scanning is strictly user-initiated via ai-set-scan-cli.
 	settingsCard(c, p, a.tr("本机 Coding CLI（自动发现）", "Local Coding CLIs (Auto-Discovered)"), func() {
 		ui.Column(c).FillWidth().Padding(10, 14).Gap(8).Children(func() {
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -2661,17 +2675,27 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 					"Auto-discovers local Claude Code, Antigravity (agy), Codex (codex-acp), Cursor, OpenCode, Gemini & *-acp with Gode MCP.",
 				)).FontSize(11).TextColor(p.TextMuted).Grow(1).Wrap()
 				scanLbl := a.tr("重新扫描", "Rescan")
+				if !a.ai.claudeChecked && !a.ai.acpChecked {
+					scanLbl = a.tr("扫描本机 CLI", "Scan Local CLIs")
+				}
 				if a.ai.claudeChecking || a.ai.acpChecking {
 					scanLbl = a.tr("扫描中…", "Scanning…")
 				}
 				if wincPillBtn(c, p, "ai-set-scan-cli", scanLbl, false) {
-					a.probeLocalCLIsAsync(true)
+					a.triggerSettingsCLIProbe(true)
 				}
 				if wincPillBtn(c, p, "ai-set-add-acp", a.tr("+ 自定义", "+ Custom"), false) {
 					a.ai.acpCustomOpen = !a.ai.acpCustomOpen
 					a.ai.acpCustomErr = ""
 				}
 			})
+
+			if !a.ai.claudeChecked && !a.ai.acpChecked && !a.ai.claudeChecking && !a.ai.acpChecking {
+				ui.Text(c, a.tr(
+					"点击「扫描本机 CLI」检测已安装的 Claude / Codex / ACP 适配器",
+					"Click \"Scan Local CLIs\" to detect installed Claude / Codex / ACP adapters",
+				)).FontSize(10.5).TextColor(p.TextDim).Wrap()
+			}
 
 			// Inline Custom ACP CLI Form
 			if a.ai.acpCustomOpen {
@@ -3185,6 +3209,9 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 		})
 	})
 
+	// 3.5 External MCP Server Management & Distribution (Outbound: for AI clients to invoke)
+	a.settingsExternalMCPSection(c, p)
+
 	// 4. External Passenger MCP Gateway (Unified Local HTTP/SSE Endpoint, Isolated Permissions)
 	settingsCard(c, p, a.tr("外部 Passenger MCP 网关（独立于内置 AI 侧栏）", "External Passenger MCP Gateway (Independent)"), func() {
 		mcpURL := a.effectiveMCPGatewayURL()
@@ -3233,12 +3260,14 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 								a.statusMsg = fmt.Sprintf("移除 %s 失败: %v", cl.Name, err)
 							} else {
 								a.statusMsg = fmt.Sprintf("已从 %s 移除 Gode MCP", path)
+								a.notifyInboundMCPConfigMutated(cl.ID, path, true)
 							}
 						} else {
 							if path, err := a.installMCPConfig(cl.ID); err != nil {
 								a.statusMsg = fmt.Sprintf("写入 %s 失败: %v", cl.Name, err)
 							} else {
 								a.statusMsg = fmt.Sprintf("已注册全局 Gode MCP 到 %s", path)
+								a.notifyInboundMCPConfigMutated(cl.ID, path, false)
 							}
 						}
 					}

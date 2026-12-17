@@ -1,12 +1,17 @@
 package mcpserver
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+
+	"github.com/pelletier/go-toml/v2"
+
+	"gode/internal/mcpconfig"
 )
 
 // ClientStatus describes Gode MCP registration status for one external AI client.
@@ -53,7 +58,8 @@ func DetectMCPClients(homeDir, targetURL string) []ClientStatus {
 
 // InstallMCPClient registers Gode's global Streamable HTTP MCP endpoint into
 // clientID ("claude", "codex", "cursor", or "antigravity") without disturbing
-// existing servers, settings, or TOML comments. Returns the updated path.
+// existing servers, settings, 64-bit JSON numbers, or TOML comments/subtables.
+// Returns the updated primary path.
 func InstallMCPClient(homeDir, clientID, mcpURL string) (string, error) {
 	home := resolveHomeDir(homeDir)
 	if home == "" {
@@ -64,34 +70,72 @@ func InstallMCPClient(homeDir, clientID, mcpURL string) (string, error) {
 		return "", fmt.Errorf("MCP gateway URL is empty")
 	}
 
+	opts := mcpconfig.PatchOptions{
+		NewFilePerm:  0o600,
+		AllowedRoots: []string{home},
+	}
 	switch strings.ToLower(strings.TrimSpace(clientID)) {
 	case "claude":
 		p := filepath.Join(home, ".claude.json")
-		err := upsertJSONMCPServer(p, map[string]any{
-			"type": "http",
-			"url":  mcpURL,
-		})
+		_, err := mcpconfig.PatchJSONMCPFile(p, []mcpconfig.JSONServerOp{{
+			Name: "gode",
+			Entry: map[string]any{
+				"type": "http",
+				"url":  mcpURL,
+			},
+			MergeExisting: true,
+			DeleteKeys:    []string{"command", "args", "env", "serverUrl"},
+		}}, opts)
 		return p, err
 	case "codex":
 		p := filepath.Join(home, ".codex", "config.toml")
-		err := upsertCodexTOMLServer(p, mcpURL)
+		_, err := mcpconfig.PatchCodexTOMLFile(p, []mcpconfig.TOMLServerOp{{
+			Name:      "gode",
+			SetFields: map[string]any{"url": mcpURL},
+			DelFields: []string{"command", "args", "type"},
+		}}, opts)
 		return p, err
 	case "cursor":
 		p := filepath.Join(home, ".cursor", "mcp.json")
-		err := upsertJSONMCPServer(p, map[string]any{
-			"url": mcpURL,
-		})
+		_, err := mcpconfig.PatchJSONMCPFile(p, []mcpconfig.JSONServerOp{{
+			Name: "gode",
+			Entry: map[string]any{
+				"url": mcpURL,
+			},
+			MergeExisting: true,
+			DeleteKeys:    []string{"command", "args", "env", "serverUrl", "type"},
+		}}, opts)
 		return p, err
 	case "antigravity":
 		primary := filepath.Join(home, ".gemini", "config", "mcp_config.json")
-		entry := map[string]any{"url": mcpURL}
-		if err := upsertJSONMCPServer(primary, entry); err != nil {
-			return primary, err
-		}
+		ops := []mcpconfig.JSONServerOp{{
+			Name:          "gode",
+			Entry:         map[string]any{"url": mcpURL},
+			MergeExisting: true,
+			DeleteKeys:    []string{"command", "args", "env", "serverUrl", "type"},
+		}}
+		_, primaryErr := mcpconfig.PatchJSONMCPFile(primary, ops, opts)
+
 		// Also sync legacy Antigravity Desktop path when ~/.gemini/antigravity exists.
+		var legacyErr error
 		legacyDir := filepath.Join(home, ".gemini", "antigravity")
 		if info, err := os.Stat(legacyDir); err == nil && info.IsDir() {
-			_ = upsertJSONMCPServer(filepath.Join(legacyDir, "mcp_config.json"), entry)
+			legacyPath := filepath.Join(legacyDir, "mcp_config.json")
+			if _, err := mcpconfig.PatchJSONMCPFile(legacyPath, ops, opts); err != nil {
+				legacyErr = fmt.Errorf("sync legacy Antigravity config %s: %w", legacyPath, err)
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			legacyErr = fmt.Errorf("inspect legacy Antigravity dir %s: %w", legacyDir, err)
+		}
+
+		if primaryErr != nil && legacyErr != nil {
+			return primary, errors.Join(fmt.Errorf("update primary Antigravity config %s: %w", primary, primaryErr), legacyErr)
+		}
+		if primaryErr != nil {
+			return primary, primaryErr
+		}
+		if legacyErr != nil {
+			return primary, fmt.Errorf("updated %s (partial success), but failed to %w", primary, legacyErr)
 		}
 		return primary, nil
 	default:
@@ -100,30 +144,53 @@ func InstallMCPClient(homeDir, clientID, mcpURL string) (string, error) {
 }
 
 // UninstallMCPClient removes the `gode` MCP server entry from clientID while
-// preserving all other settings and servers.
+// preserving all other settings, comments, and sibling servers.
 func UninstallMCPClient(homeDir, clientID string) (string, error) {
 	home := resolveHomeDir(homeDir)
 	if home == "" {
 		return "", fmt.Errorf("cannot locate user home directory")
 	}
+
+	opts := mcpconfig.PatchOptions{
+		NewFilePerm:  0o600,
+		AllowedRoots: []string{home},
+	}
 	switch strings.ToLower(strings.TrimSpace(clientID)) {
 	case "claude":
 		p := filepath.Join(home, ".claude.json")
-		return p, removeJSONMCPServer(p)
+		_, err := mcpconfig.PatchJSONMCPFile(p, []mcpconfig.JSONServerOp{{Name: "gode", Remove: true}}, opts)
+		return p, err
 	case "codex":
 		p := filepath.Join(home, ".codex", "config.toml")
-		return p, removeCodexTOMLServer(p)
+		_, err := mcpconfig.PatchCodexTOMLFile(p, []mcpconfig.TOMLServerOp{{Name: "gode", Remove: true}}, opts)
+		return p, err
 	case "cursor":
 		p := filepath.Join(home, ".cursor", "mcp.json")
-		return p, removeJSONMCPServer(p)
+		_, err := mcpconfig.PatchJSONMCPFile(p, []mcpconfig.JSONServerOp{{Name: "gode", Remove: true}}, opts)
+		return p, err
 	case "antigravity":
 		primary := filepath.Join(home, ".gemini", "config", "mcp_config.json")
-		if err := removeJSONMCPServer(primary); err != nil {
-			return primary, err
-		}
+		ops := []mcpconfig.JSONServerOp{{Name: "gode", Remove: true}}
+		_, primaryErr := mcpconfig.PatchJSONMCPFile(primary, ops, opts)
+
+		var legacyErr error
 		legacy := filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
 		if _, err := os.Stat(legacy); err == nil {
-			_ = removeJSONMCPServer(legacy)
+			if _, rerr := mcpconfig.PatchJSONMCPFile(legacy, ops, opts); rerr != nil {
+				legacyErr = fmt.Errorf("remove legacy Antigravity config %s: %w", legacy, rerr)
+			}
+		} else if !os.IsNotExist(err) {
+			legacyErr = fmt.Errorf("inspect legacy Antigravity config %s: %w", legacy, err)
+		}
+
+		if primaryErr != nil && legacyErr != nil {
+			return primary, errors.Join(fmt.Errorf("remove primary Antigravity config %s: %w", primary, primaryErr), legacyErr)
+		}
+		if primaryErr != nil {
+			return primary, primaryErr
+		}
+		if legacyErr != nil {
+			return primary, fmt.Errorf("updated %s (partial success), but failed to %w", primary, legacyErr)
 		}
 		return primary, nil
 	default:
@@ -190,11 +257,13 @@ func detectAntigravityClient(home, targetURL string) ClientStatus {
 
 func inspectJSONMCPServer(cfgPath string) (registered bool, detail string) {
 	data, err := os.ReadFile(cfgPath)
-	if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
 		return false, ""
 	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	var root map[string]any
-	if err := json.Unmarshal(data, &root); err != nil {
+	if err := dec.Decode(&root); err != nil {
 		return false, ""
 	}
 	servers, ok := root["mcpServers"].(map[string]any)
@@ -217,66 +286,6 @@ func inspectJSONMCPServer(cfgPath string) (registered bool, detail string) {
 	return true, "configured"
 }
 
-func upsertJSONMCPServer(cfgPath string, entry map[string]any) error {
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
-		return err
-	}
-	root := map[string]any{}
-	if data, err := os.ReadFile(cfgPath); err == nil {
-		trimmed := strings.TrimSpace(string(data))
-		if trimmed != "" {
-			if err := json.Unmarshal([]byte(trimmed), &root); err != nil {
-				return fmt.Errorf("parse existing %s: %w", filepath.Base(cfgPath), err)
-			}
-		}
-	}
-	servers, ok := root["mcpServers"].(map[string]any)
-	if !ok || servers == nil {
-		servers = map[string]any{}
-	}
-	servers["gode"] = entry
-	root["mcpServers"] = servers
-
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicWriteFile(cfgPath, append(out, '\n'), 0o644)
-}
-
-func removeJSONMCPServer(cfgPath string) error {
-	data, err := os.ReadFile(cfgPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	trimmed := strings.TrimSpace(string(data))
-	if trimmed == "" {
-		return nil
-	}
-	var root map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &root); err != nil {
-		return fmt.Errorf("parse existing %s: %w", filepath.Base(cfgPath), err)
-	}
-	servers, ok := root["mcpServers"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	if _, exists := servers["gode"]; !exists {
-		return nil
-	}
-	delete(servers, "gode")
-	root["mcpServers"] = servers
-
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return err
-	}
-	return atomicWriteFile(cfgPath, append(out, '\n'), 0o644)
-}
-
 func detectCodexClient(home, targetURL string) ClientStatus {
 	cfgPath := filepath.Join(home, ".codex", "config.toml")
 	st := ClientStatus{
@@ -296,162 +305,27 @@ func detectCodexClient(home, targetURL string) ClientStatus {
 	return st
 }
 
-func isCodexGodeTableHeader(trimmedLine string) bool {
-	if !strings.HasPrefix(trimmedLine, "[") || strings.HasPrefix(trimmedLine, "[[") {
-		return false
-	}
-	end := strings.IndexByte(trimmedLine, ']')
-	if end < 0 {
-		return false
-	}
-	name := strings.TrimSpace(trimmedLine[1:end])
-	return name == "mcp_servers.gode" ||
-		name == `mcp_servers."gode"` ||
-		strings.HasPrefix(name, "mcp_servers.gode.") ||
-		strings.HasPrefix(name, `mcp_servers."gode".`)
-}
-
-func isTOMLTableHeader(trimmedLine string) bool {
-	return strings.HasPrefix(trimmedLine, "[") && strings.Contains(trimmedLine, "]")
-}
-
 func inspectCodexTOMLServer(content string) (registered bool, detail string) {
-	norm := strings.ReplaceAll(content, "\r\n", "\n")
-	inGode := false
-	for _, line := range strings.Split(norm, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if isTOMLTableHeader(trimmed) {
-			inGode = isCodexGodeTableHeader(trimmed)
-			if inGode {
-				registered = true
-			}
-			continue
-		}
-		if !inGode || trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		k, v, ok := strings.Cut(trimmed, "=")
-		if !ok {
-			continue
-		}
-		key := strings.TrimSpace(k)
-		val := stripTOMLInlineComment(strings.TrimSpace(v))
-		if u, err := strconv.Unquote(val); err == nil {
-			val = u
-		} else {
-			val = strings.Trim(val, `"'`)
-		}
-		if key == "url" && val != "" {
-			return true, val
-		}
-		if key == "command" && val != "" && detail == "" {
-			detail = "stdio: " + filepath.Base(val)
-		}
+	if strings.TrimSpace(content) == "" {
+		return false, ""
 	}
-	if registered && detail == "" {
-		detail = "configured"
+	var doc map[string]any
+	if err := toml.Unmarshal([]byte(content), &doc); err != nil {
+		return false, ""
 	}
-	return registered, detail
-}
-
-func stripCodexGodeSections(content string) string {
-	norm := strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(norm, "\n")
-	out := make([]string, 0, len(lines))
-	skipping := false
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if isTOMLTableHeader(trimmed) {
-			if isCodexGodeTableHeader(trimmed) {
-				skipping = true
-				// Drop one preceding blank separator line if we added one before the table.
-				if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
-					out = out[:len(out)-1]
-				}
-				continue
-			}
-			skipping = false
-		}
-		if skipping {
-			continue
-		}
-		out = append(out, line)
+	servers, ok := doc["mcp_servers"].(map[string]any)
+	if !ok {
+		return false, ""
 	}
-	return strings.Trim(strings.Join(out, "\n"), "\n")
-}
-
-func stripTOMLInlineComment(s string) string {
-	var quote byte
-	escaped := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if quote != 0 {
-			if quote == '"' && ch == '\\' && !escaped {
-				escaped = true
-				continue
-			}
-			if ch == quote && !escaped {
-				quote = 0
-			}
-			escaped = false
-			continue
-		}
-		if ch == '"' || ch == '\'' {
-			quote = ch
-			continue
-		}
-		if ch == '#' {
-			return strings.TrimSpace(s[:i])
-		}
+	entry, ok := servers["gode"].(map[string]any)
+	if !ok {
+		return false, ""
 	}
-	return strings.TrimSpace(s)
-}
-
-func upsertCodexTOMLServer(cfgPath, mcpURL string) error {
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
-		return err
+	if u, ok := entry["url"].(string); ok && strings.TrimSpace(u) != "" {
+		return true, strings.TrimSpace(u)
 	}
-	var existing string
-	if b, err := os.ReadFile(cfgPath); err == nil {
-		existing = string(b)
+	if cmd, ok := entry["command"].(string); ok && strings.TrimSpace(cmd) != "" {
+		return true, "stdio: " + filepath.Base(strings.TrimSpace(cmd))
 	}
-	cleaned := stripCodexGodeSections(existing)
-	block := fmt.Sprintf("[mcp_servers.gode]\nurl = %s\n", strconv.Quote(mcpURL))
-	var next string
-	if strings.TrimSpace(cleaned) == "" {
-		next = block
-	} else {
-		next = cleaned + "\n\n" + block
-	}
-	return atomicWriteFile(cfgPath, []byte(next), 0o644)
-}
-
-func removeCodexTOMLServer(cfgPath string) error {
-	b, err := os.ReadFile(cfgPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	cleaned := stripCodexGodeSections(string(b))
-	if cleaned != "" {
-		cleaned += "\n"
-	}
-	return atomicWriteFile(cfgPath, []byte(cleaned), 0o644)
-}
-
-func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	if info, err := os.Stat(path); err == nil {
-		perm = info.Mode().Perm()
-	}
-	tmp := path + ".gode-tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return true, "configured"
 }

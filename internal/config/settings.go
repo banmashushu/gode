@@ -1,15 +1,22 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"gode/internal/lsp"
+	"gode/internal/mcpconfig"
 	"gode/internal/theme"
 )
 
@@ -246,19 +253,20 @@ type CustomACPConfig struct {
 // AIAgentSettings configures Gode's built-in right-hand AI Agent sidebar,
 // intentionally isolated from external Passenger MCP settings (MCPMode).
 type AIAgentSettings struct {
-	ClaudeAutoCompact       map[string]string  `json:"claude_auto_compact,omitempty"`      // per-model CLI overrides for interactive chats
-	DefaultBackend          string             `json:"default_backend,omitempty"`          // "claude_cli", "acp:<id>", or preset ID
-	DefaultMode             string             `json:"default_mode,omitempty"`             // "agent", "plan", "ask"
-	DefaultApproval         string             `json:"default_approval,omitempty"`         // "review", "auto", "bypass", or "dontAsk"
-	BackendModels           map[string]string  `json:"backend_models,omitempty"`           // last chosen model per CLI backend ID (e.g. "claude_cli", "acp:antigravity", "acp:codex-acp")
-	AutoCollapseTreeOnSmall *bool              `json:"auto_collapse_tree_small,omitempty"` // nil defaults to true (< 1360px window width)
-	Presets                 []AIProviderPreset `json:"presets,omitempty"`
-	DisabledCLIs            map[string]bool    `json:"disabled_clis,omitempty"`       // local CLI backend IDs explicitly disabled by user ("claude_cli" or "acp:<id>")
-	CustomACPs              []CustomACPConfig  `json:"custom_acps,omitempty"`         // user-added ACP CLI commands
-	FIMEnabled              bool               `json:"fim_enabled,omitempty"`         // editor AI ghost-text inline completion (uses direct API/Ollama preset)
-	GenerateFollowUps       bool               `json:"generate_follow_ups,omitempty"` // opt in to one extra model call per interactive answer
-	FIMPresetID             string             `json:"fim_preset_id,omitempty"`       // optional preset ID for FIM (empty = first available direct preset)
-	ChatFontSize            float32            `json:"chat_font_size,omitempty"`      // AI sidebar conversation font size in px (default 12.5, range 10..22)
+	ClaudeAutoCompact       map[string]string         `json:"claude_auto_compact,omitempty"`      // per-model CLI overrides for interactive chats
+	DefaultBackend          string                    `json:"default_backend,omitempty"`          // "claude_cli", "acp:<id>", or preset ID
+	DefaultMode             string                    `json:"default_mode,omitempty"`             // "agent", "plan", "ask"
+	DefaultApproval         string                    `json:"default_approval,omitempty"`         // "review", "auto", "bypass", or "dontAsk"
+	BackendModels           map[string]string         `json:"backend_models,omitempty"`           // last chosen model per CLI backend ID (e.g. "claude_cli", "acp:antigravity", "acp:codex-acp")
+	AutoCollapseTreeOnSmall *bool                     `json:"auto_collapse_tree_small,omitempty"` // nil defaults to true (< 1360px window width)
+	Presets                 []AIProviderPreset        `json:"presets,omitempty"`
+	DisabledCLIs            map[string]bool           `json:"disabled_clis,omitempty"`       // local CLI backend IDs explicitly disabled by user ("claude_cli" or "acp:<id>")
+	CustomACPs              []CustomACPConfig         `json:"custom_acps,omitempty"`         // user-added ACP CLI commands
+	FIMEnabled              bool                      `json:"fim_enabled,omitempty"`         // editor AI ghost-text inline completion (uses direct API/Ollama preset)
+	GenerateFollowUps       bool                      `json:"generate_follow_ups,omitempty"` // opt in to one extra model call per interactive answer
+	FIMPresetID             string                    `json:"fim_preset_id,omitempty"`       // optional preset ID for FIM (empty = first available direct preset)
+	ChatFontSize            float32                   `json:"chat_font_size,omitempty"`      // AI sidebar conversation font size in px (default 12.5, range 10..22)
+	ManagedMCPServers       []mcpconfig.ManagedServer `json:"managed_mcp_servers,omitempty"` // Gode-managed external MCP servers for multi-client distribution
 }
 
 // AI sidebar chat font size bounds and default.
@@ -893,8 +901,561 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+var settingsSaveMu sync.Mutex
+
+// ErrManagedMCPVersionConflict indicates an optimistic-concurrency revision or
+// identity collision while updating AI.ManagedMCPServers in settings.json.
+var ErrManagedMCPVersionConflict = errors.New("managed MCP server version conflict")
+
+var managedMCPCatalogVersion atomic.Uint64
+
+// CurrentManagedMCPCatalogVersion returns the process-wide monotonic version
+// incremented on every successful managed MCP catalog write.
+func CurrentManagedMCPCatalogVersion() uint64 {
+	return managedMCPCatalogVersion.Load()
+}
+
+// ManagedMCPPullUpdate describes one atomic reverse-pull update to an existing
+// managed MCP server entry, guarded by ExpectedRev.
+type ManagedMCPPullUpdate struct {
+	ID          string
+	ExpectedRev int64
+	Spec        mcpconfig.ServerSpec
+	Provenance  *mcpconfig.Provenance
+}
+
+var (
+	knownSettingsKeysOnce sync.Once
+	knownSettingsJSONKeys map[string]bool
+	knownAISettingsKeys   map[string]bool
+)
+
+func initKnownSettingsJSONKeys() {
+	knownSettingsKeysOnce.Do(func() {
+		knownSettingsJSONKeys = collectStructJSONKeys(reflect.TypeOf(Settings{}))
+		knownAISettingsKeys = collectStructJSONKeys(reflect.TypeOf(AIAgentSettings{}))
+	})
+}
+
+func collectStructJSONKeys(t reflect.Type) map[string]bool {
+	keys := map[string]bool{}
+	var walk func(rt reflect.Type)
+	walk = func(rt reflect.Type) {
+		for rt.Kind() == reflect.Ptr {
+			rt = rt.Elem()
+		}
+		if rt.Kind() != reflect.Struct {
+			return
+		}
+		for i := 0; i < rt.NumField(); i++ {
+			f := rt.Field(i)
+			if f.PkgPath != "" {
+				continue
+			}
+			tag := f.Tag.Get("json")
+			if tag == "-" {
+				continue
+			}
+			name, _, _ := strings.Cut(tag, ",")
+			if f.Anonymous && name == "" {
+				walk(f.Type)
+				continue
+			}
+			if name == "" {
+				name = f.Name
+			}
+			keys[name] = true
+		}
+	}
+	walk(t)
+	return keys
+}
+
+func normalizeSettingsPath(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return DefaultPath()
+	}
+	return trimmed
+}
+
+func cloneManagedMCPServers(servers []mcpconfig.ManagedServer) []mcpconfig.ManagedServer {
+	if len(servers) == 0 {
+		return nil
+	}
+	out := make([]mcpconfig.ManagedServer, len(servers))
+	for i, srv := range servers {
+		out[i] = srv.Clone()
+	}
+	return out
+}
+
+type settingsRawDocument struct {
+	root    map[string]json.RawMessage
+	aiMap   map[string]json.RawMessage
+	managed []mcpconfig.ManagedServer
+	existed bool
+	perm    os.FileMode
+}
+
+// readSettingsRawDocumentLocked reads settings.json strictly while preserving all
+// unknown top-level and ai.* JSON fields. Unlike Load, it NEVER falls back to defaults
+// on corrupt JSON or type-decode errors in "ai" / "ai.managed_mcp_servers".
+// Caller MUST hold settingsSaveMu.
+func readSettingsRawDocumentLocked(cfgPath string) (settingsRawDocument, error) {
+	doc := settingsRawDocument{
+		root:  map[string]json.RawMessage{},
+		aiMap: map[string]json.RawMessage{},
+		perm:  0o644,
+	}
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return doc, nil
+		}
+		return doc, fmt.Errorf("read existing settings %s: %w", cfgPath, err)
+	}
+	if info, statErr := os.Stat(cfgPath); statErr == nil && info.Mode().Perm() != 0 {
+		doc.perm = info.Mode().Perm()
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return doc, nil
+	}
+
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &root); err != nil {
+		return doc, fmt.Errorf("read existing settings %s: %w", cfgPath, err)
+	}
+	if root == nil {
+		return doc, fmt.Errorf("read existing settings %s: root must be a JSON object", cfgPath)
+	}
+	doc.root = root
+	doc.existed = true
+
+	if rawAI, hasAI := root["ai"]; hasAI && len(bytes.TrimSpace(rawAI)) > 0 {
+		trimmedAI := bytes.TrimSpace(rawAI)
+		if bytes.Equal(trimmedAI, []byte("null")) {
+			return doc, fmt.Errorf("read existing settings %s: field \"ai\" must be a JSON object", cfgPath)
+		}
+		var aiMap map[string]json.RawMessage
+		if err := json.Unmarshal(trimmedAI, &aiMap); err != nil {
+			return doc, fmt.Errorf("read existing settings %s: decode \"ai\": %w", cfgPath, err)
+		}
+		if aiMap == nil {
+			return doc, fmt.Errorf("read existing settings %s: field \"ai\" must be a JSON object", cfgPath)
+		}
+		doc.aiMap = aiMap
+
+		if rawManaged, hasManaged := aiMap["managed_mcp_servers"]; hasManaged {
+			trimmedManaged := bytes.TrimSpace(rawManaged)
+			if len(trimmedManaged) > 0 && !bytes.Equal(trimmedManaged, []byte("null")) {
+				var managed []mcpconfig.ManagedServer
+				if err := json.Unmarshal(trimmedManaged, &managed); err != nil {
+					return doc, fmt.Errorf("read existing settings %s: decode \"ai.managed_mcp_servers\": %w", cfgPath, err)
+				}
+				doc.managed = managed
+			}
+		}
+	}
+	return doc, nil
+}
+
+// writeSettingsManagedRawLocked patches ONLY ai.managed_mcp_servers inside doc and
+// writes atomically while preserving every other top-level and ai.* JSON field.
+// Caller MUST hold settingsSaveMu.
+func writeSettingsManagedRawLocked(cfgPath string, doc settingsRawDocument, servers []mcpconfig.ManagedServer) error {
+	if doc.root == nil {
+		doc.root = map[string]json.RawMessage{}
+	}
+	if doc.aiMap == nil {
+		doc.aiMap = map[string]json.RawMessage{}
+	}
+	if len(servers) == 0 {
+		delete(doc.aiMap, "managed_mcp_servers")
+	} else {
+		rawManaged, err := json.Marshal(servers)
+		if err != nil {
+			return fmt.Errorf("marshal managed_mcp_servers: %w", err)
+		}
+		doc.aiMap["managed_mcp_servers"] = rawManaged
+	}
+	if len(doc.aiMap) == 0 {
+		delete(doc.root, "ai")
+	} else {
+		rawAI, err := json.Marshal(doc.aiMap)
+		if err != nil {
+			return fmt.Errorf("marshal ai settings: %w", err)
+		}
+		doc.root["ai"] = rawAI
+	}
+	out, err := json.MarshalIndent(doc.root, "", "  ")
+	if err != nil {
+		return err
+	}
+	perm := doc.perm
+	if perm == 0 {
+		perm = 0o644
+	}
+	return writeFileAtomic(cfgPath, append(out, '\n'), perm)
+}
+
+// ValidateManagedMCPServersForPersistence ensures no managed MCP server with an
+// invalid spec, internal Gode gateway leak, or raw plaintext credential is ever
+// written to 0644 settings.json. Returned errors never contain plaintext secrets.
+func ValidateManagedMCPServersForPersistence(servers []mcpconfig.ManagedServer) error {
+	for i, srv := range servers {
+		label := strings.TrimSpace(srv.Name)
+		if label == "" {
+			label = strings.TrimSpace(srv.ID)
+		}
+		if label == "" {
+			label = fmt.Sprintf("#%d", i+1)
+		}
+		if leaks := mcpconfig.IsInternalGatewayLeak(srv.ServerSpec); len(leaks) > 0 {
+			return fmt.Errorf("managed MCP server %q cannot persist Gode internal gateway reference (%s: %s)", label, leaks[0].Field, leaks[0].Reason)
+		}
+		if issues := mcpconfig.AuditCredentials(srv.ServerSpec); len(issues) > 0 {
+			return fmt.Errorf("managed MCP server %q cannot persist plaintext credentials in settings.json (%s: %s)", label, issues[0].Field, issues[0].Reason)
+		}
+		if err := mcpconfig.ValidateServerSpec(srv.ServerSpec); err != nil {
+			return fmt.Errorf("managed MCP server %q: %w", label, err)
+		}
+	}
+	return nil
+}
+
+// UpsertManagedMCPServer atomically inserts (expectedRev == 0) or updates
+// (expectedRev > 0) one managed MCP server record in settings.json under settingsSaveMu.
+// Concurrent inserts of distinct servers from sibling windows both survive on disk;
+// stale edits fail loudly with ErrManagedMCPVersionConflict.
+func UpsertManagedMCPServer(cfgPath string, srv mcpconfig.ManagedServer, expectedRev int64) ([]mcpconfig.ManagedServer, uint64, error) {
+	if expectedRev < 0 {
+		return nil, 0, fmt.Errorf("%w: negative expected revision %d", ErrManagedMCPVersionConflict, expectedRev)
+	}
+	if err := ValidateManagedMCPServersForPersistence([]mcpconfig.ManagedServer{srv}); err != nil {
+		return nil, 0, err
+	}
+	candidate := srv.Clone()
+	candidate.ID = strings.TrimSpace(candidate.ID)
+	if candidate.ID == "" {
+		return nil, 0, fmt.Errorf("managed MCP server ID is empty")
+	}
+	candidate.Name = strings.TrimSpace(candidate.Name)
+	cfgPath = normalizeSettingsPath(cfgPath)
+
+	settingsSaveMu.Lock()
+	defer settingsSaveMu.Unlock()
+
+	doc, err := readSettingsRawDocumentLocked(cfgPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	merged := cloneManagedMCPServers(doc.managed)
+
+	if expectedRev == 0 {
+		for _, existing := range merged {
+			if strings.TrimSpace(existing.ID) == candidate.ID {
+				return nil, 0, fmt.Errorf("%w: managed MCP server %q already exists (current rev %d)", ErrManagedMCPVersionConflict, candidate.ID, existing.ManagedRev)
+			}
+			if strings.TrimSpace(existing.Name) == candidate.Name {
+				return nil, 0, fmt.Errorf("%w: managed MCP server name %q already exists", ErrManagedMCPVersionConflict, candidate.Name)
+			}
+		}
+		if candidate.ManagedRev < 1 {
+			candidate.ManagedRev = 1
+		}
+		merged = append(merged, candidate)
+	} else {
+		matchIdx := -1
+		for i, existing := range merged {
+			if strings.TrimSpace(existing.ID) == candidate.ID {
+				matchIdx = i
+				break
+			}
+		}
+		if matchIdx < 0 {
+			return nil, 0, fmt.Errorf("%w: managed MCP server %q not found on disk (expected rev %d)", ErrManagedMCPVersionConflict, candidate.ID, expectedRev)
+		}
+		if merged[matchIdx].ManagedRev != expectedRev {
+			return nil, 0, fmt.Errorf("%w: managed MCP server %q revision mismatch (expected %d, disk %d)", ErrManagedMCPVersionConflict, candidate.ID, expectedRev, merged[matchIdx].ManagedRev)
+		}
+		for i, existing := range merged {
+			if i == matchIdx {
+				continue
+			}
+			if strings.TrimSpace(existing.Name) == candidate.Name {
+				return nil, 0, fmt.Errorf("%w: managed MCP server name %q already exists", ErrManagedMCPVersionConflict, candidate.Name)
+			}
+		}
+		candidate.ManagedRev = expectedRev + 1
+		merged[matchIdx] = candidate
+	}
+
+	if err := ValidateManagedMCPServersForPersistence(merged); err != nil {
+		return nil, 0, err
+	}
+	if err := writeSettingsManagedRawLocked(cfgPath, doc, merged); err != nil {
+		return nil, 0, err
+	}
+	ver := managedMCPCatalogVersion.Add(1)
+	return cloneManagedMCPServers(merged), ver, nil
+}
+
+// DeleteManagedMCPServer atomically removes a single managed MCP server by ID under
+// settingsSaveMu, checking expectedRev when > 0 and preserving all sibling records
+// and unknown JSON fields.
+func DeleteManagedMCPServer(cfgPath, id string, expectedRev int64) ([]mcpconfig.ManagedServer, uint64, error) {
+	if expectedRev < 0 {
+		return nil, 0, fmt.Errorf("%w: negative expected revision %d", ErrManagedMCPVersionConflict, expectedRev)
+	}
+	targetID := strings.TrimSpace(id)
+	if targetID == "" {
+		return nil, 0, fmt.Errorf("managed MCP server ID is empty")
+	}
+	cfgPath = normalizeSettingsPath(cfgPath)
+
+	settingsSaveMu.Lock()
+	defer settingsSaveMu.Unlock()
+
+	doc, err := readSettingsRawDocumentLocked(cfgPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	merged := cloneManagedMCPServers(doc.managed)
+
+	matchIdx := -1
+	for i, existing := range merged {
+		if strings.TrimSpace(existing.ID) == targetID {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 {
+		if expectedRev > 0 {
+			return nil, 0, fmt.Errorf("%w: managed MCP server %q not found on disk (expected rev %d)", ErrManagedMCPVersionConflict, targetID, expectedRev)
+		}
+		return cloneManagedMCPServers(merged), CurrentManagedMCPCatalogVersion(), nil
+	}
+	if expectedRev > 0 && merged[matchIdx].ManagedRev != expectedRev {
+		return nil, 0, fmt.Errorf("%w: managed MCP server %q revision mismatch (expected %d, disk %d)", ErrManagedMCPVersionConflict, targetID, expectedRev, merged[matchIdx].ManagedRev)
+	}
+
+	merged = append(merged[:matchIdx], merged[matchIdx+1:]...)
+	if err := writeSettingsManagedRawLocked(cfgPath, doc, merged); err != nil {
+		return nil, 0, err
+	}
+	ver := managedMCPCatalogVersion.Add(1)
+	return cloneManagedMCPServers(merged), ver, nil
+}
+
+// ApplyPulledManagedMCPServers atomically applies reverse-pulled server updates
+// against fresh on-disk records under settingsSaveMu. All ExpectedRev checks and
+// credential/spec validations must succeed before anything is written to disk.
+func ApplyPulledManagedMCPServers(cfgPath string, updates []ManagedMCPPullUpdate) ([]mcpconfig.ManagedServer, uint64, error) {
+	cfgPath = normalizeSettingsPath(cfgPath)
+
+	seenUpdateIDs := make(map[string]bool, len(updates))
+	for _, upd := range updates {
+		uid := strings.TrimSpace(upd.ID)
+		if uid == "" {
+			return nil, 0, fmt.Errorf("managed MCP pull update has empty ID")
+		}
+		if seenUpdateIDs[uid] {
+			return nil, 0, fmt.Errorf("duplicate managed MCP pull update for ID %q", uid)
+		}
+		seenUpdateIDs[uid] = true
+	}
+
+	settingsSaveMu.Lock()
+	defer settingsSaveMu.Unlock()
+
+	doc, err := readSettingsRawDocumentLocked(cfgPath)
+	if err != nil {
+		return nil, 0, err
+	}
+	merged := cloneManagedMCPServers(doc.managed)
+	if len(updates) == 0 {
+		return cloneManagedMCPServers(merged), CurrentManagedMCPCatalogVersion(), nil
+	}
+
+	byID := make(map[string]int, len(merged))
+	for i, existing := range merged {
+		byID[strings.TrimSpace(existing.ID)] = i
+	}
+
+	for _, upd := range updates {
+		uid := strings.TrimSpace(upd.ID)
+		idx, ok := byID[uid]
+		if !ok {
+			return nil, 0, fmt.Errorf("%w: managed MCP server %q not found on disk", ErrManagedMCPVersionConflict, uid)
+		}
+		if merged[idx].ManagedRev != upd.ExpectedRev {
+			return nil, 0, fmt.Errorf("%w: managed MCP server %q revision mismatch (expected %d, disk %d)", ErrManagedMCPVersionConflict, uid, upd.ExpectedRev, merged[idx].ManagedRev)
+		}
+		next := merged[idx].Clone()
+		nextSpec := upd.Spec.Clone()
+		if strings.TrimSpace(nextSpec.Name) == "" {
+			nextSpec.Name = next.Name
+		}
+		next.ServerSpec = nextSpec
+		if err := ValidateManagedMCPServersForPersistence([]mcpconfig.ManagedServer{next}); err != nil {
+			return nil, 0, err
+		}
+		if upd.Provenance != nil {
+			next.Provenance = upd.Provenance.Clone()
+		}
+		next.ManagedRev = upd.ExpectedRev + 1
+		merged[idx] = next
+	}
+
+	seenNames := make(map[string]string, len(merged))
+	for _, srv := range merged {
+		name := strings.TrimSpace(srv.Name)
+		if prevID, dup := seenNames[name]; dup && prevID != srv.ID {
+			return nil, 0, fmt.Errorf("%w: managed MCP server name %q collides with %q", ErrManagedMCPVersionConflict, name, prevID)
+		}
+		seenNames[name] = srv.ID
+	}
+
+	if err := ValidateManagedMCPServersForPersistence(merged); err != nil {
+		return nil, 0, err
+	}
+	if err := writeSettingsManagedRawLocked(cfgPath, doc, merged); err != nil {
+		return nil, 0, err
+	}
+	ver := managedMCPCatalogVersion.Add(1)
+	return cloneManagedMCPServers(merged), ver, nil
+}
+
+// SaveManagedMCPServers validates servers for secret-free persistence, strictly reads
+// the latest settings.json from disk under settingsSaveMu, updates ONLY
+// ai.managed_mcp_servers (preserving all other preferences and unknown JSON fields
+// saved by sibling windows), and atomically writes the result.
+func SaveManagedMCPServers(cfgPath string, servers []mcpconfig.ManagedServer) error {
+	if err := ValidateManagedMCPServersForPersistence(servers); err != nil {
+		return err
+	}
+	cfgPath = normalizeSettingsPath(cfgPath)
+
+	settingsSaveMu.Lock()
+	defer settingsSaveMu.Unlock()
+
+	doc, err := readSettingsRawDocumentLocked(cfgPath)
+	if err != nil {
+		return err
+	}
+	cloned := cloneManagedMCPServers(servers)
+	if err := writeSettingsManagedRawLocked(cfgPath, doc, cloned); err != nil {
+		return err
+	}
+	managedMCPCatalogVersion.Add(1)
+	return nil
+}
+
+// SavePreservingManagedMCP writes ordinary Settings preferences atomically under
+// settingsSaveMu while splicing the latest on-disk ai.managed_mcp_servers and
+// preserving all unknown top-level and ai.* JSON fields. Ordinary preference saves
+// can never clobber concurrent managed MCP catalog edits.
+func SavePreservingManagedMCP(path string, cfg Settings) error {
+	initKnownSettingsJSONKeys()
+	path = normalizeSettingsPath(path)
+
+	settingsSaveMu.Lock()
+	defer settingsSaveMu.Unlock()
+
+	doc, err := readSettingsRawDocumentLocked(path)
+	if err != nil {
+		return err
+	}
+	if !doc.existed && len(cfg.AI.ManagedMCPServers) > 0 {
+		if err := ValidateManagedMCPServersForPersistence(cfg.AI.ManagedMCPServers); err != nil {
+			return err
+		}
+	}
+
+	if cfg.AutoSaveMode == "" {
+		if cfg.AutoSave {
+			cfg.AutoSaveMode = "afterDelay"
+		} else {
+			cfg.AutoSaveMode = "off"
+		}
+	} else {
+		cfg.AutoSave = cfg.EffectiveAutoSaveMode() != "off"
+	}
+
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		return err
+	}
+	var cfgRoot map[string]json.RawMessage
+	if err := json.Unmarshal(cfgBytes, &cfgRoot); err != nil {
+		return err
+	}
+	if cfgRoot == nil {
+		cfgRoot = map[string]json.RawMessage{}
+	}
+
+	// Preserve any unknown/unmodeled top-level fields from disk.
+	for k, v := range doc.root {
+		if !knownSettingsJSONKeys[k] {
+			cfgRoot[k] = v
+		}
+	}
+
+	// Merge "ai": preserve unknown ai.* fields and splice latest on-disk managed_mcp_servers.
+	cfgAIMap := map[string]json.RawMessage{}
+	if rawAI, ok := cfgRoot["ai"]; ok && len(bytes.TrimSpace(rawAI)) > 0 && !bytes.Equal(bytes.TrimSpace(rawAI), []byte("null")) {
+		if err := json.Unmarshal(rawAI, &cfgAIMap); err != nil {
+			return err
+		}
+	}
+	for k, v := range doc.aiMap {
+		if !knownAISettingsKeys[k] {
+			cfgAIMap[k] = v
+		}
+	}
+	if doc.existed {
+		if rawDiskManaged, hasDiskManaged := doc.aiMap["managed_mcp_servers"]; hasDiskManaged && len(doc.managed) > 0 {
+			cfgAIMap["managed_mcp_servers"] = rawDiskManaged
+		} else {
+			delete(cfgAIMap, "managed_mcp_servers")
+		}
+	}
+	if len(cfgAIMap) == 0 {
+		delete(cfgRoot, "ai")
+	} else {
+		rawAI, err := json.Marshal(cfgAIMap)
+		if err != nil {
+			return err
+		}
+		cfgRoot["ai"] = rawAI
+	}
+
+	out, err := json.MarshalIndent(cfgRoot, "", "  ")
+	if err != nil {
+		return err
+	}
+	perm := doc.perm
+	if perm == 0 {
+		perm = 0o644
+	}
+	return writeFileAtomic(path, append(out, '\n'), perm)
+}
+
 // Save writes settings atomically to path using temp-file + fsync + rename.
 func Save(path string, cfg Settings) error {
+	if len(cfg.AI.ManagedMCPServers) > 0 {
+		if err := ValidateManagedMCPServersForPersistence(cfg.AI.ManagedMCPServers); err != nil {
+			return err
+		}
+	}
+	settingsSaveMu.Lock()
+	defer settingsSaveMu.Unlock()
+	return saveUnlocked(path, cfg)
+}
+
+func saveUnlocked(path string, cfg Settings) error {
 	if path == "" {
 		path = DefaultPath()
 	}

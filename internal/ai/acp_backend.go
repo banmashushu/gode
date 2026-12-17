@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,8 +25,222 @@ const (
 	acpProtocolVersion   = 1
 	acpInitTimeout       = 25 * time.Second
 	acpCancelGracePeriod = 600 * time.Millisecond
+	acpReloadCancelGrace = 500 * time.Millisecond
 	acpMaxStderrBytes    = 16 * 1024
 )
+
+var (
+	reACPReloadNoError       = regexp.MustCompile(`(?i)\b(?:0|no|zero|without)\s+(?:mcp\s+)?(?:servers?\s+)?(?:errors?|failures?|failed)\b`)
+	reACPReloadZeroCount     = regexp.MustCompile(`(?i)\b(?:failed|errors?|failures?)\s*[:=]\s*0\b`)
+	reACPReloadNonZeroFailed = regexp.MustCompile(`(?i)(?:\b[1-9]\d*\s+(?:mcp\s+)?(?:servers?\s+)?(?:failed|errors?|failures?)\b|\b(?:failed|errors?|failures?)\s*[:=]\s*[1-9]\d*\b)`)
+	reACPReloadServerStatus  = regexp.MustCompile(`^(?:[-*•]\s+)?` + "`?" + `([A-Za-z0-9._:@/-]+)` + "`?" + `\s*(?::|\s+-\s+|\s+\()\s*(.+)$`)
+)
+
+func isACPReloadExplanatoryLine(low string) bool {
+	norm := strings.TrimSpace(strings.TrimLeft(low, ">*_` "))
+	if strings.HasPrefix(norm, "note:") ||
+		strings.HasPrefix(norm, "note*:") ||
+		strings.HasPrefix(norm, "note**:") ||
+		strings.HasPrefix(norm, "note_:") ||
+		strings.HasPrefix(norm, "note__:") ||
+		strings.HasPrefix(norm, "note —") ||
+		strings.HasPrefix(norm, "note -") ||
+		strings.HasPrefix(norm, "tip:") ||
+		strings.HasPrefix(norm, "info:") ||
+		strings.HasPrefix(norm, "说明:") ||
+		strings.HasPrefix(norm, "说明：") ||
+		strings.HasPrefix(norm, "提示:") ||
+		strings.HasPrefix(norm, "提示：") {
+		return true
+	}
+	if strings.Contains(norm, "servers that failed, stopped, or changed") {
+		return true
+	}
+	if strings.Contains(norm, "only restarts") &&
+		(strings.Contains(norm, "failed") || strings.Contains(norm, "stopped") || strings.Contains(norm, "changed")) {
+		return true
+	}
+	return false
+}
+
+func acpReloadStatusIndicatesFailure(statusLow string) bool {
+	s := strings.TrimSpace(strings.TrimLeft(statusLow, "([: -"))
+	for _, prefix := range []string{
+		"failed",
+		"failure",
+		"error",
+		"errored",
+		"timeout",
+		"timed out",
+		"unable to ",
+		"could not ",
+		"cannot ",
+		"crashed",
+		"失败",
+		"错误",
+		"超时",
+		"无法",
+	} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func acpReloadTextIndicatesFailure(text string) (bool, string) {
+	if strings.TrimSpace(text) == "" {
+		return false, ""
+	}
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	var failures []string
+	inFailedSection := false
+
+	for _, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			inFailedSection = false
+			continue
+		}
+		low := strings.ToLower(trimmed)
+
+		// 1. Always ignore explanatory / informational prose (e.g. codex-acp 2.10.0 RELOAD_NOTE).
+		if isACPReloadExplanatoryLine(low) {
+			inFailedSection = false
+			continue
+		}
+
+		// Strip lightweight markdown heading/emphasis wrappers for structural matching.
+		norm := strings.TrimSpace(strings.Trim(strings.TrimLeft(low, "#> "), "*_`"))
+		if norm == "" {
+			continue
+		}
+
+		// 2. Detect explicit failed-server section headers vs other section headers.
+		switch norm {
+		case "failed:", "failed servers:", "failed to reconnect:", "errors:", "失败:", "失败：", "失败的服务:", "失败的服务：":
+			inFailedSection = true
+			continue
+		case "ready:", "connected:", "reloaded:", "starting:", "still starting:", "skipped:", "unchanged:", "servers:":
+			inFailedSection = false
+			continue
+		}
+
+		// 3. Explicit failure bullet markers (✗, ✖, ×, ✘, [x], [!]).
+		if strings.HasPrefix(trimmed, "✗") || strings.HasPrefix(trimmed, "✖") ||
+			strings.HasPrefix(trimmed, "×") || strings.HasPrefix(trimmed, "✘") ||
+			strings.HasPrefix(norm, "[x]") || strings.HasPrefix(norm, "[!]") {
+			failures = append(failures, trimmed)
+			continue
+		}
+
+		// 4. Bullets inside an explicit "Failed:" / "Failed servers:" section.
+		if inFailedSection {
+			if strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "•") {
+				item := strings.TrimSpace(strings.TrimLeft(norm, "-*• "))
+				if item != "" && item != "none" && item != "(none)" && item != "0" {
+					failures = append(failures, trimmed)
+				}
+				continue
+			}
+			inFailedSection = false
+		}
+
+		// 5. Explicit command-level failure lines (prefixes or unambiguous command failure phrases).
+		cleaned := strings.TrimSpace(reACPReloadZeroCount.ReplaceAllString(reACPReloadNoError.ReplaceAllString(norm, ""), ""))
+		cmdFailed := false
+		for _, prefix := range []string{
+			"error:",
+			"error -",
+			"error (",
+			"fatal:",
+			"failed to ",
+			"failed:",
+			"mcp reload failed",
+			"mcp reconnect failed",
+			"reload failed",
+			"reconnect failed",
+			"unable to reload",
+			"unable to reconnect",
+			"could not reload",
+			"could not reconnect",
+			"cannot reload",
+			"cannot reconnect",
+			"not supported",
+			"unsupported command",
+			"command not supported",
+			"command failed",
+			"invalid command",
+			"unknown command",
+			"unrecognized command",
+			"timed out",
+			"timeout:",
+			"错误:",
+			"错误：",
+			"重载失败",
+			"重连失败",
+			"无法重载",
+			"无法重连",
+			"不支持",
+			"命令失败",
+			"未知命令",
+			"无效命令",
+		} {
+			if strings.HasPrefix(cleaned, prefix) {
+				cmdFailed = true
+				break
+			}
+		}
+		if !cmdFailed {
+			for _, phrase := range []string{
+				"mcp reload failed",
+				"mcp reconnect failed",
+				"reload failed",
+				"reconnect failed",
+				"unable to reload",
+				"unable to reconnect",
+				"could not reload",
+				"could not reconnect",
+				"cannot reload",
+				"cannot reconnect",
+				"command failed",
+				"invalid command",
+				"unknown command",
+				"unrecognized command",
+				"not supported",
+			} {
+				if strings.Contains(cleaned, phrase) {
+					cmdFailed = true
+					break
+				}
+			}
+		}
+		if cmdFailed {
+			failures = append(failures, trimmed)
+			continue
+		}
+
+		// 6. Explicit non-zero failure count summary (e.g. "2 ready, 1 failed", "Failed: 1").
+		if reACPReloadNonZeroFailed.MatchString(cleaned) {
+			failures = append(failures, trimmed)
+			continue
+		}
+
+		// 7. Explicit per-server failure line (`- <name>: failed ...`, `<name>: error: ...`, `- <name> (failed ...)`).
+		if m := reACPReloadServerStatus.FindStringSubmatch(trimmed); len(m) == 3 {
+			statusPart := strings.ToLower(strings.TrimSpace(m[2]))
+			if acpReloadStatusIndicatesFailure(statusPart) {
+				failures = append(failures, trimmed)
+				continue
+			}
+		}
+	}
+
+	if len(failures) == 0 {
+		return false, ""
+	}
+	return true, strings.Join(failures, "; ")
+}
 
 // ACPProbeStatus captures the live connectivity and capability state reported
 // by an ACP CLI during initialize + session/new probing.
@@ -55,6 +271,7 @@ type ACPBackend struct {
 	mu                  sync.Mutex
 	procs               map[string]*acpSessionProc // keyed by Gode sessionID
 	warmProc            *acpSessionProc            // pre-warmed session from ProbeCapabilities
+	warmGen             uint64                     // monotonic generation incremented on DropWarmProc/Close
 	cachedModels        []ModelOption
 	cachedEfforts       []string
 	cachedSlashCommands []string
@@ -66,6 +283,7 @@ type ACPBackend struct {
 	collabConfigID      string
 	availableModes      map[string]bool
 	probeStatus         ACPProbeStatus
+	mcpCaps             ACPMCPCapabilities
 }
 
 func (b *ACPBackend) ID() string        { return b.Info.ID }
@@ -139,6 +357,197 @@ func (b *ACPBackend) ProbeStatus() ACPProbeStatus {
 	return b.probeStatus
 }
 
+// MCPCapabilities returns the MCP transport capabilities negotiated during
+// the ACP adapter's initialize handshake.
+func (b *ACPBackend) MCPCapabilities() ACPMCPCapabilities {
+	if b == nil {
+		return ACPMCPCapabilities{}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.mcpCaps
+}
+
+// SessionProcID returns the unique process instance ID of the active ACP
+// subprocess bound to sessionID, or "" if no active subprocess exists.
+func (b *ACPBackend) SessionProcID(sessionID string) string {
+	if b == nil || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	b.mu.Lock()
+	proc := b.procs[sessionID]
+	b.mu.Unlock()
+	if proc == nil || proc.client == nil || proc.client.isClosed() {
+		return ""
+	}
+	return proc.procID
+}
+
+// SessionMCPAttached reports whether sessionID has an active ACP subprocess
+// with Gode's built-in MCP server mounted, and returns its actual transport
+// ("http" or "stdio") or "" when mounted empty / inactive.
+func (b *ACPBackend) SessionMCPAttached(sessionID string) (attached bool, transport string) {
+	if b == nil || strings.TrimSpace(sessionID) == "" {
+		return false, ""
+	}
+	b.mu.Lock()
+	proc := b.procs[sessionID]
+	b.mu.Unlock()
+	if proc == nil || proc.client == nil || proc.client.isClosed() {
+		return false, ""
+	}
+	return proc.mcpTransport != "", proc.mcpTransport
+}
+
+// SessionMCPCapabilities returns the MCP transport capabilities negotiated by
+// the live ACP subprocess bound to sessionID, falling back to backend cached caps.
+func (b *ACPBackend) SessionMCPCapabilities(sessionID string) ACPMCPCapabilities {
+	if b == nil {
+		return ACPMCPCapabilities{}
+	}
+	b.mu.Lock()
+	proc := b.procs[sessionID]
+	fallback := b.mcpCaps
+	b.mu.Unlock()
+	if proc != nil && proc.client != nil && !proc.client.isClosed() && proc.mcpCaps.Probed {
+		return proc.mcpCaps
+	}
+	return fallback
+}
+
+func (b *ACPBackend) sessionsSharingProc(procID string) []string {
+	if b == nil || strings.TrimSpace(procID) == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var ids []string
+	for sid, p := range b.procs {
+		if p != nil && p.procID == procID && p.client != nil && !p.client.isClosed() {
+			ids = append(ids, sid)
+		}
+	}
+	return ids
+}
+
+// IsCodexAdapter reports whether this ACP backend targets the Codex ACP adapter
+// (`acp:codex-acp` or `codex-acp` binary), which supports native `/mcp reconnect`.
+func (b *ACPBackend) IsCodexAdapter() bool {
+	if b == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(b.Info.ID), "acp:codex-acp") {
+		return true
+	}
+	bin := strings.ToLower(strings.TrimSuffix(filepath.Base(strings.TrimSpace(b.Info.Binary)), ".exe"))
+	if bin == "codex-acp" {
+		return true
+	}
+	pathBase := strings.ToLower(strings.TrimSuffix(filepath.Base(strings.TrimSpace(b.Info.Path)), ".exe"))
+	return pathBase == "codex-acp"
+}
+
+// ReloadMCP sends a dedicated, raw, un-prefixed, attachment-free `/mcp reconnect`
+// control prompt to a live Codex ACP subprocess without entering the chat queue
+// or overlapping with an active conversational turn.
+func (b *ACPBackend) ReloadMCP(ctx context.Context, sessionID string) (string, error) {
+	if !b.IsCodexAdapter() {
+		return "", errors.New("当前 ACP 适配器不支持原生 /mcp reconnect 重载")
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return "", errors.New("缺少目标会话 ID")
+	}
+	b.mu.Lock()
+	proc := b.procs[sessionID]
+	b.mu.Unlock()
+	if proc == nil || proc.client == nil || proc.client.isClosed() {
+		return "", errors.New("当前会话暂无活跃 Codex ACP 进程")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		callCtx, cancel = context.WithTimeout(ctx, 40*time.Second)
+		defer cancel()
+	}
+
+	var outMu sync.Mutex
+	var outText strings.Builder
+	reloadTurn := &acpTurnState{
+		ctx:          callCtx,
+		request:      TurnRequest{DisableTools: true},
+		procID:       proc.procID,
+		acpSessionID: proc.acpSessionID,
+		provider:     "ACP · " + b.Info.Name,
+		sessionID:    sessionID,
+		mode:         ModeAsk,
+		approval:     ApprovalReadOnly,
+		emit: func(ev Event) {
+			if ev.Kind == EventTextDelta && ev.Text != "" {
+				outMu.Lock()
+				outText.WriteString(ev.Text)
+				outMu.Unlock()
+			}
+		},
+		tools: make(map[string]*acpToolTracker),
+	}
+	done, acquired := proc.tryBeginMCPReload(reloadTurn)
+	if !acquired {
+		return "", errors.New("当前 Codex 会话正在执行对话或重载，请等待完成后再重试")
+	}
+	defer proc.endMCPReload(reloadTurn, done)
+
+	var promptResult struct {
+		StopReason string `json:"stopReason"`
+	}
+	cancelAcked, callErr := proc.client.callWithCancel(callCtx, "session/prompt", map[string]any{
+		"sessionId": proc.acpSessionID,
+		"prompt": []map[string]any{
+			{
+				"type": "text",
+				"text": "/mcp reconnect",
+			},
+		},
+	}, &promptResult, func() error {
+		cancelWriteCtx, cancelWrite := context.WithTimeout(context.Background(), acpReloadCancelGrace)
+		defer cancelWrite()
+		return proc.client.notifyCtx(cancelWriteCtx, "session/cancel", map[string]any{
+			"sessionId": proc.acpSessionID,
+		})
+	}, acpReloadCancelGrace)
+	if callErr != nil {
+		if callCtx.Err() != nil {
+			if !cancelAcked || proc.client.isClosed() {
+				b.dropSessionProc(sessionID, proc)
+			}
+			return "", fmt.Errorf("Codex MCP 重载超时或已取消: %w", callErr)
+		}
+		if proc.client.isClosed() {
+			b.dropSessionProc(sessionID, proc)
+		}
+		return "", fmt.Errorf("Codex MCP 重载失败: %w", callErr)
+	}
+	outMu.Lock()
+	res := sanitizeMCPOutput(outText.String())
+	outMu.Unlock()
+	stopLow := strings.ToLower(strings.TrimSpace(promptResult.StopReason))
+	if stopLow == "cancelled" || stopLow == "canceled" || stopLow == "error" || stopLow == "failed" || stopLow == "refused" || stopLow == "refusal" {
+		if res != "" {
+			return "", fmt.Errorf("Codex MCP 重载未完成（%s）: %s", promptResult.StopReason, res)
+		}
+		return "", fmt.Errorf("Codex MCP 重载未完成（%s）", promptResult.StopReason)
+	}
+	if failed, reason := acpReloadTextIndicatesFailure(res); failed {
+		if reason != "" {
+			return "", fmt.Errorf("Codex MCP 重载失败: %s", reason)
+		}
+		return "", fmt.Errorf("Codex MCP 重载失败: %s", res)
+	}
+	return res, nil
+}
+
 // ProbeCapabilities connects to the ACP CLI (`initialize` + `session/new`),
 // populates models, efforts, Fast Mode, modes, slash commands, and agent version,
 // and keeps the warmed session ready for the next fresh conversation turn.
@@ -148,33 +557,55 @@ func (b *ACPBackend) ProbeCapabilities(ctx context.Context, primaryRoot string) 
 		b.recordProbeError(err)
 		return err
 	}
+	b.mu.Lock()
+	startWarmGen := b.warmGen
+	b.mu.Unlock()
+
 	proc, err := b.spawnAndInitProc(ctx, TurnRequest{
 		PrimaryRoot: primaryRoot,
 	})
 	if err != nil {
-		b.recordProbeError(err)
+		b.mu.Lock()
+		if b.warmGen == startWarmGen {
+			b.probeStatus = ACPProbeStatus{
+				Probed:    true,
+				Connected: false,
+				Error:     err.Error(),
+				ProbedAt:  time.Now(),
+			}
+		}
+		b.mu.Unlock()
 		return err
 	}
 
-	// Keep the warmed proc ready to be claimed by the next new session in the same root.
+	// Keep the warmed proc ready to be claimed by the next new session in the same root
+	// and publish Connected probe status ONLY if DropWarmProc/Close did not invalidate
+	// this warm generation mid-flight.
 	b.mu.Lock()
-	oldWarm := b.warmProc
-	b.warmProc = proc
-	b.probeStatus = ACPProbeStatus{
-		Probed:       true,
-		Connected:    true,
-		AgentName:    proc.agentName,
-		AgentVersion: proc.agentVersion,
-		ModelCount:   len(b.cachedModels),
-		CurrentModel: b.currentModel,
-		MCPAttached:  proc.mcpTransport != "",
-		MCPTransport: proc.mcpTransport,
-		ProbedAt:     time.Now(),
+	var toClose *acpSessionProc
+	if b.warmGen == startWarmGen {
+		if b.warmProc != proc {
+			toClose = b.warmProc
+		}
+		b.warmProc = proc
+		b.probeStatus = ACPProbeStatus{
+			Probed:       true,
+			Connected:    true,
+			AgentName:    proc.agentName,
+			AgentVersion: proc.agentVersion,
+			ModelCount:   len(b.cachedModels),
+			CurrentModel: b.currentModel,
+			MCPAttached:  proc.mcpTransport != "",
+			MCPTransport: proc.mcpTransport,
+			ProbedAt:     time.Now(),
+		}
+	} else {
+		toClose = proc
 	}
 	b.mu.Unlock()
 
-	if oldWarm != nil && oldWarm != proc {
-		oldWarm.close()
+	if toClose != nil {
+		toClose.close()
 	}
 	return nil
 }
@@ -201,9 +632,27 @@ func (b *ACPBackend) CloseSession(sessionID string) {
 	}
 }
 
+// DropWarmProc closes and discards any unused pre-warmed ACP subprocess so the
+// next new session starts fresh after external MCP configuration changes.
+// Active session subprocesses are left untouched.
+func (b *ACPBackend) DropWarmProc() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.warmGen++
+	warm := b.warmProc
+	b.warmProc = nil
+	b.mu.Unlock()
+	if warm != nil {
+		warm.close()
+	}
+}
+
 // Close terminates every active or warmed ACP subprocess owned by this backend.
 func (b *ACPBackend) Close() {
 	b.mu.Lock()
+	b.warmGen++
 	procs := b.procs
 	b.procs = nil
 	warm := b.warmProc
@@ -229,11 +678,38 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		return fmt.Errorf("%s 可执行路径为空", b.Info.Name)
 	}
 
-	proc, reusedSession, err := b.ensureSessionProc(ctx, req)
-	if err != nil {
-		b.recordProbeError(err)
-		return err
+	var (
+		proc          *acpSessionProc
+		reusedSession bool
+		opDone        chan struct{}
+		err           error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		proc, reusedSession, err = b.ensureSessionProc(ctx, req)
+		if err != nil {
+			b.recordProbeError(err)
+			return err
+		}
+		opDone, err = proc.acquireTurnOp(ctx)
+		if err == nil {
+			if !proc.client.isClosed() {
+				break
+			}
+			proc.releaseTurnOp(opDone, nil)
+			err = proc.client.closedError()
+		}
+		if ctx.Err() != nil || attempt == 1 {
+			return err
+		}
+		b.dropSessionProc(req.SessionID, proc)
 	}
+
+	turnCtx, endTurn := context.WithCancel(ctx)
+	var turn *acpTurnState
+	defer func() {
+		endTurn()
+		proc.releaseTurnOp(opDone, turn)
+	}()
 
 	if req.bindReviewSource != nil {
 		req.bindReviewSource(proc.reviewSource)
@@ -249,6 +725,7 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		CLISessionID:  proc.acpSessionID,
 		Model:         proc.currentModel,
 		SlashCommands: cmds,
+		MCPProcID:     proc.procID,
 	})
 
 	if err := b.applyTurnConfig(ctx, proc, req); err != nil {
@@ -307,11 +784,10 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 	})
 	promptBlocks = append(promptBlocks, imageBlocks...)
 
-	turnCtx, endTurn := context.WithCancel(ctx)
-	defer endTurn()
-	turn := &acpTurnState{
+	turn = &acpTurnState{
 		ctx:                turnCtx,
 		request:            req,
+		procID:             proc.procID,
 		acpSessionID:       proc.acpSessionID,
 		provider:           "ACP · " + b.Info.Name,
 		sessionID:          req.SessionID,
@@ -323,7 +799,6 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		tools:              make(map[string]*acpToolTracker),
 	}
 	proc.setActiveTurn(turn)
-	defer proc.clearActiveTurn(turn)
 
 	var promptResult struct {
 		StopReason string `json:"stopReason"`
@@ -341,9 +816,11 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 
 	if callErr != nil {
 		if ctx.Err() != nil {
-			_ = proc.client.notify("session/cancel", map[string]any{
+			cancelWriteCtx, cancelWrite := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			_ = proc.client.notifyCtx(cancelWriteCtx, "session/cancel", map[string]any{
 				"sessionId": proc.acpSessionID,
 			})
+			cancelWrite()
 			select {
 			case <-proc.client.doneCh:
 			case <-time.After(acpCancelGracePeriod):
@@ -434,8 +911,15 @@ func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*a
 
 func (b *ACPBackend) dropSessionProc(sessionID string, proc *acpSessionProc) {
 	b.mu.Lock()
-	if b.procs != nil && b.procs[sessionID] == proc {
-		delete(b.procs, sessionID)
+	if b.procs != nil {
+		if b.procs[sessionID] == proc {
+			delete(b.procs, sessionID)
+		}
+		for sid, p := range b.procs {
+			if p == proc {
+				delete(b.procs, sid)
+			}
+		}
 	}
 	b.mu.Unlock()
 	if proc != nil {
@@ -448,6 +932,7 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 		req.reviewSource = rand.Text()
 	}
 	proc := &acpSessionProc{
+		procID:           rand.Text(),
 		reviewSource:     req.reviewSource,
 		backend:          b,
 		primaryRoot:      req.PrimaryRoot,
@@ -467,7 +952,11 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 	var initRes struct {
 		ProtocolVersion   int `json:"protocolVersion"`
 		AgentCapabilities struct {
-			LoadSession bool `json:"loadSession"`
+			LoadSession     bool `json:"loadSession"`
+			MCPCapabilities *struct {
+				HTTP bool `json:"http"`
+				SSE  bool `json:"sse"`
+			} `json:"mcpCapabilities"`
 		} `json:"agentCapabilities"`
 		AgentInfo struct {
 			Name    string `json:"name"`
@@ -492,11 +981,33 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 		proc.agentName = initRes.AgentInfo.Name
 	}
 	proc.agentVersion = initRes.AgentInfo.Version
+	caps := ACPMCPCapabilities{
+		Probed:       true,
+		AgentName:    proc.agentName,
+		AgentVersion: proc.agentVersion,
+	}
+	if initRes.AgentCapabilities.MCPCapabilities != nil {
+		caps.HTTP = initRes.AgentCapabilities.MCPCapabilities.HTTP
+		caps.SSE = initRes.AgentCapabilities.MCPCapabilities.SSE
+	}
+	proc.mcpCaps = caps
+	b.mu.Lock()
+	b.mcpCaps = caps
+	b.mu.Unlock()
 
 	gwURL, gwTok := b.gatewayConfig()
 	primaryMCP, primaryKind, stdioMCP := buildACPMCPServerCandidates(b.GodeBinaryPath, req, gwURL, gwTok)
 	if b.suggestionsOnly {
 		primaryMCP, primaryKind, stdioMCP = nil, "", nil
+	}
+	if !caps.HTTP && primaryKind == "http" {
+		// Per ACP session-setup spec, HTTP MCP requires explicit mcpCapabilities.http=true
+		// (omitted mcpCapabilities defaults to stdio-only). Skip doomed HTTP and prefer stdio.
+		if len(stdioMCP) > 0 {
+			primaryMCP, primaryKind = stdioMCP, "stdio"
+		} else {
+			primaryMCP, primaryKind = nil, ""
+		}
 	}
 	if req.requireMCPAttach && len(primaryMCP) == 0 {
 		client.close()
@@ -1025,6 +1536,7 @@ func buildACPMCPServerCandidates(godeBin string, req TurnRequest, gatewayURL, in
 // --- Active Session & Turn State ---
 
 type acpSessionProc struct {
+	procID           string
 	reviewSource     string
 	requireMCPAttach bool
 	mcpRoot          string
@@ -1039,6 +1551,7 @@ type acpSessionProc struct {
 	agentVersion     string
 	canLoadSession   bool
 	resumedViaLoad   bool
+	mcpCaps          ACPMCPCapabilities
 	mcpTransport     string // actual transport attached to this session
 	lastMode         string
 	lastCollabMode   string
@@ -1047,6 +1560,8 @@ type acpSessionProc struct {
 	lastFastTier     string
 
 	mu              sync.Mutex
+	opBusy          bool
+	opDone          chan struct{}
 	activeTurn      *acpTurnState
 	pendingCommands []string
 }
@@ -1071,7 +1586,7 @@ func (p *acpSessionProc) setActiveTurn(t *acpTurnState) {
 		cmds := p.pendingCommands
 		p.pendingCommands = nil
 		p.mu.Unlock()
-		t.emit(Event{Kind: EventSessionInit, SlashCommands: cmds})
+		t.emit(Event{Kind: EventSessionInit, SlashCommands: cmds, MCPProcID: p.procID})
 		p.mu.Lock()
 	}
 	p.activeTurn = t
@@ -1082,6 +1597,67 @@ func (p *acpSessionProc) clearActiveTurn(t *acpTurnState) {
 	p.mu.Lock()
 	if p.activeTurn == t {
 		p.activeTurn = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *acpSessionProc) acquireTurnOp(ctx context.Context) (chan struct{}, error) {
+	for {
+		p.mu.Lock()
+		if !p.opBusy {
+			done := make(chan struct{})
+			p.opBusy = true
+			p.opDone = done
+			p.mu.Unlock()
+			return done, nil
+		}
+		wait := p.opDone
+		p.mu.Unlock()
+		select {
+		case <-wait:
+		case <-p.client.closeCh:
+			return nil, p.client.closedError()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (p *acpSessionProc) releaseTurnOp(done chan struct{}, t *acpTurnState) {
+	p.mu.Lock()
+	if t != nil && p.activeTurn == t {
+		p.activeTurn = nil
+	}
+	if p.opDone == done {
+		p.opBusy = false
+		p.opDone = nil
+		close(done)
+	}
+	p.mu.Unlock()
+}
+
+func (p *acpSessionProc) tryBeginMCPReload(t *acpTurnState) (chan struct{}, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.opBusy || p.activeTurn != nil {
+		return nil, false
+	}
+	done := make(chan struct{})
+	p.opBusy = true
+	p.opDone = done
+	p.activeTurn = t
+	return done, true
+}
+
+func (p *acpSessionProc) endMCPReload(t *acpTurnState, done chan struct{}) {
+	p.mu.Lock()
+	if p.activeTurn == t {
+		p.activeTurn = nil
+	}
+	if p.opDone == done {
+		p.opBusy = false
+		p.opDone = nil
+		close(done)
 	}
 	p.mu.Unlock()
 }
@@ -1142,7 +1718,7 @@ func (p *acpSessionProc) handleNotify(method string, params json.RawMessage) {
 			}
 			p.mu.Unlock()
 			if t != nil {
-				t.emit(Event{Kind: EventSessionInit, SlashCommands: cmds})
+				t.emit(Event{Kind: EventSessionInit, SlashCommands: cmds, MCPProcID: p.procID})
 			}
 		}
 		return
@@ -1191,6 +1767,7 @@ type acpToolTracker struct {
 
 type acpTurnState struct {
 	request                TurnRequest
+	procID                 string
 	acpSessionID, provider string
 	schedulePermission     SchedulePermission
 	ctx                    context.Context
@@ -1345,6 +1922,7 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 		outText := extractACPToolOutput(p.RawOutput, p.Content)
 		ev := Event{
 			Kind:              EventToolDone,
+			MCPProcID:         t.procID,
 			ToolCallID:        p.ToolCallID,
 			ToolName:          meta.CanonicalName,
 			DisplayVerb:       meta.Verb,
@@ -1407,6 +1985,7 @@ func (t *acpTurnState) finalizePendingTools() {
 			events = append(events, Event{
 				Kind:        EventToolDone,
 				toolOutcome: "interrupted",
+				MCPProcID:   t.procID,
 				ToolCallID:  id,
 				ToolName:    meta.CanonicalName,
 				DisplayVerb: meta.Verb,
@@ -1722,16 +2301,20 @@ type acpStdioClient struct {
 	onNotify    func(method string, params json.RawMessage)
 	bindRequest func() acpRequestHandler
 
-	writeMu sync.Mutex
-	mu      sync.Mutex
-	nextID  atomic.Int64
-	pending map[int64]chan acpRPCResult
-	closed  bool
-	closeCh chan struct{}
-	doneCh  chan struct{}
-	stderr  *acpBoundedBuffer
-	ctx     context.Context
-	cancel  context.CancelFunc
+	writeGate   chan struct{} // cap-1 cancellable writer serialization gate
+	writeMu     sync.Mutex
+	stdinMu     sync.Mutex
+	stdinClosed bool
+	closeOnce   sync.Once
+	mu          sync.Mutex
+	nextID      atomic.Int64
+	pending     map[int64]chan acpRPCResult
+	closed      bool
+	closeCh     chan struct{}
+	doneCh      chan struct{}
+	stderr      *acpBoundedBuffer
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 func startACPStdioClient(
@@ -1778,6 +2361,7 @@ func startACPStdioClient(
 		stdin:       stdin,
 		onNotify:    onNotify,
 		bindRequest: bindRequest,
+		writeGate:   make(chan struct{}, 1),
 		pending:     make(map[int64]chan acpRPCResult),
 		closeCh:     make(chan struct{}),
 		doneCh:      make(chan struct{}),
@@ -1791,19 +2375,57 @@ func startACPStdioClient(
 }
 
 func (c *acpStdioClient) isClosed() bool {
+	if c == nil {
+		return true
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.closed
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return true
+	}
+	c.stdinMu.Lock()
+	sClosed := c.stdinClosed
+	c.stdinMu.Unlock()
+	return sClosed
+}
+
+func (c *acpStdioClient) closeStdin() {
+	if c == nil {
+		return
+	}
+	c.stdinMu.Lock()
+	already := c.stdinClosed
+	c.stdinClosed = true
+	w := c.stdin
+	c.stdinMu.Unlock()
+	if !already && w != nil {
+		_ = w.Close()
+	}
 }
 
 func (c *acpStdioClient) call(ctx context.Context, method string, params any, out any) error {
+	_, err := c.callWithCancel(ctx, method, params, out, nil, 0)
+	return err
+}
+
+func (c *acpStdioClient) callWithCancel(ctx context.Context, method string, params any, out any, onCancel func() error, cancelGrace time.Duration) (cancelAcked bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	id := c.nextID.Add(1)
 	ch := make(chan acpRPCResult, 1)
 
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return errors.New("ACP 连接已关闭")
+		return false, errors.New("ACP 连接已关闭")
+	}
+	if c.pending == nil {
+		c.pending = make(map[int64]chan acpRPCResult)
 	}
 	c.pending[id] = ch
 	c.mu.Unlock()
@@ -1820,47 +2442,155 @@ func (c *acpStdioClient) call(ctx context.Context, method string, params any, ou
 		"method":  method,
 		"params":  params,
 	}
-	if err := c.writeJSON(req); err != nil {
-		return err
+	if err := c.writeJSONCtx(ctx, req); err != nil {
+		return false, err
 	}
 
 	select {
 	case res := <-ch:
 		if res.err != nil {
-			return res.err
+			return false, res.err
 		}
 		if out != nil && len(res.result) > 0 && string(res.result) != "null" {
 			if err := json.Unmarshal(res.result, out); err != nil {
-				return fmt.Errorf("解析 ACP %s 响应失败: %w", method, err)
+				return false, fmt.Errorf("解析 ACP %s 响应失败: %w", method, err)
 			}
 		}
-		return nil
+		return false, nil
 	case <-ctx.Done():
-		return ctx.Err()
+		var cancelErr error
+		if onCancel != nil {
+			cancelErr = onCancel()
+		}
+		if cancelErr == nil && cancelGrace > 0 && !c.isClosed() {
+			timer := time.NewTimer(cancelGrace)
+			defer timer.Stop()
+			select {
+			case <-ch:
+				return !c.isClosed(), ctx.Err()
+			case <-c.closeCh:
+				return false, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		return false, ctx.Err()
 	case <-c.closeCh:
-		return c.closedError()
+		return false, c.closedError()
 	}
 }
 
 func (c *acpStdioClient) notify(method string, params any) error {
+	return c.notifyCtx(c.ctx, method, params)
+}
+
+func (c *acpStdioClient) notifyCtx(ctx context.Context, method string, params any) error {
 	msg := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  method,
 		"params":  params,
 	}
-	return c.writeJSON(msg)
+	return c.writeJSONCtx(ctx, msg)
 }
 
 func (c *acpStdioClient) writeJSON(v any) error {
+	return c.writeJSONCtx(c.ctx, v)
+}
+
+func (c *acpStdioClient) writeJSONCtx(ctx context.Context, v any) error {
+	if c == nil {
+		return errors.New("ACP 连接已关闭")
+	}
+	if ctx == nil {
+		ctx = c.ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
+
+	if c.writeGate != nil {
+		select {
+		case c.writeGate <- struct{}{}:
+			defer func() { <-c.writeGate }()
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.closeCh:
+			return c.closedError()
+		}
+	}
+
 	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_, err = c.stdin.Write(raw)
-	return err
+	c.stdinMu.Lock()
+	closed := c.stdinClosed || c.stdin == nil
+	w := c.stdin
+	c.stdinMu.Unlock()
+	if closed {
+		c.writeMu.Unlock()
+		return c.closedError()
+	}
+	if c.closeCh != nil {
+		select {
+		case <-c.closeCh:
+			c.writeMu.Unlock()
+			return c.closedError()
+		default:
+		}
+	}
+
+	if ctx.Done() == nil {
+		_, err = w.Write(raw)
+		c.writeMu.Unlock()
+		return err
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, wErr := w.Write(raw)
+		writeDone <- wErr
+	}()
+
+	select {
+	case err = <-writeDone:
+		c.writeMu.Unlock()
+		return err
+	case <-ctx.Done():
+		// ACP adapter stdin pipe is wedged: close stdin and kill child proc group
+		// so the blocked write unblocks immediately and the broken stream is never reused.
+		c.closeStdin()
+		if c.cmd != nil {
+			killChildProcGroup(c.cmd)
+		}
+		select {
+		case <-writeDone:
+			c.writeMu.Unlock()
+		case <-time.After(20 * time.Millisecond):
+			go func() {
+				<-writeDone
+				c.writeMu.Unlock()
+			}()
+		}
+		go c.close()
+		return ctx.Err()
+	case <-c.closeCh:
+		c.closeStdin()
+		select {
+		case <-writeDone:
+			c.writeMu.Unlock()
+		case <-time.After(20 * time.Millisecond):
+			go func() {
+				<-writeDone
+				c.writeMu.Unlock()
+			}()
+		}
+		return c.closedError()
+	}
 }
 
 func (c *acpStdioClient) readLoop(r io.Reader) {
@@ -1958,8 +2688,10 @@ func (c *acpStdioClient) dispatchLine(line []byte) {
 }
 
 func (c *acpStdioClient) closedError() error {
-	if msg := strings.TrimSpace(c.stderr.String()); msg != "" {
-		return fmt.Errorf("ACP 进程已退出: %s", msg)
+	if c != nil && c.stderr != nil {
+		if msg := strings.TrimSpace(c.stderr.String()); msg != "" {
+			return fmt.Errorf("ACP 进程已退出: %s", msg)
+		}
 	}
 	return errors.New("ACP 进程已退出")
 }
@@ -1976,9 +2708,11 @@ func (c *acpStdioClient) finish(waitErr error) {
 	close(c.closeCh)
 	c.mu.Unlock()
 
-	c.cancel()
+	if c.cancel != nil {
+		c.cancel()
+	}
 	err := c.closedError()
-	if waitErr != nil && strings.TrimSpace(c.stderr.String()) == "" {
+	if waitErr != nil && (c.stderr == nil || strings.TrimSpace(c.stderr.String()) == "") {
 		err = fmt.Errorf("ACP 进程异常退出: %w", waitErr)
 	}
 	for _, ch := range pending {
@@ -1990,15 +2724,23 @@ func (c *acpStdioClient) finish(waitErr error) {
 }
 
 func (c *acpStdioClient) close() {
-	c.cancel()
-	c.writeMu.Lock()
-	_ = c.stdin.Close()
-	c.writeMu.Unlock()
-	killChildProcGroup(c.cmd)
-	select {
-	case <-c.doneCh:
-	case <-time.After(1500 * time.Millisecond):
-	}
+	c.closeOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+		// Close stdin without taking writeMu and kill child proc group so any
+		// blocked write on a full pipe unblocks immediately with zero deadlock.
+		c.closeStdin()
+		if c.cmd != nil {
+			killChildProcGroup(c.cmd)
+		}
+		if c.doneCh != nil {
+			select {
+			case <-c.doneCh:
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+	})
 }
 
 type acpBoundedBuffer struct {

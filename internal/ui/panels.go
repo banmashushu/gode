@@ -55,9 +55,16 @@ type termSession struct {
 	liveTitle          atomic.Value // string, published by the PTY reader
 	shellPath          string
 	scripted           bool
+	keepOpenOnExit     bool
 	venvName           string
 	term               *terminal.Terminal
 	err                string
+	opID               uint64
+	exited             atomic.Bool
+	exitCode           atomic.Int32
+	recordExitOnce     sync.Once
+	exitOnce           sync.Once
+	onExit             func(int)
 	appliedTheme       theme.ID
 	appliedDark        bool
 	appliedFont        string
@@ -78,9 +85,15 @@ type shellProfile struct {
 }
 
 type terminalLaunch struct {
-	shellPath string
-	script    string // Nonempty runs a single script and keeps its output visible on exit.
-	forceVenv bool
+	shellPath      string
+	script         string // Nonempty runs a single script and keeps its output visible on exit.
+	forceVenv      bool
+	argv           []string           // Direct executable + arguments passed without shell -c interpolation.
+	extraEnv       []string           // Explicit additional KEY=VALUE environment entries.
+	skipAutoVenv   bool               // Skip project venv detection, PS1 injection, and shell integration.
+	keepOpenOnExit bool               // Keep the terminal tab open after exit so users can inspect output.
+	opID           uint64             // MCP operation binding ID (0 for regular terminals).
+	onExit         func(exitCode int) // Optional UI-thread exit callback invoked at most once.
 }
 
 type detectedRunConfigsCacheEntry struct {
@@ -441,6 +454,91 @@ func (a *App) spawnTerminalSessionWithShell(name, dir, shellPath string) *termSe
 	return a.spawnTerminalSessionOpts(name, dir, terminalLaunch{shellPath: shellPath})
 }
 
+// recordExit atomically records the first terminal exit code.
+// It returns true if this call transitioned the session from running to exited.
+func (s *termSession) recordExit(code int) bool {
+	if s == nil {
+		return false
+	}
+	recorded := false
+	s.recordExitOnce.Do(func() {
+		if !s.exited.Load() {
+			s.exitCode.Store(int32(code))
+			s.exited.Store(true)
+			recorded = true
+		}
+	})
+	return recorded
+}
+
+// fireExitOnce guarantees that onExit is invoked at most once with the
+// first recorded exit code.
+func (s *termSession) fireExitOnce(code int) {
+	if s == nil {
+		return
+	}
+	s.recordExit(code)
+	finalCode := int(s.exitCode.Load())
+	s.exitOnce.Do(func() {
+		if s.onExit != nil {
+			s.onExit(finalCode)
+		}
+	})
+}
+
+func (a *App) postTerminalExitUI(fn func()) {
+	if a == nil || fn == nil || a.winClosed.Load() {
+		return
+	}
+	a.winMu.RLock()
+	hasDispatcher := a.win != nil || a.testPostUIHook != nil
+	a.winMu.RUnlock()
+	if hasDispatcher {
+		a.postUI(fn)
+		return
+	}
+	fn()
+}
+
+func buildTerminalLaunchCommand(opts terminalLaunch, defaultShell string) (resolvedShell string, cmd []string) {
+	if len(opts.argv) > 0 {
+		cmd = append([]string(nil), opts.argv...)
+		return opts.argv[0], cmd
+	}
+	resolvedShell = strings.TrimSpace(opts.shellPath)
+	if opts.script != "" {
+		// Pass the reviewed script as one argument. Pasting it as keystrokes
+		// would let a login shell reinterpret tabs, comments and newlines.
+		return resolvedShell, []string{resolvedShell, "-c", opts.script}
+	}
+	if resolvedShell == "" {
+		resolvedShell = strings.TrimSpace(defaultShell)
+	}
+	return resolveShellCommand(resolvedShell)
+}
+
+func buildTerminalLaunchEnv(opts terminalLaunch, cfg config.Settings, dir, rootDir string) (env []string, venvName string, shellIntegration bool) {
+	shellIntegration = cfg.TerminalShellIntegration && !opts.skipAutoVenv && len(opts.argv) == 0
+	if !opts.skipAutoVenv {
+		if opts.forceVenv || cfg.TerminalShellIntegration {
+			if venvDir, binDir, vLabel := detectProjectVenv(dir, rootDir); venvDir != "" {
+				env = append(env, buildVenvEnv(venvDir, binDir)...)
+				venvName = vLabel
+			}
+		}
+		if prompt := strings.TrimSpace(cfg.TerminalPrompt); prompt != "" {
+			env = append(env, "PS1="+cfg.TerminalPrompt)
+		}
+	}
+	for _, kv := range opts.extraEnv {
+		if strings.TrimSpace(kv) == "" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return env, venvName, shellIntegration
+}
+
 func (a *App) spawnTerminalSessionOpts(name, dir string, opts terminalLaunch) *termSession {
 	a.nextTermSeq++
 	id := a.nextTermSeq
@@ -452,19 +550,9 @@ func (a *App) spawnTerminalSessionOpts(name, dir string, opts terminalLaunch) *t
 		dir = rootDir
 	}
 
-	resolvedShell := strings.TrimSpace(opts.shellPath)
-	var cmd []string
-	scripted := opts.script != ""
-	if scripted {
-		// Pass the reviewed script as one argument. Pasting it as keystrokes
-		// would let a login shell reinterpret tabs, comments and newlines.
-		cmd = []string{resolvedShell, "-c", opts.script}
-	} else {
-		if resolvedShell == "" {
-			resolvedShell = strings.TrimSpace(a.cfg.DefaultShell)
-		}
-		resolvedShell, cmd = resolveShellCommand(resolvedShell)
-	}
+	resolvedShell, cmd := buildTerminalLaunchCommand(opts, a.cfg.DefaultShell)
+	scripted := len(opts.argv) == 0 && opts.script != ""
+	keepOpen := scripted || opts.keepOpenOnExit
 
 	baseName := a.defaultShellBaseName()
 	if resolvedShell != "" {
@@ -476,17 +564,7 @@ func (a *App) spawnTerminalSessionOpts(name, dir string, opts terminalLaunch) *t
 		baseName = "AI · " + baseName
 	}
 
-	var extraEnv []string
-	var venvName string
-	if opts.forceVenv || a.cfg.TerminalShellIntegration {
-		if venvDir, binDir, vLabel := detectProjectVenv(dir, rootDir); venvDir != "" {
-			extraEnv = append(extraEnv, buildVenvEnv(venvDir, binDir)...)
-			venvName = vLabel
-		}
-	}
-	if prompt := strings.TrimSpace(a.cfg.TerminalPrompt); prompt != "" {
-		extraEnv = append(extraEnv, "PS1="+a.cfg.TerminalPrompt)
-	}
+	extraEnv, venvName, shellIntegration := buildTerminalLaunchEnv(opts, a.cfg, dir, rootDir)
 
 	if name == "" {
 		if opts.forceVenv && venvName != "" {
@@ -521,7 +599,10 @@ func (a *App) spawnTerminalSessionOpts(name, dir string, opts terminalLaunch) *t
 		name:               name,
 		shellPath:          resolvedShell,
 		scripted:           scripted,
+		keepOpenOnExit:     keepOpen,
 		venvName:           venvName,
+		opID:               opts.opID,
+		onExit:             opts.onExit,
 		appliedTheme:       p.ID,
 		appliedDark:        p.Dark,
 		appliedFont:        font.Family,
@@ -535,7 +616,7 @@ func (a *App) spawnTerminalSessionOpts(name, dir string, opts terminalLaunch) *t
 		Command:          cmd,
 		Dir:              dir,
 		Env:              extraEnv,
-		ShellIntegration: a.cfg.TerminalShellIntegration,
+		ShellIntegration: shellIntegration,
 		Theme:            termTheme,
 		DarkTheme:        termTheme,
 		Font:             font,
@@ -552,25 +633,92 @@ func (a *App) spawnTerminalSessionOpts(name, dir string, opts terminalLaunch) *t
 				w.Invalidate()
 			}
 		},
-		OnExit: func(int) {
+		OnExit: func(code int) {
+			sess.recordExit(code)
 			a.postUI(func() {
-				if !scripted {
+				if !keepOpen {
 					a.closeTerminalSession(id)
-				} else if a.findTermSession(id) != nil {
+				} else if scripted && a.findTermSession(id) != nil {
 					a.scheduleGitRefreshFromWatcher()
 				}
+				sess.fireExitOnce(code)
 			})
 		},
 	})
 	if err != nil {
 		sess.err = err.Error()
+		sess.recordExit(-1)
 	} else {
 		term.SetMinimumContrast(1.25)
 		sess.term = term
 	}
 	a.termSessions = append(a.termSessions, sess)
 	a.activeTermID = id
+	if err != nil && sess.onExit != nil {
+		a.postTerminalExitUI(func() {
+			sess.fireExitOnce(-1)
+		})
+	}
 	return sess
+}
+
+func (a *App) spawnMCPAuthTerminal(title, workDir string, argv []string, extraEnv []string, opID uint64, onExit func(exitCode int)) *termSession {
+	if a == nil || len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return nil
+	}
+	a.openTerminalPanel()
+	workDir = strings.TrimSpace(workDir)
+	if workDir == "" && a.eng != nil {
+		workDir = a.activeProjectRoot()
+	}
+	return a.spawnTerminalSessionOpts(strings.TrimSpace(title), workDir, terminalLaunch{
+		argv:           argv,
+		extraEnv:       extraEnv,
+		skipAutoVenv:   true,
+		keepOpenOnExit: true,
+		opID:           opID,
+		onExit:         onExit,
+	})
+}
+
+func (a *App) cancelMCPAuthTerminal(opID uint64) bool {
+	if a == nil || opID == 0 {
+		return false
+	}
+	for i, s := range a.termSessions {
+		if s != nil && s.opID == opID && !s.exited.Load() {
+			a.closeTerminalSessionAt(i)
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) cancelAllMCPAuthTerminals() {
+	if a == nil {
+		return
+	}
+	var ids []int
+	for _, s := range a.termSessions {
+		if s != nil && s.opID != 0 && !s.exited.Load() {
+			ids = append(ids, s.id)
+		}
+	}
+	for _, id := range ids {
+		a.closeTerminalSession(id)
+	}
+}
+
+func (a *App) hasRunningMCPAuthTerminal(opID uint64) bool {
+	if a == nil || opID == 0 {
+		return false
+	}
+	for _, s := range a.termSessions {
+		if s != nil && s.opID == opID && !s.exited.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) findTermSession(id int) *termSession {
@@ -598,62 +746,107 @@ func (a *App) ensureTerminalSession() *termSession {
 
 func (a *App) closeTerminalSession(id int) {
 	for i, s := range a.termSessions {
-		if s.id == id {
-			if s.term != nil {
-				_ = s.term.Close()
-			}
-			a.termSessions = append(a.termSessions[:i], a.termSessions[i+1:]...)
-			if a.termSplitID == id {
-				a.termSplitID = 0
-				a.termSplitOpen = false
-			}
-			if a.activeTermID == id {
-				if a.termSplitOpen && a.termSplitID != 0 && a.findTermSession(a.termSplitID) != nil {
-					a.activeTermID = a.termSplitID
-					a.termSplitID = 0
-					a.termSplitOpen = false
-				} else if len(a.termSessions) > 0 {
-					a.activeTermID = a.termSessions[len(a.termSessions)-1].id
-				} else {
-					a.activeTermID = 0
-				}
-			}
-			if len(a.termSessions) < 2 {
-				a.termSplitOpen = false
-				a.termSplitID = 0
-			}
+		if s != nil && s.id == id {
+			a.closeTerminalSessionAt(i)
 			return
 		}
 	}
 }
 
+func (a *App) closeTerminalSessionAt(i int) {
+	if i < 0 || i >= len(a.termSessions) {
+		return
+	}
+	s := a.termSessions[i]
+	id := 0
+	notifyExit := false
+	if s != nil {
+		id = s.id
+		if s.opID != 0 || s.onExit != nil {
+			notifyExit = s.recordExit(-1)
+		}
+		if s.term != nil {
+			_ = s.term.Close()
+		}
+	}
+	copy(a.termSessions[i:], a.termSessions[i+1:])
+	a.termSessions[len(a.termSessions)-1] = nil
+	a.termSessions = a.termSessions[:len(a.termSessions)-1]
+	if id != 0 && a.termSplitID == id {
+		a.termSplitID = 0
+		a.termSplitOpen = false
+	}
+	if id != 0 && a.activeTermID == id {
+		if a.termSplitOpen && a.termSplitID != 0 && a.findTermSession(a.termSplitID) != nil {
+			a.activeTermID = a.termSplitID
+			a.termSplitID = 0
+			a.termSplitOpen = false
+		} else if len(a.termSessions) > 0 {
+			a.activeTermID = a.termSessions[len(a.termSessions)-1].id
+		} else {
+			a.activeTermID = 0
+		}
+	}
+	if len(a.termSessions) < 2 {
+		a.termSplitOpen = false
+		a.termSplitID = 0
+	}
+	if notifyExit {
+		s.fireExitOnce(-1)
+	}
+}
+
 func (a *App) closeOtherTerminals(keepID int) {
 	var kept []*termSession
+	var closed []*termSession
 	for _, s := range a.termSessions {
-		if s.id == keepID {
+		if s != nil && s.id == keepID {
 			kept = append(kept, s)
-		} else if s.term != nil {
-			_ = s.term.Close()
+		} else if s != nil {
+			if s.opID != 0 || s.onExit != nil {
+				if s.recordExit(-1) {
+					closed = append(closed, s)
+				}
+			}
+			if s.term != nil {
+				_ = s.term.Close()
+			}
 		}
 	}
 	a.termSessions = kept
 	a.activeTermID = keepID
 	a.termSplitOpen = false
 	a.termSplitID = 0
+	for _, s := range closed {
+		s.fireExitOnce(-1)
+	}
 }
 
 func (a *App) closeAllTerminals() {
-	for _, s := range a.termSessions {
-		if s.term != nil {
-			_ = s.term.Close()
-		}
-	}
+	sessions := a.termSessions
 	a.termSessions = nil
 	a.activeTermID = 0
 	a.termSplitOpen = false
 	a.termSplitID = 0
 	a.termSearchOpen = false
 	a.termSearchQuery = ""
+	var notify []*termSession
+	for _, s := range sessions {
+		if s == nil {
+			continue
+		}
+		if s.opID != 0 || s.onExit != nil {
+			if s.recordExit(-1) {
+				notify = append(notify, s)
+			}
+		}
+		if s.term != nil {
+			_ = s.term.Close()
+		}
+	}
+	for _, s := range notify {
+		s.fireExitOnce(-1)
+	}
 }
 
 func (a *App) toggleTerminalSplit() {
@@ -873,7 +1066,7 @@ func (a *App) resolveSplitSessions() (primary, secondary *termSession, isSplit b
 // A completed script keeps its output instead of returning to a prompt. Keep
 // its close button available even when it's the only terminal.
 func (a *App) showTerminalSessionStrip(primary *termSession, split bool) bool {
-	return len(a.termSessions) > 1 || split || primary != nil && primary.scripted
+	return len(a.termSessions) > 1 || split || primary != nil && (primary.scripted || primary.keepOpenOnExit)
 }
 
 func (a *App) terminalIslandView(c *ui.Context, p theme.Palette, diags []engineDiagnostic, dbg *dap.Snapshot) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 )
 
 func (r TurnRequest) claudeInteractivePermissions() bool {
@@ -97,6 +98,8 @@ func (p *claudePermissions) control(line string) bool {
 	return valid
 }
 
+const claudePermissionReplyTimeout = 5 * time.Second
+
 func (p *claudePermissions) reply(proc *claudeSessionProc, answer claudePermissionAnswer) error {
 	cancel := p.requests[answer.id]
 	if cancel == nil || p.ctx.Err() != nil {
@@ -105,7 +108,13 @@ func (p *claudePermissions) reply(proc *claudeSessionProc, answer claudePermissi
 	p.requests[answer.id] = nil
 	p.denied = p.denied || answer.denied
 	cancel()
-	if err := proc.writeLine(answer.line); err != nil {
+	writeCtx := p.ctx
+	if writeCtx == nil {
+		writeCtx = context.Background()
+	}
+	writeCtx, writeCancel := context.WithTimeout(writeCtx, claudePermissionReplyTimeout)
+	defer writeCancel()
+	if err := proc.writeLineCtx(writeCtx, answer.line); err != nil {
 		return fmt.Errorf("Claude Code permission response: %w", err)
 	}
 	return nil

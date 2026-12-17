@@ -244,6 +244,7 @@ func BuiltinSlashCommands() []SlashCommand {
 		{Name: "effort", Category: "控制", ArgsHint: "[default|minimal|low|medium|high|xhigh|max]", Description: "调整模型思考强度", Source: "builtin"},
 		{Name: "fast", Category: "控制", ArgsHint: "[on|off]", Description: "开启/关闭 Fast 低延迟加速模式", Source: "builtin"},
 		{Name: "permission", Aliases: []string{"perm", "mode"}, Category: "控制", ArgsHint: "[review|auto|bypass|dontAsk]", Description: "切换权限策略（缓冲审阅 / 自动放行 / 跳过确认 / 不询问）", Source: "builtin"},
+		{Name: "mcp", Category: "控制", ArgsHint: "[status|auth <名称>|reconnect [名称]|settings]", Description: "查看、授权、重连或打开 MCP 设置", Source: "builtin"},
 		{Name: "agent", Category: "模式", Description: "切换到 Agent 编码模式（读写缓冲区、LSP、测试、调试）", Source: "builtin"},
 		{Name: "delegate", Category: "任务", ArgsHint: "<子任务>", Description: "指定子代理任务，由主 Agent 验证和汇总", Source: "builtin", SendAsPrompt: true},
 		{Name: "plan", Category: "模式", ArgsHint: "[任务]", Description: "切换到 Plan 只读规划模式，或直接针对任务制定方案", Source: "builtin", SendAsPrompt: true},
@@ -543,6 +544,26 @@ func ParseSlashInput(input string) (string, string, bool) {
 		return strings.ToLower(rest), "", true
 	}
 	return strings.ToLower(rest[:idx]), strings.TrimSpace(rest[idx+1:]), true
+}
+
+// ParseMCPSubcommand parses the arguments following `/mcp` into a lowercased
+// subcommand and a target server name, preserving exact case and internal
+// whitespace of targetName (stripping only outer whitespace or matching quotes).
+func ParseMCPSubcommand(args string) (sub string, targetName string) {
+	trimmed := strings.TrimSpace(args)
+	if trimmed == "" {
+		return "", ""
+	}
+	idx := strings.IndexAny(trimmed, " \t\n\r")
+	if idx < 0 {
+		return strings.ToLower(trimmed), ""
+	}
+	sub = strings.ToLower(trimmed[:idx])
+	rest := strings.TrimSpace(trimmed[idx+1:])
+	if len(rest) >= 2 && ((rest[0] == '"' && rest[len(rest)-1] == '"') || (rest[0] == '\'' && rest[len(rest)-1] == '\'')) {
+		rest = rest[1 : len(rest)-1]
+	}
+	return sub, rest
 }
 
 // FilterSlashCommands filters commands by prefix/substring match against query (without '/').

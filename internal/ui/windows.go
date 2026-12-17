@@ -473,6 +473,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		a.stopAllTimers()
 		a.saveSession()
 		a.markWindowClosed()
+		a.cancelAllMCPAuthOps()
 		a.releaseFileEditors("")
 		a.cancelDevelopment()
 		terms := a.detachAllTerminals()
