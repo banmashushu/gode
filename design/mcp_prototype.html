@@ -1,0 +1,3557 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Gode IDE — 外部 MCP 管理、OAuth 恢复与多客户端分发原型 (v3)</title>
+<style>
+  :root {
+    --island-margin: 6px;
+    --island-gap: 6px;
+    --radius-island: 10px;
+    --radius-card: 12px;
+    --radius-row: 6px;
+    --sidebar-w: 380px;
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --code-font: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace;
+    --ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Inter", sans-serif;
+  }
+
+  :root[data-theme="dark"] {
+    --frame: #101114; --card: #181a1e; --popup: #212328; --group: #1e2026;
+    --border: #262932; --popup-border: rgba(255,255,255,0.11);
+    --text: #dfe1e5; --muted: #8c9098; --dim: #5f636b;
+    --accent: #548af7; --accent-fill: #3574f0; --on-accent: #ffffff;
+    --hover: rgba(255,255,255,0.055); --selected: rgba(84,138,247,0.18); --current-file: rgba(255,255,255,0.065);
+    --error: #f75464; --error-bg: rgba(247,84,100,0.12); --error-bd: rgba(247,84,100,0.34);
+    --warning: #f2c55c; --warning-bg: rgba(242,197,92,0.11); --warning-bd: rgba(242,197,92,0.34);
+    --success: #73bd79; --success-bg: rgba(115,189,121,0.13); --success-bd: rgba(115,189,121,0.34);
+    --violet: #b78bfa; --violet-bg: rgba(183,139,250,0.14); --violet-bd: rgba(183,139,250,0.34);
+    --shadow: 0 20px 52px rgba(0,0,0,0.58); --scrim: rgba(0,0,0,0.56);
+    --syn-kw: #cf8e6d; --syn-type: #c77dbb; --syn-str: #6aab73; --syn-fn: #56a8f5; --syn-cmt: #7a7e85;
+  }
+  :root[data-theme="light"] {
+    --frame: #ebecf0; --card: #ffffff; --popup: #ffffff; --group: #f4f5f8;
+    --border: #e2e4ea; --popup-border: rgba(0,0,0,0.11);
+    --text: #1e1f22; --muted: #6c707e; --dim: #9aa0b0;
+    --accent: #3574f0; --accent-fill: #3574f0; --on-accent: #ffffff;
+    --hover: rgba(0,0,0,0.045); --selected: rgba(53,116,240,0.13); --current-file: rgba(0,0,0,0.055);
+    --error: #d93f4c; --error-bg: rgba(217,63,76,0.10); --error-bd: rgba(217,63,76,0.30);
+    --warning: #a86800; --warning-bg: rgba(194,125,4,0.10); --warning-bd: rgba(194,125,4,0.32);
+    --success: #2a7c34; --success-bg: rgba(62,143,72,0.11); --success-bd: rgba(62,143,72,0.30);
+    --violet: #7c3aed; --violet-bg: rgba(124,58,237,0.10); --violet-bd: rgba(124,58,237,0.28);
+    --shadow: 0 20px 48px rgba(15,23,42,0.16); --scrim: rgba(15,23,42,0.26);
+    --syn-kw: #0033b3; --syn-type: #871094; --syn-str: #057414; --syn-fn: #00627a; --syn-cmt: #767676;
+  }
+  :root[data-theme="ember"] {
+    --frame: #2c2e30; --card: #252627; --popup: #36393b; --group: #2f3133;
+    --border: #404346; --popup-border: rgba(255,255,255,0.12);
+    --text: #c7c9ce; --muted: #8e9299; --dim: #696d73;
+    --accent: #589df6; --accent-fill: #3668b0; --on-accent: #ffffff;
+    --hover: rgba(255,255,255,0.06); --selected: rgba(88,157,246,0.22); --current-file: rgba(255,255,255,0.07);
+    --error: #ff6b68; --error-bg: rgba(255,107,104,0.14); --error-bd: rgba(255,107,104,0.36);
+    --warning: #e0c35c; --warning-bg: rgba(224,195,92,0.13); --warning-bd: rgba(224,195,92,0.35);
+    --success: #6aab73; --success-bg: rgba(106,171,115,0.14); --success-bd: rgba(106,171,115,0.34);
+    --violet: #c099ff; --violet-bg: rgba(192,153,255,0.14); --violet-bd: rgba(192,153,255,0.34);
+    --shadow: 0 20px 52px rgba(0,0,0,0.52); --scrim: rgba(0,0,0,0.50);
+    --syn-kw: #cc7832; --syn-type: #9876aa; --syn-str: #6a8759; --syn-fn: #ffc66d; --syn-cmt: #808080;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: var(--frame); color: var(--text); font-family: var(--ui-font); font-size: 13px; -webkit-font-smoothing: antialiased; }
+  button, input, select, textarea { font-family: inherit; color: inherit; }
+  button { cursor: pointer; border: none; background: transparent; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  code { font-family: var(--code-font); }
+
+  /* Demo Strip */
+  .demo-bar {
+    min-height: 40px; padding: 5px 10px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    background: var(--card); border-bottom: 1px solid var(--border); font-size: 11.5px;
+  }
+  .demo-brand { font-weight: 600; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .demo-badge { font-size: 10px; padding: 2px 6px; border-radius: 99px; background: var(--success-bg); color: var(--success); border: 1px solid var(--success-bd); font-weight: 600; }
+  .demo-sep { width: 1px; height: 15px; background: var(--border); }
+  .seg { display: inline-flex; background: var(--group); border: 1px solid var(--border); border-radius: 7px; padding: 2px; gap: 2px; }
+  .seg button { padding: 2.5px 7px; border-radius: 5px; font-size: 11px; color: var(--muted); transition: all 130ms var(--ease-out); white-space: nowrap; }
+  .seg button:hover:not(:disabled) { color: var(--text); }
+  .seg button.active { background: var(--accent-fill); color: var(--on-accent); font-weight: 500; }
+  .pill-btn {
+    height: 25px; padding: 0 9px; border-radius: var(--radius-row); font-size: 11.3px;
+    display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    background: var(--hover); border: 1px solid var(--border); color: var(--text);
+    transition: background 130ms, border-color 130ms;
+  }
+  .pill-btn:hover:not(:disabled) { background: var(--current-file); }
+  .pill-btn.primary { background: var(--accent-fill); border-color: transparent; color: var(--on-accent); font-weight: 500; }
+  .pill-btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  .pill-btn.warn { background: var(--warning-bg); border-color: var(--warning-bd); color: var(--warning); font-weight: 500; }
+  .pill-btn.danger { background: var(--error-bg); border-color: var(--error-bd); color: var(--error); }
+  .pill-btn.ok { background: var(--success-bg); border-color: var(--success-bd); color: var(--success); }
+  .pill-btn.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .pill-btn.ghost:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+  .pill-btn.sm { height: 22px; padding: 0 7px; font-size: 11px; }
+  .spacer { flex: 1; }
+
+  /* IDE Shell */
+  .ide-shell {
+    height: calc(100vh - 41px);
+    padding: var(--island-margin);
+    display: grid;
+    grid-template-columns: 188px 1fr var(--sidebar-w);
+    gap: var(--island-gap);
+    transition: grid-template-columns 180ms var(--ease-out);
+  }
+  .island {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-island);
+    display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; position: relative;
+  }
+
+  .island-head {
+    height: 35px; padding: 0 10px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 6px; flex-shrink: 0; font-size: 12px; font-weight: 600;
+  }
+  .traffic { display: flex; gap: 5px; margin-right: 4px; }
+  .traffic i { width: 9.5px; height: 9.5px; border-radius: 50%; display: block; opacity: .78; }
+  .tree-body { padding: 8px 6px; font-size: 11.8px; color: var(--muted); overflow: auto; flex: 1; }
+  .tree-row { height: 23px; padding: 0 8px; border-radius: var(--radius-row); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tree-row.active { background: var(--selected); color: var(--text); }
+  .tree-row .go { color: var(--accent); font-family: var(--code-font); font-size: 9.5px; font-weight: 700; }
+
+  .center-col { display: flex; flex-direction: column; gap: var(--island-gap); min-width: 0; min-height: 0; }
+  .editor-island { flex: 1; }
+  .tab-strip { height: 35px; padding: 0 8px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 6px; flex-shrink: 0; overflow: hidden; }
+  .tab-pill { height: 23px; padding: 0 9px; border-radius: 6px; font-size: 11.8px; display: inline-flex; align-items: center; gap: 5px; background: var(--selected); color: var(--text); flex-shrink: 0; }
+  .code-view { flex: 1; padding: 12px 16px; overflow: auto; font-family: var(--code-font); font-size: 11.6px; line-height: 1.72; color: var(--text); }
+  .code-line { display: flex; gap: 14px; white-space: pre; }
+  .ln { width: 24px; text-align: right; color: var(--dim); user-select: none; flex-shrink: 0; }
+  .kw { color: var(--syn-kw); } .fn { color: var(--syn-fn); } .str { color: var(--syn-str); } .cmt { color: var(--syn-cmt); } .ty { color: var(--syn-type); }
+
+  /* Built-in Terminal Dock (Multi-Tab, Per-Op Isolated) */
+  .terminal-island { height: 215px; flex-shrink: 0; display: none; }
+  .terminal-island.open { display: flex; }
+  .term-tabs { display: flex; align-items: center; gap: 4px; overflow-x: auto; min-width: 0; flex: 1; }
+  .term-tab {
+    height: 22px; padding: 0 8px; border-radius: 5px; font-size: 11px; white-space: nowrap;
+    background: var(--group); border: 1px solid var(--border); color: var(--muted); display: inline-flex; align-items: center; gap: 4px;
+  }
+  .term-tab.active { background: var(--selected); border-color: var(--accent); color: var(--accent); font-weight: 500; }
+  .term-out {
+    flex: 1; padding: 9px 12px; overflow: auto; font-family: var(--code-font); font-size: 11.4px; line-height: 1.58;
+    background: var(--frame); color: var(--text); white-space: pre-wrap;
+  }
+
+  /* Right AI Sidebar */
+  .ai-head {
+    height: 36px; padding: 0 8px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 4px; flex-shrink: 0; min-width: 0;
+  }
+  .head-chip {
+    height: 24px; padding: 0 6px; border-radius: 6px; font-size: 11.5px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px; color: var(--text); min-width: 0;
+  }
+  .head-chip span.trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .head-chip:hover { background: var(--hover); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+  .dot.ok { background: var(--success); }
+  .dot.warn { background: var(--warning); }
+  .dot.err { background: var(--error); }
+  .dot.off { background: var(--dim); }
+  .dot.unknown { background: var(--accent); }
+  .icon-btn {
+    width: 24px; height: 24px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: 12.5px; flex-shrink: 0;
+  }
+  .icon-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+
+  .chat-scroll { flex: 1; overflow-y: auto; padding: 10px 10px 14px; display: flex; flex-direction: column; gap: 9px; min-height: 0; }
+  .msg-user {
+    align-self: flex-end; max-width: 90%; background: var(--group); border: 1px solid var(--border);
+    border-radius: 10px; padding: 8px 11px; line-height: 1.5; font-size: 12.4px; word-break: break-word;
+  }
+  .tool-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; border-radius: 7px; max-width: 100%;
+    background: var(--group); border: 1px solid var(--border); font-size: 11.4px; color: var(--muted); width: fit-content;
+  }
+  .msg-asst { line-height: 1.6; color: var(--text); font-size: 12.4px; display: flex; flex-direction: column; gap: 6px; word-break: break-word; }
+  .msg-asst code { font-size: 11px; background: var(--group); padding: 1px 5px; border-radius: 4px; border: 1px solid var(--border); }
+
+  /* Sticky Cards Stack — ZERO Overflow Clipping at 300px! */
+  .sticky-stack {
+    padding: 0 8px 6px; flex-shrink: 0; display: flex; flex-direction: column; gap: 6px;
+    max-height: 46%; overflow-y: auto;
+  }
+  .recovery-card {
+    border-radius: 9px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
+    background: var(--warning-bg); border: 1px solid var(--warning-bd); position: relative;
+    animation: popIn 150ms var(--ease-out); min-width: 0;
+  }
+  .recovery-card.err-card { background: var(--error-bg); border-color: var(--error-bd); }
+  .recovery-card.approval-card { background: var(--violet-bg); border-color: var(--violet-bd); }
+  .recovery-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+  .recovery-title {
+    font-weight: 600; font-size: 11.8px; color: var(--warning);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0;
+  }
+  .recovery-card.err-card .recovery-title { color: var(--error); }
+  .recovery-card.approval-card .recovery-title { color: var(--violet); }
+  .recovery-desc { font-size: 11.1px; color: var(--muted); line-height: 1.46; word-break: break-word; }
+  .recovery-actions { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+
+  /* P2-1 FIX: Inline collapsible secondary action tray inside card — NEVER clips at 300px! */
+  .overflow-tray {
+    width: 100%; margin-top: 2px; padding: 5px; border-radius: 7px;
+    background: var(--popup); border: 1px solid var(--popup-border);
+    display: none; flex-direction: column; gap: 3px;
+  }
+  .overflow-tray.open { display: flex; }
+  .overflow-tray button {
+    width: 100%; text-align: left; padding: 5px 8px; border-radius: 5px; font-size: 11.2px;
+    color: var(--text); white-space: normal; word-break: break-word;
+  }
+  .overflow-tray button:hover:not(:disabled) { background: var(--hover); }
+
+  /* Unified narrow breakpoint: < 340px (matches design doc Section 5) */
+  #aiSidebar.narrow .hide-narrow { display: none !important; }
+  #aiSidebar:not(.narrow) .show-narrow-only { display: none !important; }
+  #aiSidebar.narrow .composer-bar { gap: 3px; }
+  #aiSidebar.narrow .mcp-status-pill { padding: 0 6px; font-size: 10.6px; }
+
+  /* Composer */
+  .composer-wrap { padding: 0 8px 8px; flex-shrink: 0; position: relative; }
+  .composer {
+    background: var(--group); border: 1px solid var(--border); border-radius: 10px;
+    padding: 7px 9px; display: flex; flex-direction: column; gap: 7px; transition: border-color 140ms;
+  }
+  .composer:focus-within { border-color: var(--accent); }
+  .composer textarea {
+    width: 100%; height: 40px; resize: none; border: none; outline: none; background: transparent;
+    color: var(--text); font-size: 12.3px; line-height: 1.48;
+  }
+  .composer textarea::placeholder { color: var(--dim); }
+  .composer-bar { display: flex; align-items: center; gap: 5px; min-width: 0; }
+  .mcp-status-pill {
+    height: 23px; padding: 0 7px; border-radius: 6px; font-size: 10.9px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border);
+    background: var(--hover); color: var(--muted); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  }
+  .mcp-status-pill:hover { color: var(--text); background: var(--current-file); }
+  .mcp-status-pill.needs-auth { background: var(--warning-bg); border-color: var(--warning-bd); color: var(--warning); }
+  .mcp-status-pill.open { border-color: var(--accent); background: var(--selected); color: var(--accent); }
+  .send-btn {
+    width: 25px; height: 25px; border-radius: 7px; background: var(--accent-fill); color: var(--on-accent);
+    display: inline-flex; align-items: center; justify-content: center; font-size: 12.5px; flex-shrink: 0;
+  }
+
+  /* Floating Popovers */
+  .popover {
+    position: absolute; left: 8px; right: 8px; bottom: 96px; z-index: 35;
+    background: var(--popup); border: 1px solid var(--popup-border); border-radius: var(--radius-card);
+    box-shadow: var(--shadow); display: none; flex-direction: column; overflow: hidden;
+    animation: popIn 150ms var(--ease-out);
+  }
+  .popover.open { display: flex; }
+  @keyframes popIn { from { opacity: 0; transform: translateY(5px) scale(0.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+  .pop-head {
+    padding: 8px 10px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  }
+  .pop-title { font-weight: 600; font-size: 12.4px; }
+  .pop-badge { font-size: 10.3px; padding: 2px 6px; border-radius: 99px; background: var(--selected); color: var(--accent); font-weight: 500; }
+  .pop-notice {
+    padding: 6px 10px; background: var(--group); border-bottom: 1px solid var(--border);
+    font-size: 10.9px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  }
+  .pop-list { max-height: 310px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+  .mcp-row {
+    padding: 7px 8px; border-radius: 8px; border: 1px solid transparent;
+    display: flex; flex-direction: column; gap: 5px; transition: background 120ms;
+  }
+  .mcp-row:hover { background: var(--hover); }
+  .mcp-row.warn-row { background: var(--warning-bg); border-color: var(--warning-bd); }
+  .mcp-row.err-row { background: var(--error-bg); border-color: var(--error-bd); }
+  .mcp-row-main { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .mcp-meta { flex: 1; min-width: 0; cursor: pointer; }
+  .mcp-name { font-weight: 600; font-size: 11.9px; display: flex; align-items: center; gap: 5px; min-width: 0; }
+  .mcp-name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mcp-sub { font-size: 10.7px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mcp-tools-drawer {
+    padding: 6px 8px; border-radius: 6px; background: var(--group); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 5px; font-size: 10.7px; color: var(--muted); word-break: break-word;
+  }
+  .tool-tags { display: flex; flex-wrap: wrap; gap: 4px; font-family: var(--code-font); font-size: 10.2px; }
+  .tool-tag { padding: 1px 5px; border-radius: 4px; background: var(--card); border: 1px solid var(--border); }
+  .pop-foot {
+    padding: 7px 10px; border-top: 1px solid var(--border); background: var(--group);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10.6px; color: var(--muted);
+  }
+  .pop-link { color: var(--accent); font-weight: 500; white-space: nowrap; }
+  .pop-link:hover { text-decoration: underline; }
+
+  .slash-item {
+    padding: 6px 9px; border-radius: 7px; display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; cursor: pointer;
+  }
+  .slash-item:hover, .slash-item.active { background: var(--selected); }
+  .slash-cmd { font-family: var(--code-font); font-weight: 600; font-size: 11.3px; color: var(--accent); white-space: nowrap; }
+  .slash-desc { font-size: 10.8px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Tags & Switch */
+  .tag {
+    display: inline-flex; align-items: center; gap: 4px; min-height: 19px; padding: 1px 6px; border-radius: 5px;
+    font-size: 10.4px; font-weight: 500; background: var(--hover); border: 1px solid var(--border); color: var(--muted); white-space: nowrap;
+  }
+  .tag.blue { background: var(--selected); border-color: transparent; color: var(--accent); }
+  .tag.ok { background: var(--success-bg); border-color: var(--success-bd); color: var(--success); }
+  .tag.warn { background: var(--warning-bg); border-color: var(--warning-bd); color: var(--warning); }
+  .tag.err { background: var(--error-bg); border-color: var(--error-bd); color: var(--error); }
+  .tag.violet { background: var(--violet-bg); border-color: var(--violet-bd); color: var(--violet); }
+  .switch {
+    width: 28px; height: 16px; border-radius: 99px; background: var(--border); position: relative;
+    transition: background 140ms; flex-shrink: 0;
+  }
+  .switch::after {
+    content: ""; position: absolute; width: 12px; height: 12px; border-radius: 50%; background: #fff;
+    top: 2px; left: 2px; transition: transform 140ms var(--ease-out);
+  }
+  .switch.on { background: var(--success); }
+  .switch.on::after { transform: translateX(12px); }
+
+  /* Settings Modal */
+  .modal-scrim {
+    position: fixed; inset: 0; z-index: 60; background: var(--scrim);
+    display: none; align-items: center; justify-content: center; backdrop-filter: blur(4px);
+  }
+  .modal-scrim.open { display: flex; }
+  .settings-modal {
+    width: min(1100px, 95vw); height: min(750px, 91vh);
+    background: var(--card); border: 1px solid var(--popup-border); border-radius: 14px;
+    box-shadow: var(--shadow); display: grid; grid-template-columns: 172px 1fr; overflow: hidden;
+    animation: popIn 170ms var(--ease-out);
+  }
+  .set-nav {
+    background: var(--group); border-right: 1px solid var(--border); padding: 12px 10px;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .set-search { height: 27px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--border); background: var(--card); font-size: 11.5px; margin-bottom: 8px; outline: none; }
+  .set-nav-item { height: 28px; padding: 0 9px; border-radius: 7px; display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); text-align: left; }
+  .set-nav-item.active { background: var(--selected); color: var(--accent); font-weight: 600; }
+  .set-main { display: flex; flex-direction: column; min-height: 0; min-width: 0; position: relative; }
+  .set-head { height: 44px; padding: 0 16px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; flex-shrink: 0; gap: 10px; }
+  .set-body { flex: 1; overflow-y: auto; padding: 14px 16px 26px; display: flex; flex-direction: column; gap: 13px; }
+  .set-card {
+    background: var(--group); border: 1px solid var(--border); border-radius: 11px;
+    padding: 13px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .set-card-title { font-weight: 600; font-size: 12.8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .sub-hint { font-size: 11.2px; color: var(--muted); line-height: 1.5; }
+  .banner-info {
+    padding: 8px 11px; border-radius: 8px; background: var(--selected); border: 1px solid rgba(84,138,247,0.28);
+    font-size: 11.3px; color: var(--text); line-height: 1.5; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .scenario-strip {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 8px 10px;
+    background: var(--card); border: 1px dashed var(--border); border-radius: 8px;
+  }
+
+  /* Managed Server Matrix Card */
+  .srv-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 9px;
+    padding: 11px 12px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .srv-card-top { display: flex; align-items: flex-start; gap: 10px; justify-content: space-between; }
+  .srv-endpoint { font-family: var(--code-font); font-size: 10.9px; color: var(--muted); margin-top: 3px; word-break: break-all; }
+  .matrix-row {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 7px; border-top: 1px solid var(--border);
+  }
+  .target-chip {
+    display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 7px;
+    border: 1px solid var(--border); background: var(--group); font-size: 10.9px; transition: all 120ms;
+  }
+  .target-chip.synced { border-color: var(--success-bd); background: var(--success-bg); color: var(--success); }
+  .target-chip.pending-add { border-color: var(--accent); background: var(--selected); color: var(--accent); }
+  .target-chip.pending-rm { border-color: var(--error-bd); background: var(--error-bg); color: var(--error); }
+  .target-chip.drift { border-color: var(--warning-bd); background: var(--warning-bg); color: var(--warning); }
+  .target-chip.unsupported { opacity: 0.52; cursor: not-allowed; }
+  .target-chip .rm-x { margin-left: 2px; padding: 0 3px; border-radius: 3px; font-size: 10px; color: var(--muted); }
+  .target-chip .rm-x:hover { background: var(--error-bg); color: var(--error); }
+
+  /* Tables */
+  .disc-table { width: 100%; border-collapse: collapse; font-size: 11.4px; }
+  .disc-table th { text-align: left; padding: 7px 8px; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); font-size: 10.9px; }
+  .disc-table td { padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .disc-table tr:last-child td { border-bottom: none; }
+  .disc-table tr.shadowed { opacity: 0.65; }
+
+  /* Form */
+  .form-card {
+    background: var(--card); border: 1px solid var(--accent); border-radius: 9px;
+    padding: 13px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 10.9px; font-weight: 600; color: var(--muted); display: flex; align-items: center; justify-content: space-between; }
+  .field input, .field textarea {
+    padding: 6px 9px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--group); font-size: 11.6px; outline: none; font-family: var(--code-font);
+  }
+  .field input:focus, .field textarea:focus { border-color: var(--accent); }
+  .form-err { font-size: 11.2px; color: var(--error); background: var(--error-bg); border: 1px solid var(--error-bd); padding: 6px 9px; border-radius: 6px; }
+
+  /* Modals */
+  .diff-modal {
+    width: min(940px, 94vw); max-height: 88vh; background: var(--card); border: 1px solid var(--popup-border);
+    border-radius: 13px; box-shadow: var(--shadow); display: flex; flex-direction: column; overflow: hidden;
+    animation: popIn 160ms var(--ease-out);
+  }
+  .diff-body { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+  .diff-code {
+    margin-top: 6px; padding: 8px 10px; border-radius: 7px; background: var(--frame); border: 1px solid var(--border);
+    font-family: var(--code-font); font-size: 10.9px; line-height: 1.55; white-space: pre-wrap; word-break: break-all;
+  }
+  .diff-add { color: var(--success); }
+  .diff-del { color: var(--error); }
+  .diff-foot {
+    padding: 11px 16px; border-top: 1px solid var(--border); background: var(--group);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+
+  .confirm-modal {
+    width: min(600px, 92vw); background: var(--card); border: 1px solid var(--warning-bd);
+    border-radius: 12px; box-shadow: var(--shadow); overflow: hidden; display: flex; flex-direction: column;
+  }
+
+  .pending-bar {
+    padding: 10px 16px; border-top: 1px solid var(--border); background: var(--popup);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0; flex-wrap: wrap;
+  }
+
+  /* Toast */
+  .toast-stack { position: fixed; right: 14px; bottom: 14px; z-index: 95; display: flex; flex-direction: column; gap: 7px; pointer-events: none; }
+  .toast {
+    min-width: 260px; max-width: 400px; padding: 9px 12px; border-radius: 9px; pointer-events: auto;
+    background: var(--popup); border: 1px solid var(--popup-border); box-shadow: var(--shadow);
+    display: flex; align-items: flex-start; gap: 8px; font-size: 11.6px; line-height: 1.48; animation: popIn 150ms var(--ease-out);
+  }
+  .toast.ok { border-color: var(--success-bd); }
+  .toast.warn { border-color: var(--warning-bd); }
+  .toast.err { border-color: var(--error-bd); }
+  .spin { display: inline-block; animation: spin 900ms linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+
+<!-- Interactive Demo Bar -->
+<div class="demo-bar">
+  <div class="demo-brand">
+    <span>✦ Gode IDE · MCP 原型</span>
+    <span class="demo-badge">v3 · 6 P0 全关闭</span>
+  </div>
+  <div class="demo-sep"></div>
+  <div class="seg" id="backendSeg" title="切换当前会话 AI 后端">
+    <button class="active" data-backend="claude">Claude CLI</button>
+    <button data-backend="codex">Codex (ACP)</button>
+    <button data-backend="direct">直连 API</button>
+  </div>
+  <div class="seg" id="sessionSeg" title="验证多会话同项目停用广播与隔离">
+    <button class="active" data-sess="sess_1">会话 1</button>
+    <button data-sess="sess_2">会话 2</button>
+  </div>
+  <div class="seg" id="widthSeg" title="验证真实侧栏窄屏断点 (< 340px)">
+    <button data-width="300">300px</button>
+    <button data-width="335">335px</button>
+    <button data-width="340">340px</button>
+    <button class="active" data-width="380">380px</button>
+    <button data-width="456">456px</button>
+  </div>
+  <div class="seg" id="themeSeg">
+    <button class="active" data-theme="dark">夜航</button>
+    <button data-theme="light">晨光</button>
+    <button data-theme="ember">Ember</button>
+  </div>
+  <div class="spacer"></div>
+  <button class="pill-btn warn" id="btnMultiAlert">模拟多异常</button>
+  <button class="pill-btn" id="btnToggleApproval">审批卡</button>
+  <button class="pill-btn" id="btnToggleMcpPop">/mcp</button>
+  <button class="pill-btn primary" id="btnOpenSettings">设置 › AI 与 MCP</button>
+</div>
+
+<!-- IDE Workspace -->
+<div class="ide-shell">
+  <!-- Left Tree -->
+  <div class="island">
+    <div class="island-head">
+      <span class="traffic"><i style="background:#ff5f56"></i><i style="background:#ffbd2e"></i><i style="background:#27c93f"></i></span>
+      <span>gode</span>
+    </div>
+    <div class="tree-body">
+      <div class="tree-row">▾ internal/mcpconfig</div>
+      <div class="tree-row active" style="padding-left:16px"><span class="go">GO</span> safe_patch.go</div>
+      <div class="tree-row" style="padding-left:16px"><span class="go">GO</span> credentials.go</div>
+      <div class="tree-row" style="padding-left:16px"><span class="go">GO</span> preview_plan.go</div>
+      <div class="tree-row" style="padding-left:16px"><span class="go">GO</span> rollback.go</div>
+      <div class="tree-row">▾ internal/ai</div>
+      <div class="tree-row" style="padding-left:16px"><span class="go">GO</span> claude_cli.go</div>
+      <div class="tree-row" style="padding-left:16px"><span class="go">GO</span> acp_backend.go</div>
+      <div class="tree-row" style="padding-left:16px"><span class="go">GO</span> mcp_control.go</div>
+      <div class="tree-row">▾ internal/ui</div>
+      <div class="tree-row" style="padding-left:16px"><span class="go">GO</span> ai_mcp_popover.go</div>
+      <div class="tree-row" style="padding-left:16px"><span class="go">GO</span> settings_dialog.go</div>
+    </div>
+  </div>
+
+  <!-- Center Editor + Multi-Tab Terminal -->
+  <div class="center-col">
+    <div class="island editor-island">
+      <div class="tab-strip">
+        <div class="tab-pill"><span style="color:var(--accent);font-family:var(--code-font);font-size:10px;font-weight:700">GO</span> preview_plan.go</div>
+        <span style="font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">v3 已关闭全部 6 项 P0 + 7 项 P1 + 3 项 P2（物理节点锚定 / 冻结预览 / 白名单脱敏 / 按批文件条件回滚 / 提升二次确认 / 300px 内联托盘）</span>
+      </div>
+      <div class="code-view">
+        <div class="code-line"><span class="ln">1</span><span class="cmt">// v3 关键不变量（对应 MCP_MANAGEMENT_REVIEW_V2.md 6 项 P0）：</span></div>
+        <div class="code-line"><span class="ln">2</span><span class="cmt">// P0-1: OpBinding = (opSeq, clientEnv, projectRoot, nodeKey, cfgRev, credRev, sessionID, procInstanceID)</span></div>
+        <div class="code-line"><span class="ln">3</span><span class="cmt">//       删除重建分配全新不可复用 cfgRev；覆盖保留 disabledInProject 且不伪造 connected</span></div>
+        <div class="code-line"><span class="ln">4</span><span class="cmt">// P0-2: PhysicalTarget 精确区分 claude-user (~/.claude.json) 与 claude-project (&lt;repo&gt;/.mcp.json)</span></div>
+        <div class="code-line"><span class="ln">5</span><span class="cmt">// P0-3: FrozenPreviewPlan 冻结快照；拉回与前向分发拆批；多来源命中同物理节点强制去重阻断</span></div>
+        <div class="code-line"><span class="ln">6</span><span class="cmt">// P0-4: 结构化凭据白名单（拦截 access_token/--token/postgresql://与混拼 Header），展示与指纹零明文</span></div>
+        <div class="code-line"><span class="ln">7</span><span class="cmt">// P0-5: 按批次+文件记录每次尝试快照，重试追加不覆盖；条件回滚核对文件版本，永不回滚运行时</span></div>
+        <div class="code-line"><span class="ln">8</span><span class="cmt">// P0-6: 项目 STDIO 提升到用户级全局目标前，预览页必须二次确认来源、实际 cwd、参数与脱敏环境</span></div>
+      </div>
+    </div>
+
+    <!-- Multi-Tab Isolated Terminal Dock -->
+    <div class="island terminal-island" id="termDock">
+      <div class="island-head">
+        <span>▸ 终端</span>
+        <div class="term-tabs" id="termTabs"></div>
+        <button class="pill-btn sm danger" id="btnTermCancel">模拟取消 (Ctrl+C)</button>
+        <button class="pill-btn sm" id="btnTermClose">关闭</button>
+      </div>
+      <div class="term-out" id="termOut"></div>
+    </div>
+  </div>
+
+  <!-- Right AI Sidebar -->
+  <div class="island" id="aiSidebar">
+    <div class="ai-head">
+      <button class="head-chip" style="flex:1;min-width:0"><span class="trunc" id="sessionTitleLabel">✦ 排查 CI 构建失败 · 会话 1</span></button>
+      <button class="head-chip" id="aiBackendLabel"></button>
+      <button class="icon-btn" id="btnHeadSettings" title="设置 › AI 与 MCP">⚙</button>
+    </div>
+
+    <div class="chat-scroll" id="chatScroll">
+      <div class="msg-user">你能访问 devops 的 mcp 吗？</div>
+      <div class="tool-pill"><span style="color:var(--success)">✓</span> 查找工具 devops</div>
+      <div class="msg-asst">
+        <div>当前 Claude 会话中的 <code>devops</code> MCP（来源 <code>~/.claude.json</code> · user）OAuth 令牌已过期。</div>
+        <div>点击下方卡片可完成两步恢复（① 独立 CLI 授权 → ② 校验本会话进程与配置版本后复查工具）；切到 <code>300px</code> 可验证窄屏内联展开托盘零裁切。</div>
+      </div>
+    </div>
+
+    <!-- Sticky Stack -->
+    <div class="sticky-stack" id="stickyStack"></div>
+
+    <!-- Floating /mcp Popover -->
+    <div class="popover" id="mcpPopover">
+      <div class="pop-head">
+        <span class="pop-title">MCP 服务器</span>
+        <span class="pop-badge" id="popSummaryBadge"></span>
+        <div class="spacer"></div>
+        <button class="icon-btn" id="btnPopRefresh" title="刷新状态">↻</button>
+        <button class="icon-btn" id="btnPopSettings" title="设置 › AI 与 MCP">⚙</button>
+        <button class="icon-btn" id="btnPopClose" title="关闭">✕</button>
+      </div>
+      <div class="pop-notice" id="popNotice" style="display:none"></div>
+      <div class="pop-list" id="popServerList"></div>
+      <div class="pop-foot">
+        <span id="popFootHint"></span>
+        <button class="pop-link" id="btnPopManage">管理与分发...</button>
+      </div>
+    </div>
+
+    <!-- Floating / Slash Popover -->
+    <div class="popover" id="slashPopover" style="max-height:250px">
+      <div class="pop-head">
+        <span class="pop-title">斜杠命令</span>
+        <span class="pop-badge" id="slashScopeBadge"></span>
+      </div>
+      <div class="pop-list" id="slashList"></div>
+    </div>
+
+    <!-- Composer -->
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="composerInput"></textarea>
+        <div class="composer-bar">
+          <button class="icon-btn" id="btnSlash" title="斜杠命令">/</button>
+          <button class="icon-btn hide-narrow" title="引用上下文">@</button>
+          <div class="spacer"></div>
+          <span class="hide-narrow" style="font-size:11px;color:var(--muted);margin-right:3px;white-space:nowrap" id="modelLabel"></span>
+          <button class="mcp-status-pill" id="mcpStatusPill"></button>
+          <button class="send-btn" id="btnSend" title="发送 (Enter)">↑</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div class="modal-scrim" id="settingsModal">
+  <div class="settings-modal">
+    <div class="set-nav">
+      <input class="set-search" placeholder="🔍 搜索设置" />
+      <button class="set-nav-item">通用</button>
+      <button class="set-nav-item">外观</button>
+      <button class="set-nav-item">编辑器</button>
+      <button class="set-nav-item">语言服务器</button>
+      <button class="set-nav-item">Git</button>
+      <button class="set-nav-item active">✦ AI 与 MCP</button>
+      <button class="set-nav-item">插件市场</button>
+      <button class="set-nav-item">关于 Gode</button>
+    </div>
+
+    <div class="set-main">
+      <div class="set-head">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <div style="font-size:13px"><span style="color:var(--muted)">设置 › </span><b>AI 与 MCP</b></div>
+          <div class="seg" id="settingsTabSeg">
+            <button class="active" data-tab="hub">Gode 托管与分发矩阵</button>
+            <button data-tab="local">本地只读发现 (静态扫描)</button>
+            <button data-tab="inbound">入站 Passenger 网关</button>
+          </div>
+        </div>
+        <button class="icon-btn" id="btnCloseSettings">✕</button>
+      </div>
+
+      <div class="set-body" id="settingsBody"></div>
+
+      <div class="pending-bar" id="pendingBar" style="display:none">
+        <div style="font-size:11.6px;color:var(--muted)" id="pendingSummary"></div>
+        <div style="display:flex;align-items:center;gap:7px">
+          <button class="pill-btn sm" id="btnViewLastBatch" style="display:none">上次应用与回滚</button>
+          <button class="pill-btn sm" id="btnDiscardPending">清空待办</button>
+          <button class="pill-btn primary" id="btnOpenDiffPreview">冻结预览并应用...</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Frozen Distribution Diff Preview & Apply Modal -->
+<div class="modal-scrim" id="diffModalScrim" style="z-index:75">
+  <div class="diff-modal">
+    <div class="set-head">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <b>冻结分发预览与批量应用</b>
+        <span class="tag blue" id="diffModalSubtitle"></span>
+      </div>
+      <button class="icon-btn" id="btnCloseDiff">✕</button>
+    </div>
+    <div class="diff-body" id="diffModalBody"></div>
+    <div class="diff-foot" id="diffModalFoot"></div>
+  </div>
+</div>
+
+<!-- Security Confirmation Modal (Copy Project STDIO OR Global Elevation Secondary Confirm) -->
+<div class="modal-scrim" id="confirmModalScrim" style="z-index:82">
+  <div class="confirm-modal">
+    <div class="set-head">
+      <b style="color:var(--warning)" id="confirmModalTitle"></b>
+      <button class="icon-btn" id="btnCloseConfirm">✕</button>
+    </div>
+    <div style="padding:14px 16px;display:flex;flex-direction:column;gap:10px;font-size:12px" id="confirmModalBody"></div>
+    <div class="diff-foot" id="confirmModalFoot"></div>
+  </div>
+</div>
+
+<!-- Toast Stack -->
+<div class="toast-stack" id="toastStack"></div>
+
+<script>
+// =============================================================================
+// 1. Constants, Safe Escaping, Canonical Non-Plaintext Hashing & Secret Whitelist
+// =============================================================================
+const CURRENT_PROJECT_ROOT = "/Users/zhangchuan/GolandProjects/gode";
+
+const TARGETS = [
+  { id: "claude-user",      clientId: "claude",      scope: "user",    label: "Claude 用户",   file: "~/.claude.json",                   projectRoot: "",                   supportsSSE: true,  isGlobal: true,  format: "json" },
+  { id: "codex-user",       clientId: "codex",       scope: "user",    label: "Codex 用户",    file: "~/.codex/config.toml",             projectRoot: "",                   supportsSSE: false, isGlobal: true,  format: "toml", sseNote: "本机 codex-acp (2.10.0) 协商能力 sse=false，请改用 Streamable HTTP" },
+  { id: "cursor-user",      clientId: "cursor",      scope: "user",    label: "Cursor 用户",   file: "~/.cursor/mcp.json",               projectRoot: "",                   supportsSSE: true,  isGlobal: true,  format: "json" },
+  { id: "antigravity-user", clientId: "antigravity", scope: "user",    label: "Antigravity",  file: "~/.gemini/config/mcp_config.json", projectRoot: "",                   supportsSSE: true,  isGlobal: true,  format: "json" },
+  { id: "claude-project",   clientId: "claude",      scope: "project", label: "项目 .mcp.json", file: "<repo>/.mcp.json",                 projectRoot: CURRENT_PROJECT_ROOT, supportsSSE: true,  isGlobal: false, format: "json", requiresVarRedaction: true }
+];
+
+function getTargetMeta(id) { return TARGETS.find(t => t.id === id); }
+
+function esc(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function toast(text, tone = "ok") {
+  const el = document.createElement("div");
+  el.className = "toast " + tone;
+  const dot = document.createElement("span");
+  dot.className = "dot " + (tone === "ok" ? "ok" : tone === "err" ? "err" : "warn");
+  dot.style.marginTop = "4px";
+  const body = document.createElement("div");
+  body.textContent = text;
+  el.appendChild(dot);
+  el.appendChild(body);
+  document.getElementById("toastStack").appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 220ms";
+    setTimeout(() => el.remove(), 230);
+  }, 3600);
+}
+
+// Non-plaintext FNV-1a hex digest (never stores raw secrets in fingerprints!)
+function fnv1aHex(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return ("00000000" + (h >>> 0).toString(16)).slice(-8);
+}
+
+function canonicalEnvEntries(env) {
+  return Object.keys(env || {}).sort().map(k => [k, String(env[k] ?? "")]);
+}
+
+function computeConfigDigest(spec) {
+  if (spec.transport === "STDIO") {
+    return "cfg_" + fnv1aHex(JSON.stringify({
+      t: "STDIO",
+      c: spec.command || "",
+      a: spec.args || [],
+      e: canonicalEnvEntries(spec.env)
+    }));
+  }
+  return "cfg_" + fnv1aHex(JSON.stringify({
+    t: spec.transport,
+    u: spec.url || "",
+    am: spec.authMode || "none",
+    hv: spec.authMode === "none" ? "" : (spec.headerValue || "")
+  }));
+}
+
+function computeCredentialDigest(spec) {
+  if (spec.transport === "STDIO") {
+    return "cred_" + fnv1aHex(JSON.stringify({ a: spec.args || [], e: canonicalEnvEntries(spec.env) }));
+  }
+  return "cred_" + fnv1aHex(JSON.stringify({ am: spec.authMode || "none", hv: spec.headerValue || "", u: spec.url || "" }));
+}
+
+// P0-4 FIX: Strict Structured Credential Whitelist & Display Masker
+const PURE_ENV_RE = /^\$\{[A-Z_][A-Z0-9_]*\}$/;
+const SENSITIVE_KEY_RE = /(token|access_token|refresh_token|api[_-]?key|secret|pass(word)?|pwd|auth|sig(nature)?|cred(ential)?|jwt|bearer|dsn|uri|conn|database_url)/i;
+const SENSITIVE_FLAG_RE = /^(--?(token|access-token|api-key|secret|password|passwd|auth|bearer|key|dsn|connection-string))$/i;
+const URI_WITH_CREDS_RE = /[a-z][a-z0-9+.-]*:\/\/[^/\s@]+:[^/\s@]+@/i;
+
+function isPureEnvVar(s) {
+  return PURE_ENV_RE.test(String(s || "").trim());
+}
+
+function isPureHeaderVarRef(headerLine) {
+  const s = String(headerLine || "").trim();
+  if (!s) return true;
+  // Accept "Header-Name: Bearer ${VAR}" or "Header-Name: ${VAR}" or "Bearer ${VAR}" or "${VAR}"
+  const colonIdx = s.indexOf(":");
+  const val = (colonIdx >= 0 ? s.slice(colonIdx + 1) : s).trim();
+  if (isPureEnvVar(val)) return true;
+  if (/^(Bearer|Basic|Token)\s+/i.test(val)) {
+    const rest = val.replace(/^(Bearer|Basic|Token)\s+/i, "").trim();
+    return isPureEnvVar(rest);
+  }
+  return false;
+}
+
+function auditCredentials(spec) {
+  const issues = [];
+  if (!spec) return issues;
+
+  if (spec.transport !== "STDIO") {
+    const rawUrl = String(spec.url || "").trim();
+    if (/127\.0\.0\.1:64345|GODE_INTERNAL_TOKEN/i.test(rawUrl)) {
+      issues.push({ field: "url", reason: "禁止分发 Gode 内部网关地址或内部令牌" });
+    }
+    if (URI_WITH_CREDS_RE.test(rawUrl)) {
+      issues.push({ field: "url", reason: "URL 含明文 user:pass 凭据，禁止导出到项目配置" });
+    }
+    const qIdx = rawUrl.indexOf("?");
+    if (qIdx >= 0) {
+      const qStr = rawUrl.slice(qIdx + 1).split("#")[0];
+      for (const pair of qStr.split("&")) {
+        if (!pair) continue;
+        const eq = pair.indexOf("=");
+        const k = eq >= 0 ? pair.slice(0, eq) : pair;
+        const v = eq >= 0 ? pair.slice(eq + 1) : "";
+        if (SENSITIVE_KEY_RE.test(k) && v !== "" && !isPureEnvVar(v)) {
+          issues.push({ field: "url", reason: `URL 查询参数 ${k} 含明文值，需改为纯 \${ENV_VAR} 引用` });
+        }
+      }
+    }
+    const hv = String(spec.headerValue || "").trim();
+    if (hv && !isPureHeaderVarRef(hv)) {
+      issues.push({ field: "headerValue", reason: "请求头含明文或变量与原文混拼，仅允许纯 ${ENV_VAR}（如 Bearer ${TOKEN}）" });
+    }
+  } else {
+    const args = spec.args || [];
+    for (let i = 0; i < args.length; i++) {
+      const a = String(args[i] ?? "");
+      if (URI_WITH_CREDS_RE.test(a) && !isPureEnvVar(a)) {
+        issues.push({ field: `args[${i}]`, reason: `参数 #${i + 1} 含明文连接串凭据，需改为纯 \${DATABASE_URL}` });
+        continue;
+      }
+      const eq = a.indexOf("=");
+      if (eq > 0) {
+        const k = a.slice(0, eq);
+        const v = a.slice(eq + 1);
+        if ((SENSITIVE_FLAG_RE.test(k) || SENSITIVE_KEY_RE.test(k)) && v !== "" && !isPureEnvVar(v)) {
+          issues.push({ field: `args[${i}]`, reason: `参数 ${k} 含明文凭据，需改为纯 \${ENV_VAR}` });
+          continue;
+        }
+      }
+      if (SENSITIVE_FLAG_RE.test(a)) {
+        const next = i + 1 < args.length ? String(args[i + 1] ?? "") : "";
+        if (next && !isPureEnvVar(next)) {
+          issues.push({ field: `args[${i + 1}]`, reason: `参数 ${a} 后跟随明文值，需改为纯 \${ENV_VAR}` });
+        }
+      }
+    }
+    for (const [k, v] of canonicalEnvEntries(spec.env)) {
+      if (SENSITIVE_KEY_RE.test(k) && v !== "" && !isPureEnvVar(v)) {
+        issues.push({ field: `env.${k}`, reason: `环境变量 ${k} 含明文值，需改为纯 \${${k.toUpperCase()}}` });
+      }
+    }
+  }
+  return issues;
+}
+
+function maskUrlForDisplay(rawUrl) {
+  let s = String(rawUrl || "");
+  s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+):([^/\s@]+)@/gi, "$1***:***@");
+  const qIdx = s.indexOf("?");
+  if (qIdx >= 0) {
+    const base = s.slice(0, qIdx);
+    const [qPart, hashPart] = s.slice(qIdx + 1).split("#");
+    const maskedPairs = qPart.split("&").map(pair => {
+      const eq = pair.indexOf("=");
+      if (eq < 0) return pair;
+      const k = pair.slice(0, eq);
+      const v = pair.slice(eq + 1);
+      if (SENSITIVE_KEY_RE.test(k) && v !== "" && !isPureEnvVar(v)) {
+        return `${k}=[已掩码]`;
+      }
+      return pair;
+    });
+    s = base + "?" + maskedPairs.join("&") + (hashPart !== undefined ? "#" + hashPart : "");
+  }
+  return s;
+}
+
+function maskHeaderForDisplay(headerLine) {
+  const s = String(headerLine || "").trim();
+  if (!s || isPureHeaderVarRef(s)) return s;
+  const colonIdx = s.indexOf(":");
+  if (colonIdx >= 0) {
+    return `${s.slice(0, colonIdx).trim()}: [已掩码]`;
+  }
+  return "[已掩码]";
+}
+
+function maskArgsForDisplay(args) {
+  const out = [];
+  for (let i = 0; i < (args || []).length; i++) {
+    const a = String(args[i] ?? "");
+    if (URI_WITH_CREDS_RE.test(a)) {
+      out.push(a.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+):([^/\s@]+)@/gi, "$1***:***@"));
+      continue;
+    }
+    const eq = a.indexOf("=");
+    if (eq > 0 && (SENSITIVE_FLAG_RE.test(a.slice(0, eq)) || SENSITIVE_KEY_RE.test(a.slice(0, eq)))) {
+      const v = a.slice(eq + 1);
+      out.push(isPureEnvVar(v) ? a : `${a.slice(0, eq)}=[已掩码]`);
+      continue;
+    }
+    if (i > 0 && SENSITIVE_FLAG_RE.test(String(args[i - 1] ?? "")) && !isPureEnvVar(a)) {
+      out.push("[已掩码]");
+      continue;
+    }
+    out.push(a);
+  }
+  return out;
+}
+
+function maskEnvForDisplay(env) {
+  const out = {};
+  for (const [k, v] of canonicalEnvEntries(env)) {
+    if (SENSITIVE_KEY_RE.test(k) && v !== "" && !isPureEnvVar(v)) {
+      out[k] = "[已掩码]";
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function maskSpecForDisplay(spec) {
+  if (!spec) return null;
+  if (spec.transport === "STDIO") {
+    return {
+      ...spec,
+      args: maskArgsForDisplay(spec.args),
+      env: maskEnvForDisplay(spec.env)
+    };
+  }
+  return {
+    ...spec,
+    url: maskUrlForDisplay(spec.url),
+    headerValue: maskHeaderForDisplay(spec.headerValue)
+  };
+}
+
+// Shared Target Serializer (P1-5: used identically by Preview & Apply, only masked at display layer!)
+function serializeForTarget(spec, targetId, { masked = true } = {}) {
+  const s = masked ? maskSpecForDisplay(spec) : spec;
+  const name = s.name || s.rawName || "unnamed";
+  const target = getTargetMeta(targetId);
+  if (target && target.format === "toml") {
+    const quoteKey = /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
+    const lines = [`[mcp_servers.${quoteKey}]`];
+    if (s.transport === "STDIO") {
+      lines.push(`command = ${JSON.stringify(s.command || "")}`);
+      lines.push(`args = ${JSON.stringify(s.args || [])}`);
+      const envEntries = canonicalEnvEntries(s.env);
+      if (envEntries.length > 0) {
+        lines.push(`[mcp_servers.${quoteKey}.env]`);
+        for (const [k, v] of envEntries) {
+          lines.push(`${k} = ${JSON.stringify(v)}`);
+        }
+      }
+    } else {
+      lines.push(`url = ${JSON.stringify(s.url || "")}`);
+      if (s.headerValue) {
+        const [hk, ...hvParts] = s.headerValue.split(":");
+        const hName = hvParts.length ? hk.trim() : "Authorization";
+        const hVal = hvParts.length ? hvParts.join(":").trim() : s.headerValue;
+        lines.push(`[mcp_servers.${quoteKey}.http_headers]`);
+        lines.push(`${JSON.stringify(hName)} = ${JSON.stringify(hVal)}`);
+      }
+    }
+    lines.push("# 局部保真改写：保留文件内原有注释、enabled 状态与无关表");
+    return lines.join("\n");
+  }
+
+  // JSON targets (claude-user, claude-project, cursor-user, antigravity-user)
+  const body = {};
+  if (s.transport === "STDIO") {
+    body.command = s.command || "";
+    body.args = s.args || [];
+    const envEntries = canonicalEnvEntries(s.env);
+    if (envEntries.length > 0) body.env = Object.fromEntries(envEntries);
+  } else {
+    if (targetId === "claude-user" || targetId === "claude-project") {
+      body.type = s.transport.toLowerCase();
+      body.url = s.url || "";
+    } else if (targetId === "antigravity-user") {
+      body.serverUrl = s.url || "";
+    } else {
+      body.url = s.url || "";
+    }
+    if (s.headerValue) {
+      const [hk, ...hvParts] = s.headerValue.split(":");
+      const hName = hvParts.length ? hk.trim() : "Authorization";
+      const hVal = hvParts.length ? hvParts.join(":").trim() : s.headerValue;
+      body.headers = { [hName]: hVal };
+    }
+  }
+  return JSON.stringify({ [name]: body }, null, 2);
+}
+
+// =============================================================================
+// 2. Clean Seed Factory (Supports Clean Scenario Reset Without Destroying User Drafts)
+// =============================================================================
+const seq = { cfgRev: 100, credRev: 100, managedRev: 10, opSeq: 1, incidentSeq: 1, batchId: 1, termId: 1, planId: 1 };
+const activeTimers = new Map();
+
+function makePhysicalUid(targetId, rawName) {
+  const t = getTargetMeta(targetId);
+  return `${t.clientId}::${t.scope}::${t.file}::${t.projectRoot}::${rawName}`;
+}
+
+function makeInitialData() {
+  return {
+    fileRevs: {
+      "~/.claude.json": 1,
+      "~/.codex/config.toml": 1,
+      "~/.cursor/mcp.json": 1,
+      "~/.gemini/config/mcp_config.json": 1,
+      "<repo>/.mcp.json": 1
+    },
+    localConfigs: [
+      {
+        uid: makePhysicalUid("claude-user", "devops"),
+        targetId: "claude-user", clientId: "claude", scope: "user", configPath: "~/.claude.json",
+        projectRoot: "", execCwd: "", rawName: "devops",
+        transport: "HTTP", url: "https://mcp.devops.internal/mcp",
+        authMode: "oauth", headerValue: "X-Org-Key: raw_demo_secret",
+        command: "", args: [], env: {},
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: ["ci_pipeline_status", "deploy_logs", "release_trigger", "k8s_pod_inspect", "alert_list"]
+      },
+      {
+        uid: makePhysicalUid("claude-project", "chowbus"),
+        targetId: "claude-project", clientId: "claude", scope: "project", configPath: "<repo>/.mcp.json",
+        projectRoot: CURRENT_PROJECT_ROOT, execCwd: CURRENT_PROJECT_ROOT, rawName: "chowbus",
+        transport: "HTTP", url: "https://mcp.chowbus.internal/mcp",
+        authMode: "oauth", headerValue: "", command: "", args: [], env: {},
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: ["es_search", "logs_search", "k8s_logs", "trace_query", "order_inspect"]
+      },
+      {
+        uid: makePhysicalUid("claude-user", "chowbus"),
+        targetId: "claude-user", clientId: "claude", scope: "user", configPath: "~/.claude.json",
+        projectRoot: "", execCwd: "", rawName: "chowbus",
+        transport: "HTTP", url: "https://legacy.chowbus.internal/mcp",
+        authMode: "oauth", headerValue: "", command: "", args: [], env: {},
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: ["es_search", "logs_search"]
+      },
+      {
+        uid: makePhysicalUid("claude-project", "sentry"),
+        targetId: "claude-project", clientId: "claude", scope: "project", configPath: "<repo>/.mcp.json",
+        projectRoot: CURRENT_PROJECT_ROOT, execCwd: CURRENT_PROJECT_ROOT, rawName: "sentry",
+        transport: "SSE", url: "https://mcp.sentry.dev/sse",
+        authMode: "oauth", headerValue: "", command: "", args: [], env: {},
+        disabledInProject: true, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: ["list_issues", "get_issue_details", "search_events"]
+      },
+      {
+        uid: makePhysicalUid("claude-user", "billing-api"),
+        targetId: "claude-user", clientId: "claude", scope: "user", configPath: "~/.claude.json",
+        projectRoot: "", execCwd: "", rawName: "billing-api",
+        transport: "HTTP", url: "https://billing.internal/mcp",
+        authMode: "header", headerValue: "Authorization: Bearer ${BILLING_API_KEY}",
+        command: "", args: [], env: {},
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: ["query_invoice", "refund_status"]
+      },
+      {
+        uid: makePhysicalUid("claude-project", "local-db-helper"),
+        targetId: "claude-project", clientId: "claude", scope: "project", configPath: "<repo>/.mcp.json",
+        projectRoot: CURRENT_PROJECT_ROOT, execCwd: CURRENT_PROJECT_ROOT, rawName: "local-db-helper",
+        transport: "STDIO", url: "", authMode: "none", headerValue: "",
+        command: "npx", args: ["-y", "@acme/mcp-db-helper", "--readonly"],
+        env: { DB_HOST: "127.0.0.1" },
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: ["db_inspect_schema"]
+      },
+      {
+        uid: makePhysicalUid("codex-user", "chowbus"),
+        targetId: "codex-user", clientId: "codex", scope: "user", configPath: "~/.codex/config.toml",
+        projectRoot: "", execCwd: "", rawName: "chowbus",
+        transport: "HTTP", url: "https://mcp.chowbus.internal/mcp",
+        authMode: "oauth", headerValue: "", command: "", args: [], env: {},
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: []
+      },
+      {
+        uid: makePhysicalUid("codex-user", "postgres-local"),
+        targetId: "codex-user", clientId: "codex", scope: "user", configPath: "~/.codex/config.toml",
+        projectRoot: "", execCwd: "", rawName: "postgres-local",
+        transport: "STDIO", url: "", authMode: "none", headerValue: "",
+        command: "npx", args: ["-y", "@modelcontextprotocol/server-postgres", "${DATABASE_URL}"],
+        env: { PGSSLMODE: "disable" },
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: []
+      },
+      {
+        uid: makePhysicalUid("cursor-user", "devops"),
+        targetId: "cursor-user", clientId: "cursor", scope: "user", configPath: "~/.cursor/mcp.json",
+        projectRoot: "", execCwd: "", rawName: "devops",
+        transport: "HTTP", url: "https://old-devops.corp.example/mcp",
+        authMode: "oauth", headerValue: "", command: "", args: [], env: {},
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: []
+      },
+      {
+        uid: makePhysicalUid("cursor-user", "github"),
+        targetId: "cursor-user", clientId: "cursor", scope: "user", configPath: "~/.cursor/mcp.json",
+        projectRoot: "", execCwd: "", rawName: "github",
+        transport: "HTTP", url: "https://api.githubcopilot.com/mcp/",
+        authMode: "oauth", headerValue: "", command: "", args: [], env: {},
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: []
+      },
+      {
+        uid: makePhysicalUid("antigravity-user", "linear"),
+        targetId: "antigravity-user", clientId: "antigravity", scope: "user", configPath: "~/.gemini/config/mcp_config.json",
+        projectRoot: "", execCwd: "", rawName: "linear",
+        transport: "HTTP", url: "https://mcp.linear.app/mcp",
+        authMode: "oauth", headerValue: "", command: "", args: [], env: {},
+        disabledInProject: false, cfgRev: ++seq.cfgRev, credRev: ++seq.credRev,
+        tools: []
+      }
+    ],
+    managedServers: [
+      {
+        id: "mg_devops", name: "devops", managedRev: ++seq.managedRev,
+        originLabel: "收编自 Claude 用户 (~/.claude.json)", provenance: null,
+        transport: "HTTP", url: "https://mcp.devops.internal/mcp",
+        authMode: "oauth", headerValue: "X-Org-Key: raw_demo_secret",
+        command: "", args: [], env: {}
+      },
+      {
+        id: "mg_sentry", name: "sentry", managedRev: ++seq.managedRev,
+        originLabel: "收编自 项目 .mcp.json", provenance: null,
+        transport: "SSE", url: "https://mcp.sentry.dev/sse",
+        authMode: "oauth", headerValue: "",
+        command: "", args: [], env: {}
+      },
+      {
+        id: "mg_postgres", name: "postgres-local", managedRev: ++seq.managedRev,
+        originLabel: "Gode 托管创建", provenance: null,
+        transport: "STDIO", url: "", authMode: "none", headerValue: "",
+        command: "npx", args: ["-y", "@modelcontextprotocol/server-postgres", "${DATABASE_URL}"],
+        env: { PGSSLMODE: "disable" }
+      }
+    ],
+    procInstances: {
+      "claude::sess_1": "proc_claude_s1_1",
+      "claude::sess_2": "proc_claude_s2_1",
+      "codex::sess_1":  "proc_codex_app_1",
+      "codex::sess_2":  "proc_codex_app_1", // shares same App Server instance!
+      "direct::sess_1": "proc_direct_1",
+      "direct::sess_2": "proc_direct_2"
+    },
+    runtimeBySession: {
+      "claude::sess_1": {
+        "gode": { status: "connected", tools: ["workspace_search", "editor_read", "editor_edit", "lsp_references", "go_test_run", "git_diff"], authOp: null },
+        "devops": { status: "needs-auth", errorKind: "oauth-expired", incidentSeq: 1, errorDetail: "OAuth 令牌已过期（401），需在 Claude 完成重新登录。", tools: ["ci_pipeline_status", "deploy_logs", "release_trigger", "k8s_pod_inspect", "alert_list"], authOp: null },
+        "chowbus": { status: "connected", tools: ["es_search", "logs_search", "k8s_logs", "trace_query", "order_inspect"], authOp: null },
+        "sentry": { status: "disabled", tools: ["list_issues", "get_issue_details", "search_events"], authOp: null },
+        "billing-api": { status: "connected", tools: ["query_invoice", "refund_status"], authOp: null },
+        "local-db-helper": { status: "connected", tools: ["db_inspect_schema"], authOp: null }
+      },
+      "claude::sess_2": {
+        "gode": { status: "connected", tools: ["workspace_search", "editor_read", "editor_edit"], authOp: null },
+        "devops": { status: "needs-auth", errorKind: "oauth-expired", incidentSeq: 1, errorDetail: "OAuth 令牌已过期（401）。", tools: [], authOp: null },
+        "chowbus": { status: "connected", tools: ["es_search", "logs_search"], authOp: null },
+        "sentry": { status: "disabled", tools: [], authOp: null },
+        "billing-api": { status: "connected", tools: ["query_invoice"], authOp: null },
+        "local-db-helper": { status: "connected", tools: ["db_inspect_schema"], authOp: null }
+      },
+      "codex::sess_1": {
+        "gode": { status: "connected", tools: ["workspace_search", "editor_read", "editor_edit"], authOp: null },
+        "chowbus": { status: "configured-unknown", tools: [], authOp: null },
+        "postgres-local": { status: "configured-unknown", tools: [], authOp: null }
+      },
+      "codex::sess_2": {
+        "gode": { status: "connected", tools: ["workspace_search", "editor_read"], authOp: null },
+        "chowbus": { status: "configured-unknown", tools: [], authOp: null },
+        "postgres-local": { status: "configured-unknown", tools: [], authOp: null }
+      },
+      "direct::sess_1": {
+        "gode": { status: "connected", tools: ["workspace_search", "editor_read"], authOp: null }
+      },
+      "direct::sess_2": {
+        "gode": { status: "connected", tools: ["workspace_search", "editor_read"], authOp: null }
+      }
+    }
+  };
+}
+
+const seed = makeInitialData();
+const state = {
+  backend: "claude",
+  sessionId: "sess_1",
+  sidebarWidth: 380,
+  popover: "",
+  settingsTab: "hub",
+  localFilter: "all",
+  pendingApproval: null, // { backend, sessionId, turnId, reqId, cmd }
+  dismissedCards: {},    // { [cardKey]: incidentSeq }
+  expandedTools: {},
+  openOverflowCard: "",
+  formOpen: false,
+  editingManagedId: null,
+  editingManagedRev: null,
+  formError: "",
+  formDraft: null,
+  simulateWriteFailTarget: "",
+  pendingOps: {},        // { [opKey]: { op: "add"|"remove", managedId, managedRev, targetId, physicalUid?, expectedRawName?, filePath? } }
+  conflictOverrides: {}, // { [opKey]: "skip" | "overwrite" | "pull" }
+  promoteConfirmed: {},  // { [`${managedId}::${managedRev}::${targetId}`]: true }
+  frozenPreviewPlan: null,
+  expandedDiffRows: {},
+  applyBatches: [],      // Per-batch, per-file history with conditional rollback!
+  activeBatchViewId: null,
+  confirmModal: null,    // { mode: "copy-local" | "promote-global", ... }
+  termSessions: [],      // Multi-tab isolated terminal sessions bound to opSeq
+  activeTermId: null,
+  ...seed
+};
+
+function resetDemoWorkspaceData() {
+  for (const [, t] of activeTimers.entries()) clearTimeout(t);
+  activeTimers.clear();
+  const fresh = makeInitialData();
+  state.fileRevs = fresh.fileRevs;
+  state.localConfigs = fresh.localConfigs;
+  state.managedServers = fresh.managedServers;
+  state.procInstances = fresh.procInstances;
+  state.runtimeBySession = fresh.runtimeBySession;
+  state.pendingOps = {};
+  state.conflictOverrides = {};
+  state.promoteConfirmed = {};
+  state.frozenPreviewPlan = null;
+  state.expandedDiffRows = {};
+  state.applyBatches = [];
+  state.activeBatchViewId = null;
+  state.simulateWriteFailTarget = "";
+  state.dismissedCards = {};
+}
+
+// =============================================================================
+// 3. Scope Precedence, Physical Node Resolution & Unified Capability Guard
+// =============================================================================
+const SCOPE_RANK = { dynamic: 4, local: 3, project: 2, user: 1 };
+
+function currentSessionKey() { return `${state.backend}::${state.sessionId}`; }
+function currentProcId(backend = state.backend, sessionId = state.sessionId) {
+  return state.procInstances[`${backend}::${sessionId}`] || `proc_${backend}_${sessionId}`;
+}
+
+function getResolvedLocalConfigs() {
+  const byClientAndName = new Map();
+  for (const cfg of state.localConfigs) {
+    // Filter by current workspace root for project-scoped records
+    const inWorkspace = cfg.scope !== "project" || cfg.projectRoot === CURRENT_PROJECT_ROOT;
+    if (!inWorkspace) continue;
+    const key = `${cfg.clientId}::${cfg.rawName}`;
+    if (!byClientAndName.has(key)) byClientAndName.set(key, []);
+    byClientAndName.get(key).push(cfg);
+  }
+  const effectiveSet = new Set();
+  const shadowedByMap = new Map();
+  for (const [, group] of byClientAndName.entries()) {
+    const sorted = [...group].sort((a, b) => (SCOPE_RANK[b.scope] || 0) - (SCOPE_RANK[a.scope] || 0));
+    effectiveSet.add(sorted[0].uid);
+    for (let i = 1; i < sorted.length; i++) {
+      shadowedByMap.set(sorted[i].uid, `${sorted[0].scope} (${sorted[0].configPath})`);
+    }
+  }
+  return state.localConfigs.map(cfg => {
+    const reservedConflict = cfg.rawName.toLowerCase() === "gode";
+    return {
+      ...cfg,
+      reservedConflict,
+      effective: !reservedConflict && effectiveSet.has(cfg.uid),
+      shadowedBy: reservedConflict ? "与内置 gode 保留名冲突（已隔离）" : (shadowedByMap.get(cfg.uid) || "")
+    };
+  });
+}
+
+function formatScopeLabel(clientId, scope) {
+  const cLbl = clientId === "claude" ? "Claude" : clientId === "codex" ? "Codex" : clientId;
+  const sLbl = scope === "project" ? "项目 .mcp.json" : scope === "local" ? "本地私有" : scope === "dynamic" ? "动态注入" : "用户";
+  return `${cLbl} · ${sLbl}`;
+}
+
+function getSessionServers(backend = state.backend, sessionId = state.sessionId) {
+  const sessKey = `${backend}::${sessionId}`;
+  const rtMap = state.runtimeBySession[sessKey] || {};
+  const list = [
+    {
+      name: "gode", builtin: true, reservedConflict: false, transport: "HTTP",
+      scope: "builtin", scopeLabel: "内置 · Gode IDE", configPath: "127.0.0.1:64345",
+      authMode: "internal", disabled: false, status: "connected",
+      tools: rtMap["gode"]?.tools || [], cfgRev: 0, credRev: 0, uid: "builtin::gode"
+    }
+  ];
+  if (backend === "direct") return list;
+
+  const resolved = getResolvedLocalConfigs().filter(c => c.clientId === backend && (c.effective || c.reservedConflict));
+  for (const cfg of resolved) {
+    if (cfg.reservedConflict) {
+      // P0-2 FIX: Pre-existing external "gode" is quarantined, never impersonates built-in or allows external auth!
+      list.push({
+        uid: cfg.uid, name: cfg.rawName, builtin: false, reservedConflict: true,
+        transport: cfg.transport, scope: cfg.scope, scopeLabel: formatScopeLabel(backend, cfg.scope),
+        configPath: cfg.configPath, authMode: cfg.authMode, disabled: true,
+        status: "reserved-conflict", errorKind: "reserved-conflict",
+        errorDetail: `配置文件 ${cfg.configPath} 含与内置名称冲突的外部 gode 条目，已自动隔离。`,
+        tools: [], authOp: null, cfgRev: cfg.cfgRev, credRev: cfg.credRev
+      });
+      continue;
+    }
+    const rt = rtMap[cfg.rawName] || {
+      status: cfg.disabledInProject ? "disabled" : (backend === "codex" ? "configured-unknown" : "pending"),
+      tools: [], authOp: null
+    };
+    const disabled = (backend === "claude" && cfg.disabledInProject) || rt.status === "disabled";
+    list.push({
+      uid: cfg.uid, name: cfg.rawName, builtin: false, reservedConflict: false,
+      transport: cfg.transport, scope: cfg.scope, scopeLabel: formatScopeLabel(backend, cfg.scope),
+      configPath: cfg.configPath, projectRoot: cfg.projectRoot, authMode: cfg.authMode,
+      disabled,
+      status: disabled ? "disabled" : rt.status,
+      errorKind: rt.errorKind || "",
+      errorDetail: rt.errorDetail || "",
+      incidentSeq: rt.incidentSeq || 1,
+      missingScopes: rt.missingScopes || [],
+      tools: disabled ? [] : (rt.tools || []),
+      authOp: rt.authOp || null,
+      cfgRev: cfg.cfgRev,
+      credRev: cfg.credRev
+    });
+  }
+  return list;
+}
+
+// P1-1 FIX: Unified capability checker shared by buttons, menus & /mcp slash commands!
+function checkActionCapability(srv, backend, action) {
+  if (!srv) return { allowed: false, reason: "当前会话中未找到该 MCP 服务器" };
+  if (srv.builtin) return { allowed: false, reason: "内置 gode 网关由 IDE 自动管理，无需此操作" };
+  if (srv.reservedConflict) return { allowed: false, reason: "该外部条目与内置保留名 gode 冲突，已隔离，请手动从配置文件移除" };
+  if (backend === "direct") return { allowed: false, reason: "直连 API 原生 MCP 客户端（M3）尚未启用" };
+
+  if (action === "auth") {
+    if (srv.disabled) return { allowed: false, reason: `${srv.name} 已停用，请先重新启用后再授权` };
+    if (srv.authMode === "none") return { allowed: false, reason: `${srv.name} 为无认证配置，不支持 OAuth 登录` };
+    if (srv.authMode === "header" || srv.errorKind === "static-header-401") {
+      return { allowed: false, reason: `${srv.name} 使用静态请求头认证，无法走 OAuth 登录；请前往设置更新凭据并应用` };
+    }
+    if (srv.errorKind === "forbidden-403") {
+      return { allowed: false, reason: `${srv.name} 返回 403 权限不足（缺 ${(srv.missingScopes || []).join(", ")}），请核对账号权限而非重复刷新登录` };
+    }
+    if (srv.scope === "dynamic") {
+      return { allowed: false, reason: `${srv.name} 为会话动态注入条目，无法用独立 CLI 登录，需校验会话内认证能力` };
+    }
+    if (srv.authOp) return { allowed: false, reason: `${srv.name} 正在授权流程中，请勿重复发起` };
+    return { allowed: true };
+  }
+
+  if (action === "reconnect") {
+    if (backend === "codex") {
+      return { allowed: false, reason: "Codex 原生 /mcp reconnect 不支持指定单个服务名；请显式执行无参 /mcp reconnect 或点击「重载 Codex MCP」（将重载同一 App Server 实例的全部会话）" };
+    }
+    if (srv.disabled) return { allowed: false, reason: `${srv.name} 已停用，无法重连（请先重新启用）` };
+    if (srv.status === "needs-auth" || srv.errorKind === "oauth-expired") {
+      return { allowed: false, reason: `${srv.name} OAuth 已过期，请先完成登录` };
+    }
+    if (srv.errorKind === "static-header-401") {
+      return { allowed: false, reason: `${srv.name} 静态请求头无效 (401)，请先更新凭据` };
+    }
+    if (srv.errorKind === "forbidden-403") {
+      return { allowed: false, reason: `${srv.name} 权限不足 (403 · 缺 ${(srv.missingScopes || []).join(", ")})，重连不会获得新权限` };
+    }
+    return { allowed: true };
+  }
+
+  if (action === "toggle-disable") {
+    if (backend === "codex") {
+      return { allowed: false, reason: "修改 Codex 启停状态需要改写 ~/.codex/config.toml，归属 M2 安全配置改写器；M1 阶段不写盘" };
+    }
+    return { allowed: true };
+  }
+  return { allowed: true };
+}
+
+function ensureRuntimeEntry(sessKey, name) {
+  if (!state.runtimeBySession[sessKey]) state.runtimeBySession[sessKey] = {};
+  if (!state.runtimeBySession[sessKey][name]) {
+    state.runtimeBySession[sessKey][name] = { status: "pending", tools: [], authOp: null, incidentSeq: 1 };
+  }
+  return state.runtimeBySession[sessKey][name];
+}
+
+// =============================================================================
+// 4. Isolated Auth Flow, Per-Terminal Op Binding & Same-Project Disable Broadcast
+// =============================================================================
+function invalidateAuthOpsForNode(clientId, rawName, reason) {
+  for (const [sessKey, rtMap] of Object.entries(state.runtimeBySession)) {
+    if (!sessKey.startsWith(clientId + "::")) continue;
+    const rt = rtMap[rawName];
+    if (rt && rt.authOp) {
+      const opSeq = rt.authOp.opSeq;
+      if (activeTimers.has(opSeq)) { clearTimeout(activeTimers.get(opSeq)); activeTimers.delete(opSeq); }
+      if (activeTimers.has(opSeq + "_v")) { clearTimeout(activeTimers.get(opSeq + "_v")); activeTimers.delete(opSeq + "_v"); }
+      markTerminalEnded(opSeq, "cancelled", `\n✗ [操作失效] ${reason}`);
+      rt.authOp = null;
+    }
+  }
+}
+
+function markTerminalEnded(opSeq, status, extraLine) {
+  const term = state.termSessions.find(t => t.opSeq === opSeq);
+  if (!term || term.status !== "running") return;
+  term.status = status;
+  if (extraLine) term.lines.push(extraLine);
+}
+
+function appendTerminalLine(opSeq, line) {
+  const term = state.termSessions.find(t => t.opSeq === opSeq);
+  if (!term) return;
+  term.lines.push(line);
+}
+
+function startAuthFlow(serverName, viaTerminal) {
+  const originBackend = state.backend;
+  const originSession = state.sessionId;
+  const sessKey = `${originBackend}::${originSession}`;
+  const srv = getSessionServers(originBackend, originSession).find(s => s.name === serverName);
+  const cap = checkActionCapability(srv, originBackend, "auth");
+  if (!cap.allowed) {
+    toast(cap.reason, "warn");
+    return;
+  }
+
+  // P0-1 FIX: Bind full immutable OpBinding tuple (including non-reusable cfgRev + procInstanceId!)
+  const opSeq = ++seq.opSeq;
+  const opBinding = {
+    opSeq,
+    stage: "browser",
+    viaTerminal,
+    clientEnv: originBackend,
+    projectRoot: CURRENT_PROJECT_ROOT,
+    nodeKey: srv.uid,
+    cfgRev: srv.cfgRev,
+    credRev: srv.credRev,
+    sessionId: originSession,
+    procInstanceId: currentProcId(originBackend, originSession)
+  };
+  const rt = ensureRuntimeEntry(sessKey, serverName);
+  rt.authOp = opBinding;
+
+  const cliCmd = originBackend === "codex" ? `codex mcp login ${serverName}` : `claude mcp login ${serverName}`;
+  if (viaTerminal) {
+    const termId = "term_" + (++seq.termId);
+    state.termSessions.push({
+      termId, opSeq, backend: originBackend, sessionId: originSession, serverName, cmd: cliCmd,
+      status: "running",
+      lines: [
+        `$ ${cliCmd}`,
+        `[绑定] op=#${opSeq} · proc=${opBinding.procInstanceId} · cfgRev=${opBinding.cfgRev} · cwd=${CURRENT_PROJECT_ROOT}`,
+        `[隔离校验] 核对可执行文件与物理节点 (${srv.configPath}) 一致`,
+        `Starting OAuth loopback callback listener...`,
+        `Waiting for browser callback (每个终端严格按 op=#${opSeq} 独立隔离)...`
+      ]
+    });
+    state.activeTermId = termId;
+    document.getElementById("termDock").classList.add("open");
+  } else {
+    toast(`已为 ${originBackend.toUpperCase()} (${originSession}) 发起 ${serverName} 登录 (op=#${opSeq}, cfgRev=${opBinding.cfgRev})`, "warn");
+  }
+  renderSidebar();
+  renderTerminalDock();
+
+  // Validate binding is still intact
+  function isBindingValid() {
+    const liveSrv = getSessionServers(originBackend, originSession).find(s => s.name === serverName);
+    const liveRt = state.runtimeBySession[sessKey]?.[serverName];
+    const liveProc = currentProcId(originBackend, originSession);
+    return !!(
+      liveSrv &&
+      !liveSrv.disabled &&
+      !liveSrv.reservedConflict &&
+      liveSrv.uid === opBinding.nodeKey &&
+      liveSrv.cfgRev === opBinding.cfgRev &&
+      liveSrv.credRev === opBinding.credRev &&
+      liveProc === opBinding.procInstanceId &&
+      liveRt &&
+      liveRt.authOp &&
+      liveRt.authOp.opSeq === opSeq
+    );
+  }
+
+  // Step 1: CLI exit 0
+  const t1 = setTimeout(() => {
+    activeTimers.delete(opSeq);
+    if (!isBindingValid()) {
+      const liveRt = state.runtimeBySession[sessKey]?.[serverName];
+      if (liveRt && liveRt.authOp?.opSeq === opSeq) liveRt.authOp = null;
+      markTerminalEnded(opSeq, "cancelled", `\n✗ [步骤 1/2 中止] 配置版本/节点/停用状态或进程实例已变更，已丢弃旧回调。`);
+      toast(`已丢弃失效授权回调 (op=#${opSeq})：${serverName} 已停用、删除重建或进程变更`, "warn");
+      renderSidebar();
+      renderTerminalDock();
+      return;
+    }
+
+    const liveRt = state.runtimeBySession[sessKey][serverName];
+    liveRt.authOp = { ...opBinding, stage: "verifying" };
+    if (viaTerminal) {
+      appendTerminalLine(opSeq, `✓ [步骤 1/2] CLI 授权完成 (exit 0，凭据已写入 ${originBackend} 独立存储)。`);
+      appendTerminalLine(opSeq, originBackend === "codex"
+        ? `ℹ [步骤 2/2] Codex ACP 无法按单服务验证热重连，标记为「已授权 · 待重载 Codex MCP」。`
+        : `↻ [步骤 2/2] 向发起会话 (${originSession} / ${opBinding.procInstanceId}) 发送 mcp_reconnect("${serverName}") 复查工具...`);
+    }
+    renderSidebar();
+    renderTerminalDock();
+
+    // Step 2: Re-verify in origin session ONLY
+    const t2 = setTimeout(() => {
+      activeTimers.delete(opSeq + "_v");
+      if (!isBindingValid()) {
+        const curRt = state.runtimeBySession[sessKey]?.[serverName];
+        if (curRt && curRt.authOp?.opSeq === opSeq) curRt.authOp = null;
+        markTerminalEnded(opSeq, "cancelled", `\n✗ [步骤 2/2 中止] 复查时目标版本或状态已变更，未恢复连接。`);
+        toast(`复查中止 (op=#${opSeq})：${serverName} 已变更，未恢复连接`, "warn");
+        renderSidebar();
+        renderTerminalDock();
+        return;
+      }
+
+      const curRt = state.runtimeBySession[sessKey][serverName];
+      curRt.authOp = null;
+      curRt.errorKind = "";
+      curRt.errorDetail = "";
+
+      if (originBackend === "codex") {
+        curRt.status = "authorized-pending-reload";
+        markTerminalEnded(opSeq, "done", `✓ 授权已完成，请在 Codex 面板点击「重载 Codex MCP」生效。`);
+        toast(`Codex 的 ${serverName} 已完成授权，请重载 Codex MCP 生效（未影响 Claude）`, "ok");
+      } else {
+        curRt.status = "connected";
+        const cfg = state.localConfigs.find(c => c.uid === opBinding.nodeKey);
+        curRt.tools = cfg && cfg.tools && cfg.tools.length ? [...cfg.tools] : ["tool_1", "tool_2"];
+        markTerminalEnded(opSeq, "done", `✓ [步骤 2/2] mcp_reconnect 成功，已复查 ${curRt.tools.length} 个可用工具。`);
+        if (state.backend !== originBackend || state.sessionId !== originSession) {
+          toast(`后台 ${originBackend.toUpperCase()} (${originSession}) 的 ${serverName} 已恢复（严格隔离，未改变当前视图）`, "ok");
+        } else {
+          toast(`${serverName} 两步恢复成功（已复查 ${curRt.tools.length} 工具）`, "ok");
+          appendChatStatusNote(`● ${serverName} MCP 已完成两步恢复 (op=#${opSeq} · ${curRt.tools.length} 工具)`);
+        }
+      }
+      renderSidebar();
+      renderTerminalDock();
+    }, 950);
+    activeTimers.set(opSeq + "_v", t2);
+  }, 2100);
+  activeTimers.set(opSeq, t1);
+}
+
+// P1-2 FIX: Cancel strictly validates the active terminal's opSeq & running state!
+function cancelActiveTerminalAuth() {
+  const term = state.termSessions.find(t => t.termId === state.activeTermId);
+  if (!term || term.status !== "running") return;
+  const opSeq = term.opSeq;
+  if (activeTimers.has(opSeq)) { clearTimeout(activeTimers.get(opSeq)); activeTimers.delete(opSeq); }
+  if (activeTimers.has(opSeq + "_v")) { clearTimeout(activeTimers.get(opSeq + "_v")); activeTimers.delete(opSeq + "_v"); }
+  const sessKey = `${term.backend}::${term.sessionId}`;
+  const rt = state.runtimeBySession[sessKey]?.[term.serverName];
+  if (rt && rt.authOp && rt.authOp.opSeq === opSeq) {
+    rt.authOp = null;
+  }
+  term.status = "cancelled";
+  term.lines.push(`✗ 进程收到 SIGINT，已取消授权 (op=#${opSeq}, exit 130)。未改变会话连接状态。`);
+  toast(`已取消终端授权 (op=#${opSeq})`, "warn");
+  renderSidebar();
+  renderTerminalDock();
+}
+
+function toggleProjectDisable(serverName) {
+  const srv = getSessionServers().find(s => s.name === serverName);
+  const cap = checkActionCapability(srv, state.backend, "toggle-disable");
+  if (!cap.allowed) {
+    toast(cap.reason, "warn");
+    return;
+  }
+  const orig = state.localConfigs.find(c => c.uid === srv.uid);
+  if (!orig) return;
+  orig.disabledInProject = !orig.disabledInProject;
+
+  // Broadcast to ALL Claude sessions in the same project!
+  for (const [sessKey, rtMap] of Object.entries(state.runtimeBySession)) {
+    if (!sessKey.startsWith("claude::")) continue;
+    const rt = ensureRuntimeEntry(sessKey, serverName);
+    if (orig.disabledInProject) {
+      if (rt.authOp) {
+        const opSeq = rt.authOp.opSeq;
+        if (activeTimers.has(opSeq)) { clearTimeout(activeTimers.get(opSeq)); activeTimers.delete(opSeq); }
+        if (activeTimers.has(opSeq + "_v")) { clearTimeout(activeTimers.get(opSeq + "_v")); activeTimers.delete(opSeq + "_v"); }
+        markTerminalEnded(opSeq, "cancelled", `\n✗ 服务已在此项目停用，授权回调已失效。`);
+        rt.authOp = null;
+      }
+      rt.status = "disabled";
+    } else {
+      // P1-1 FIX: Re-enabling restores accurate prior error kind instead of blindly forcing needs-auth!
+      if (rt.errorKind === "static-header-401") rt.status = "auth-failed";
+      else if (rt.errorKind === "forbidden-403") rt.status = "forbidden";
+      else if (rt.errorKind === "oauth-expired") rt.status = "needs-auth";
+      else rt.status = "pending";
+    }
+  }
+  toast(
+    orig.disabledInProject
+      ? `已在此项目停用 ${serverName}（持久化至 projects[path].disabledMcpServers，已同步刷新同项目全部会话并阻断调用）`
+      : `已在此项目重新启用 ${serverName}（已按原状态恢复并待会话同步）`,
+    orig.disabledInProject ? "warn" : "ok"
+  );
+  renderSidebar();
+  renderTerminalDock();
+}
+
+function reconnectClaudeServer(serverName) {
+  const srv = getSessionServers().find(s => s.name === serverName);
+  const cap = checkActionCapability(srv, state.backend, "reconnect");
+  if (!cap.allowed) {
+    toast(cap.reason, "warn");
+    return;
+  }
+  const rt = ensureRuntimeEntry(currentSessionKey(), serverName);
+  if (rt.status === "pending" || rt.status === "needs-reload") {
+    rt.status = "connected";
+    const cfg = state.localConfigs.find(c => c.uid === srv.uid);
+    rt.tools = cfg && cfg.tools && cfg.tools.length ? [...cfg.tools] : ["tool_1", "tool_2"];
+  }
+  toast(`已向当前 Claude 会话发送 mcp_reconnect("${serverName}")，连接正常（${(rt.tools || []).length} 工具）`, "ok");
+  renderSidebar();
+}
+
+// P1-3 FIX: Codex reload refreshes ALL sessions sharing the same Codex App Server instance!
+function reloadAllCodexMCP() {
+  if (state.backend !== "codex") return;
+  const targetProc = currentProcId("codex", state.sessionId);
+  let affectedSessions = 0;
+  for (const [sessKey, procId] of Object.entries(state.procInstances)) {
+    if (!sessKey.startsWith("codex::") || procId !== targetProc) continue;
+    affectedSessions++;
+    const sessId = sessKey.split("::")[1];
+    for (const srv of getSessionServers("codex", sessId)) {
+      if (srv.builtin || srv.disabled || srv.reservedConflict) continue;
+      const rt = ensureRuntimeEntry(sessKey, srv.name);
+      if (rt.status === "authorized-pending-reload") {
+        rt.status = "connected";
+        rt.tools = srv.name === "devops" ? ["ci_pipeline_status", "deploy_logs", "release_trigger"] : ["tool_1", "tool_2"];
+      } else if (rt.status === "needs-reload") {
+        rt.status = srv.authMode === "oauth" ? "needs-auth" : "configured-unknown";
+        if (rt.status === "needs-auth") {
+          rt.errorKind = "oauth-expired";
+          rt.incidentSeq = ++seq.incidentSeq;
+          rt.errorDetail = "已分发到 Codex，但 OAuth 凭据按客户端隔离，需在 Codex 单独授权。";
+        }
+      }
+    }
+  }
+  toast(`已执行 Codex App Server (${targetProc}) 级 /mcp reconnect，同步刷新 ${affectedSessions} 个共享会话`, "ok");
+  renderSidebar();
+}
+
+function appendChatStatusNote(text) {
+  const chat = document.getElementById("chatScroll");
+  const note = document.createElement("div");
+  note.className = "tool-pill";
+  note.style.borderColor = "var(--success-bd)";
+  note.style.color = "var(--success)";
+  note.textContent = text;
+  chat.appendChild(note);
+  chat.scrollTop = chat.scrollHeight;
+}
+
+// =============================================================================
+// 5. Physical Target Matching, Frozen Preview Plan, Batch Apply & Conditional Rollback
+// =============================================================================
+// P0-2 FIX: Strict lookup by physical targetId + rawName (NEVER crosses user/project scopes!)
+function findPhysicalConfig(targetId, rawName) {
+  return state.localConfigs.find(c => c.targetId === targetId && c.rawName === rawName) || null;
+}
+
+function getTargetRelation(managed, targetId) {
+  const meta = getTargetMeta(targetId);
+  if (!meta.supportsSSE && managed.transport === "SSE") {
+    return { status: "unsupported", reason: meta.sseNote || "该目标不支持 SSE" };
+  }
+  const existing = findPhysicalConfig(targetId, managed.name);
+  const opKey = `${managed.id}::${targetId}`;
+  const pending = state.pendingOps[opKey];
+
+  if (existing) {
+    const same = computeConfigDigest(existing) === computeConfigDigest(managed);
+    if (pending && pending.op === "remove") return { status: "pending-rm", existing, same };
+    if (same) return { status: "synced", existing, same: true };
+    return { status: "drift", existing, same: false, pending };
+  }
+  if (pending && pending.op === "add") return { status: "pending-add", existing: null, same: false };
+  return { status: "unassigned", existing: null, same: false };
+}
+
+function invalidateManagedDecisions(managedId) {
+  for (const k of Object.keys(state.pendingOps)) {
+    if (k.startsWith(managedId + "::")) delete state.pendingOps[k];
+  }
+  for (const k of Object.keys(state.conflictOverrides)) {
+    if (k.startsWith(managedId + "::")) delete state.conflictOverrides[k];
+  }
+  for (const k of Object.keys(state.promoteConfirmed)) {
+    if (k.startsWith(managedId + "::")) delete state.promoteConfirmed[k];
+  }
+  state.frozenPreviewPlan = null;
+}
+
+function toggleTargetChip(managedId, targetId) {
+  const managed = state.managedServers.find(m => m.id === managedId);
+  if (!managed) return;
+  const rel = getTargetRelation(managed, targetId);
+  const meta = getTargetMeta(targetId);
+  if (rel.status === "unsupported") {
+    toast(`${meta.label} 不支持 ${managed.transport}：${rel.reason}`, "warn");
+    return;
+  }
+  const opKey = `${managedId}::${targetId}`;
+  if (rel.status === "synced") {
+    toast(`「${managed.name}」在 ${meta.label} (${meta.file}) 已同步。取消勾选不会删除已有配置；如需移除请点右侧「×」`, "warn");
+    return;
+  }
+  if (rel.status === "pending-rm") {
+    delete state.pendingOps[opKey];
+    state.frozenPreviewPlan = null;
+    toast(`已撤销从 ${meta.label} 移除「${managed.name}」的待办`, "ok");
+    renderSettingsModal();
+    return;
+  }
+  if (rel.status === "drift") {
+    if (state.pendingOps[opKey]?.op === "add") {
+      delete state.pendingOps[opKey];
+      delete state.conflictOverrides[opKey];
+    } else {
+      state.pendingOps[opKey] = { op: "add", managedId, managedRev: managed.managedRev, targetId };
+      state.conflictOverrides[opKey] = "skip";
+      toast(`已加入预览（默认跳过同名冲突，可在冻结预览中查看差异）`, "warn");
+    }
+    state.frozenPreviewPlan = null;
+    renderSettingsModal();
+    return;
+  }
+  if (rel.status === "pending-add") {
+    delete state.pendingOps[opKey];
+  } else {
+    state.pendingOps[opKey] = { op: "add", managedId, managedRev: managed.managedRev, targetId };
+  }
+  state.frozenPreviewPlan = null;
+  renderSettingsModal();
+}
+
+function stageExplicitRemove(managedId, targetId) {
+  const managed = state.managedServers.find(m => m.id === managedId);
+  if (!managed) return;
+  const existing = findPhysicalConfig(targetId, managed.name);
+  if (!existing) {
+    toast("该目标文件下已不存在此配置节点", "warn");
+    return;
+  }
+  const opKey = `${managedId}::${targetId}`;
+  // P0-3 FIX: Bind exact physicalUid + expectedRawName at stage time so rename cannot morph remove into add!
+  state.pendingOps[opKey] = {
+    op: "remove",
+    managedId,
+    managedRev: managed.managedRev,
+    targetId,
+    physicalUid: existing.uid,
+    expectedRawName: existing.rawName,
+    filePath: existing.configPath
+  };
+  state.frozenPreviewPlan = null;
+  renderSettingsModal();
+}
+
+// P0-3 + P0-4 + P0-6 FIX: Build an IMMUTABLE FrozenPreviewPlan!
+function buildFrozenPreviewPlan() {
+  const rawRows = [];
+  const pulledManagedIds = new Set();
+
+  // Pass 1: inspect every pending op and snapshot sources/targets immutably
+  for (const [opKey, opRec] of Object.entries(state.pendingOps)) {
+    const managed = state.managedServers.find(m => m.id === opRec.managedId);
+    const target = getTargetMeta(opRec.targetId);
+    if (!target) continue;
+
+    if (opRec.op === "remove") {
+      const targetNode = state.localConfigs.find(c => c.uid === opRec.physicalUid);
+      if (!targetNode) {
+        rawRows.push({
+          opKey, kind: "remove-missing", target, managedName: opRec.expectedRawName,
+          filePath: opRec.filePath, physicalNodeKey: opRec.physicalUid,
+          diffLabel: "目标节点已不存在（可能已被外部删除或重命名）",
+          actionLabel: "中止移除", sessionHint: "无变更（不会转为新增）",
+          canApply: false
+        });
+        continue;
+      }
+      rawRows.push({
+        opKey, kind: "remove", target,
+        managedId: opRec.managedId, managedName: targetNode.rawName,
+        filePath: targetNode.configPath, fileRevBefore: state.fileRevs[targetNode.configPath] || 1,
+        physicalNodeKey: targetNode.uid, existingSnapshot: JSON.parse(JSON.stringify(targetNode)),
+        diffLabel: `仅移除 ${targetNode.configPath} 中的 ${targetNode.rawName}（不动其它作用域）`,
+        actionLabel: "显式移除", sessionHint: "移除后待重载目标客户端生效",
+        canApply: true
+      });
+      continue;
+    }
+
+    if (!managed) continue;
+    const sourceSnapshot = JSON.parse(JSON.stringify(managed));
+    const physicalNodeKey = makePhysicalUid(target.id, sourceSnapshot.name);
+    const existing = findPhysicalConfig(target.id, sourceSnapshot.name);
+    const existingSnapshot = existing ? JSON.parse(JSON.stringify(existing)) : null;
+    const fileRevBefore = state.fileRevs[target.file] || 1;
+
+    if (!target.supportsSSE && sourceSnapshot.transport === "SSE") {
+      rawRows.push({
+        opKey, kind: "unsupported", target, managedId: managed.id, managedRev: managed.managedRev,
+        managedName: sourceSnapshot.name, sourceSnapshot, filePath: target.file, fileRevBefore, physicalNodeKey,
+        diffLabel: target.sseNote, actionLabel: "协议不支持", sessionHint: "不可分发", canApply: false
+      });
+      continue;
+    }
+
+    if (target.requiresVarRedaction) {
+      const issues = auditCredentials(sourceSnapshot);
+      if (issues.length > 0) {
+        rawRows.push({
+          opKey, kind: "blocked-secret", target, managedId: managed.id, managedRev: managed.managedRev,
+          managedName: sourceSnapshot.name, sourceSnapshot, filePath: target.file, fileRevBefore, physicalNodeKey,
+          secretIssues: issues,
+          diffLabel: issues.map(i => `${i.field}: ${i.reason}`).join("；"),
+          actionLabel: "暂不写入（敏感拦截）", sessionHint: "请先在编辑页改为纯变量引用", canApply: false
+        });
+        continue;
+      }
+    }
+
+    // P0-6 FIX: Project STDIO -> Global target requires explicit second confirmation bound to contentVersion!
+    const needsPromoteConfirm = Boolean(
+      sourceSnapshot.provenance &&
+      sourceSnapshot.provenance.fromScope === "project" &&
+      sourceSnapshot.transport === "STDIO" &&
+      target.isGlobal
+    );
+    const promoteKey = `${managed.id}::${managed.managedRev}::${target.id}`;
+    const isPromoteConfirmed = !needsPromoteConfirm || Boolean(state.promoteConfirmed[promoteKey]);
+
+    if (existingSnapshot) {
+      const same = computeConfigDigest(existingSnapshot) === computeConfigDigest(sourceSnapshot);
+      if (same) {
+        rawRows.push({
+          opKey, kind: "noop", target, managedId: managed.id, managedRev: managed.managedRev,
+          managedName: sourceSnapshot.name, sourceSnapshot, existingSnapshot, filePath: target.file, fileRevBefore, physicalNodeKey,
+          diffLabel: "与托管版本一致（0 差异）", actionLabel: "保留（无需写入）",
+          sessionHint: target.clientId === state.backend && target.scope === "user" ? "当前会话已核对" : "已同步",
+          canApply: false
+        });
+        continue;
+      }
+      const choice = state.conflictOverrides[opKey] || "skip";
+      if (choice === "pull") pulledManagedIds.add(managed.id);
+      const blockedPromote = choice === "overwrite" && !isPromoteConfirmed;
+      rawRows.push({
+        opKey, kind: blockedPromote ? "blocked-promote" : "conflict", conflictChoice: choice,
+        target, managedId: managed.id, managedRev: managed.managedRev,
+        managedName: sourceSnapshot.name, sourceSnapshot, existingSnapshot, filePath: target.file, fileRevBefore, physicalNodeKey,
+        needsPromoteConfirm, promoteKey, isPromoteConfirmed,
+        serializedPayload: choice === "overwrite" ? serializeForTarget(sourceSnapshot, target.id, { masked: false }) : "",
+        diffLabel: blockedPromote ? "同名冲突且含项目 STDIO 提升，需先完成全局二次确认" : "同名条目配置不一致（Drift）",
+        actionLabel: blockedPromote ? "待二次确认提升" : (choice === "skip" ? "跳过冲突（默认）" : choice === "overwrite" ? "以 Gode 覆盖（保留停用位）" : "反向拉回 Gode"),
+        sessionHint: choice === "skip" ? "不改动目标文件" : choice === "pull" ? "仅更新 Gode 托管库（含认证字段）" : "覆盖后待重载验证",
+        canApply: !blockedPromote && choice !== "skip"
+      });
+      continue;
+    }
+
+    if (!isPromoteConfirmed) {
+      rawRows.push({
+        opKey, kind: "blocked-promote", target, managedId: managed.id, managedRev: managed.managedRev,
+        managedName: sourceSnapshot.name, sourceSnapshot, existingSnapshot: null, filePath: target.file, fileRevBefore, physicalNodeKey,
+        needsPromoteConfirm: true, promoteKey, isPromoteConfirmed: false,
+        diffLabel: `来自项目 ${sourceSnapshot.provenance.sourceFile} 的 STDIO 命令，提升到全局目标需二次确认`,
+        actionLabel: "待二次确认提升", sessionHint: "未确认前禁止写入全局配置", canApply: false
+      });
+      continue;
+    }
+
+    const authHint = sourceSnapshot.authMode === "oauth"
+      ? `写入后待重载，需在 ${target.label} 单独授权（不复制 OAuth 凭据）`
+      : target.scope === "project" ? "写入后待项目信任审批" : "写入后待重载验证";
+
+    rawRows.push({
+      opKey, kind: "add", target, managedId: managed.id, managedRev: managed.managedRev,
+      managedName: sourceSnapshot.name, sourceSnapshot, existingSnapshot: null, filePath: target.file, fileRevBefore, physicalNodeKey,
+      needsPromoteConfirm, promoteKey, isPromoteConfirmed,
+      serializedPayload: serializeForTarget(sourceSnapshot, target.id, { masked: false }),
+      diffLabel: "未配置", actionLabel: `新增 ${sourceSnapshot.transport} 配置`, sessionHint: authHint,
+      canApply: true
+    });
+  }
+
+  // Pass 2 (P0-3): Split Pull from Forward Distribution for the same managedId!
+  for (const r of rawRows) {
+    if (r.managedId && pulledManagedIds.has(r.managedId) && r.kind !== "conflict" && r.canApply) {
+      r.kind = "blocked-by-pull";
+      r.canApply = false;
+      r.actionLabel = "暂缓（需先完成拉回）";
+      r.diffLabel = "同批存在对该项的「反向拉回」，禁止混批前向写入，避免偏离预览内容";
+      r.sessionHint = "拉回完成后请重新预览再分发";
+    } else if (r.managedId && pulledManagedIds.has(r.managedId) && r.kind === "conflict" && r.conflictChoice === "overwrite") {
+      r.kind = "blocked-by-pull";
+      r.canApply = false;
+      r.actionLabel = "暂缓（需先完成拉回）";
+      r.diffLabel = "同批存在对该项的「反向拉回」，请拆成两次预览";
+    }
+  }
+
+  // Pass 3 (P0-3): Physical Node Deduplication — refuse multiple actionable writes to same (file, rawName)!
+  const nodeUsage = new Map();
+  for (const r of rawRows) {
+    if (!r.canApply || (r.kind === "conflict" && r.conflictChoice === "pull")) continue;
+    if (!nodeUsage.has(r.physicalNodeKey)) nodeUsage.set(r.physicalNodeKey, []);
+    nodeUsage.get(r.physicalNodeKey).push(r);
+  }
+  for (const [, group] of nodeUsage.entries()) {
+    if (group.length > 1) {
+      for (const r of group) {
+        r.kind = "duplicate-target";
+        r.canApply = false;
+        r.actionLabel = "多源撞名阻断";
+        r.diffLabel = `多个托管条目同时指向 ${r.filePath} 的 ${r.managedName}，请先移除其一`;
+        r.sessionHint = "禁止同批相互覆盖";
+      }
+    }
+  }
+
+  const plan = {
+    planId: "plan_" + (++seq.planId),
+    createdAt: Date.now(),
+    rows: rawRows
+  };
+  state.frozenPreviewPlan = plan;
+  return plan;
+}
+
+// P0-3 + P0-5 FIX: Apply STRICTLY from FrozenPreviewPlan, single-file grouped commit, per-batch per-file ledger!
+function applyFrozenPlan(onlyRetryKeys = null, existingBatchId = null) {
+  const plan = state.frozenPreviewPlan || buildFrozenPreviewPlan();
+  if (onlyRetryKeys) {
+    state.simulateWriteFailTarget = "";
+  }
+  const actionable = plan.rows.filter(r => r.canApply && (!onlyRetryKeys || onlyRetryKeys.includes(r.opKey)));
+  if (actionable.length === 0) {
+    toast("当前预览无可执行变更", "warn");
+    return;
+  }
+
+  // Find or create batch ledger (retry appends to same batch, NEVER overwrites previous success snapshots!)
+  let batch = existingBatchId ? state.applyBatches.find(b => b.batchId === existingBatchId) : null;
+  if (!batch) {
+    batch = { batchId: "batch_" + (++seq.batchId), attempts: [], fileRecords: [] };
+    state.applyBatches.unshift(batch);
+  }
+  const attempt = { attemptNo: batch.attempts.length + 1, results: [] };
+  batch.attempts.push(attempt);
+  state.activeBatchViewId = batch.batchId;
+
+  // Separate pulls vs file mutations (and group file mutations by physical filePath!)
+  const pullRows = actionable.filter(r => r.kind === "conflict" && r.conflictChoice === "pull");
+  const fileGroups = new Map();
+  for (const r of actionable) {
+    if (r.kind === "conflict" && r.conflictChoice === "pull") continue;
+    if (!fileGroups.has(r.filePath)) fileGroups.set(r.filePath, []);
+    fileGroups.get(r.filePath).push(r);
+  }
+
+  // 1. Apply pulls (update Gode Managed Hub cleanly including auth fields!)
+  for (const r of pullRows) {
+    const m = state.managedServers.find(x => x.id === r.managedId);
+    if (!m || m.managedRev !== r.managedRev) {
+      attempt.results.push({ opKey: r.opKey, managedName: r.managedName, targetLabel: r.target.label, targetId: r.target.id, file: r.filePath, ok: false, message: "托管条目版本已变化，请重新预览。" });
+      continue;
+    }
+    const ex = r.existingSnapshot;
+    m.transport = ex.transport;
+    m.url = ex.transport === "STDIO" ? "" : (ex.url || "");
+    m.authMode = ex.transport === "STDIO" ? "none" : (ex.authMode || "none");
+    m.headerValue = ex.transport === "STDIO" ? "" : (ex.headerValue || "");
+    m.command = ex.transport === "STDIO" ? (ex.command || "") : "";
+    m.args = ex.transport === "STDIO" ? [...(ex.args || [])] : [];
+    m.env = ex.transport === "STDIO" ? { ...(ex.env || {}) } : {};
+    m.managedRev = ++seq.managedRev;
+    delete state.pendingOps[r.opKey];
+    delete state.conflictOverrides[r.opKey];
+    attempt.results.push({
+      opKey: r.opKey, managedName: r.managedName, targetLabel: r.target.label, targetId: r.target.id,
+      file: r.filePath, ok: true, postAction: "repreview",
+      message: "已将目标配置及认证字段完整拉回 Gode 托管库（未改写外部文件）。"
+    });
+  }
+
+  // 2. Apply physical file mutations grouped per filePath (single atomic commit per file!)
+  for (const [filePath, rows] of fileGroups.entries()) {
+    const expectedRev = rows[0].fileRevBefore;
+    const currentRev = state.fileRevs[filePath] || 1;
+    const targetHitFail = state.simulateWriteFailTarget && rows.some(r => r.target.id === state.simulateWriteFailTarget);
+
+    if (targetHitFail || currentRev !== expectedRev) {
+      for (const r of rows) {
+        attempt.results.push({
+          opKey: r.opKey, managedName: r.managedName, targetLabel: r.target.label, targetId: r.target.id,
+          file: filePath, ok: false,
+          message: currentRev !== expectedRev
+            ? `写入中止：${filePath} 在预览后已被外部修改（当前 v${currentRev} ≠ 预览 v${expectedRev}），请重新生成预览后再应用。`
+            : `写入中止：${filePath} 临时锁/并发写入冲突（模拟失败），原文件未改动，可重试失败项。`
+        });
+      }
+      continue;
+    }
+
+    // Snapshot ONLY this physical file's entries before mutation (NEVER snapshots runtime!)
+    const prevFileConfigs = JSON.parse(JSON.stringify(state.localConfigs.filter(c => c.configPath === filePath)));
+    const existedBefore = prevFileConfigs.length > 0;
+    const fileRevBefore = currentRev;
+
+    for (const r of rows) {
+      if (r.kind === "remove") {
+        // P0-2 FIX: Delete strictly by exact physicalNodeKey (uid)!
+        state.localConfigs = state.localConfigs.filter(c => c.uid !== r.physicalNodeKey);
+        invalidateAuthOpsForNode(r.target.clientId, r.managedName, `已从 ${filePath} 移除 ${r.managedName}`);
+        delete state.pendingOps[r.opKey];
+        attempt.results.push({
+          opKey: r.opKey, managedName: r.managedName, targetLabel: r.target.label, targetId: r.target.id,
+          file: filePath, ok: true, postAction: "reload",
+          message: `已安全移除 ${filePath} 中的 ${r.managedName}（未影响其它作用域）。`
+        });
+        continue;
+      }
+
+      // Add or Overwrite using FROZEN sourceSnapshot ONLY!
+      const src = r.sourceSnapshot;
+      const existingIdx = state.localConfigs.findIndex(c => c.uid === r.physicalNodeKey);
+      const prevNode = existingIdx >= 0 ? state.localConfigs[existingIdx] : null;
+      // P0-1 FIX: Preserve existing disabledInProject policy on overwrite & allocate fresh non-reusable cfgRev!
+      const preservedDisabled = prevNode ? prevNode.disabledInProject : false;
+      const nextNode = {
+        uid: r.physicalNodeKey,
+        targetId: r.target.id,
+        clientId: r.target.clientId,
+        scope: r.target.scope,
+        configPath: filePath,
+        projectRoot: r.target.projectRoot,
+        execCwd: src.provenance?.execCwd || r.target.projectRoot || "",
+        rawName: src.name,
+        transport: src.transport,
+        url: src.transport === "STDIO" ? "" : (src.url || ""),
+        authMode: src.transport === "STDIO" ? "none" : (src.authMode || "none"),
+        headerValue: src.transport === "STDIO" ? "" : (src.headerValue || ""),
+        command: src.transport === "STDIO" ? (src.command || "") : "",
+        args: src.transport === "STDIO" ? [...(src.args || [])] : [],
+        env: src.transport === "STDIO" ? { ...(src.env || {}) } : {},
+        disabledInProject: preservedDisabled,
+        cfgRev: ++seq.cfgRev,
+        credRev: ++seq.credRev,
+        tools: []
+      };
+      if (existingIdx >= 0) state.localConfigs[existingIdx] = nextNode;
+      else state.localConfigs.push(nextNode);
+
+      // P0-1 + P1-4 FIX: Invalidate any prior in-flight auth & mark runtime as unverified/needs-reload (NEVER fake connected!)
+      invalidateAuthOpsForNode(r.target.clientId, src.name, `配置已更新为 cfgRev=${nextNode.cfgRev}`);
+      if (r.target.clientId === "claude" || r.target.clientId === "codex") {
+        for (const sessKey of Object.keys(state.runtimeBySession)) {
+          if (!sessKey.startsWith(r.target.clientId + "::")) continue;
+          const rt = ensureRuntimeEntry(sessKey, src.name);
+          rt.tools = [];
+          rt.authOp = null;
+          if (preservedDisabled) {
+            rt.status = "disabled";
+          } else if (r.target.clientId === "codex" && src.authMode === "oauth") {
+            rt.status = "needs-auth";
+            rt.errorKind = "oauth-expired";
+            rt.incidentSeq = ++seq.incidentSeq;
+            rt.errorDetail = "已分发到 Codex，但 OAuth 凭据按客户端隔离，需在 Codex 单独授权并重载。";
+          } else {
+            rt.status = "needs-reload";
+            rt.errorKind = "";
+            rt.errorDetail = "";
+          }
+        }
+      }
+
+      delete state.pendingOps[r.opKey];
+      delete state.conflictOverrides[r.opKey];
+      attempt.results.push({
+        opKey: r.opKey, managedName: src.name, targetLabel: r.target.label, targetId: r.target.id,
+        file: filePath, ok: true,
+        postAction: !preservedDisabled && src.authMode === "oauth" && (r.target.clientId === "codex" || r.target.clientId === "claude") ? "needs-auth" : "reload",
+        message: `已单文件原子写入并重读验真（cfgRev=${nextNode.cfgRev}${preservedDisabled ? " · 已保留停用策略" : ""}）。`
+      });
+    }
+
+    const fileRevAfter = fileRevBefore + 1;
+    state.fileRevs[filePath] = fileRevAfter;
+    batch.fileRecords.push({
+      filePath,
+      targetLabel: rows[0].target.label,
+      existedBefore,
+      fileRevBefore,
+      fileRevAfter,
+      prevFileConfigs,
+      opsSummary: rows.map(r => `${r.managedName}(${r.kind})`).join(", "),
+      rolledBack: false,
+      rollbackStatus: ""
+    });
+  }
+
+  // Re-freeze remaining pending ops for clean view
+  buildFrozenPreviewPlan();
+  const okN = attempt.results.filter(x => x.ok).length;
+  const failN = attempt.results.length - okN;
+  toast(failN > 0 ? `第 ${attempt.attemptNo} 次应用：${okN} 成功，${failN} 失败（可仅重试失败项）` : `第 ${attempt.attemptNo} 次应用成功：${okN} 项变更已落盘`, failN > 0 ? "warn" : "ok");
+  renderAll();
+}
+
+// P0-5 FIX: Conditional per-file rollback across ALL attempts in batch; NEVER rolls back runtime/timers!
+function rollbackBatch(batchId) {
+  const batch = state.applyBatches.find(b => b.batchId === batchId);
+  if (!batch) return;
+  let restored = 0;
+  let skippedExternal = 0;
+
+  // Roll back in reverse application order across ALL attempts in this batch
+  for (let i = batch.fileRecords.length - 1; i >= 0; i--) {
+    const rec = batch.fileRecords[i];
+    if (rec.rolledBack) continue;
+    const liveRev = state.fileRevs[rec.filePath] || 1;
+    if (liveRev !== rec.fileRevAfter) {
+      rec.rollbackStatus = `跳过：检测到 ${rec.filePath} 在分发后被外部修改（当前 v${liveRev} ≠ 写后 v${rec.fileRevAfter}），已保护他人改动并保留恢复材料`;
+      skippedExternal++;
+      continue;
+    }
+
+    // Restore ONLY this file's configs (allocate fresh cfgRevs so old callbacks stay dead!)
+    const prevAffectedNames = new Set([
+      ...state.localConfigs.filter(c => c.configPath === rec.filePath).map(c => `${c.clientId}::${c.rawName}`),
+      ...rec.prevFileConfigs.map(c => `${c.clientId}::${c.rawName}`)
+    ]);
+    state.localConfigs = state.localConfigs.filter(c => c.configPath !== rec.filePath);
+    for (const c of rec.prevFileConfigs) {
+      state.localConfigs.push({ ...JSON.parse(JSON.stringify(c)), cfgRev: ++seq.cfgRev });
+    }
+    state.fileRevs[rec.filePath] = liveRev + 1;
+    rec.rolledBack = true;
+    rec.rollbackStatus = `已回滚至写前快照（新文件版本 v${state.fileRevs[rec.filePath]}，运行时未受干扰）`;
+    restored++;
+
+    // Notice: we DO NOT touch runtimeBySession / authOp / timers / approvals — only mark stale if needed!
+    for (const key of prevAffectedNames) {
+      const [cid, name] = key.split("::");
+      for (const sessKey of Object.keys(state.runtimeBySession)) {
+        if (!sessKey.startsWith(cid + "::")) continue;
+        const rt = state.runtimeBySession[sessKey]?.[name];
+        if (rt && !rt.authOp && rt.status === "connected") {
+          rt.status = "needs-reload";
+        }
+      }
+    }
+  }
+
+  buildFrozenPreviewPlan();
+  if (skippedExternal > 0) {
+    toast(`条件回滚完成：${restored} 个文件已恢复，${skippedExternal} 个文件因外部改动已跳过保护`, "warn");
+  } else {
+    toast(`批次 ${batch.batchId} 已条件回滚全部 ${restored} 个成功文件（未篡改任何运行时登录态或定时器）`, "ok");
+  }
+  renderAll();
+}
+
+function simulateExternalFileEdit(filePath) {
+  state.fileRevs[filePath] = (state.fileRevs[filePath] || 1) + 1;
+  toast(`已模拟外部客户端修改了 ${filePath}（当前版本 v${state.fileRevs[filePath]}），回滚或提交时将触发版本保护`, "warn");
+  renderDiffModal();
+}
+
+// =============================================================================
+// 6. Acceptance Scenarios (Explicit Reset vs Preview, No Silent Auto-Apply!)
+// =============================================================================
+function runScenario(num) {
+  resetDemoWorkspaceData();
+  state.settingsTab = "hub";
+  document.getElementById("settingsModal").classList.add("open");
+
+  if (num === 1) {
+    state.pendingOps["mg_devops::claude-user"] = { op: "add", managedId: "mg_devops", managedRev: state.managedServers[0].managedRev, targetId: "claude-user" };
+    state.pendingOps["mg_devops::codex-user"] = { op: "add", managedId: "mg_devops", managedRev: state.managedServers[0].managedRev, targetId: "codex-user" };
+    state.pendingOps["mg_devops::cursor-user"] = { op: "add", managedId: "mg_devops", managedRev: state.managedServers[0].managedRev, targetId: "cursor-user" };
+    state.pendingOps["mg_devops::claude-project"] = { op: "add", managedId: "mg_devops", managedRev: state.managedServers[0].managedRev, targetId: "claude-project" };
+    state.conflictOverrides["mg_devops::cursor-user"] = "skip";
+    openDiffModal();
+    toast("场景 1（已重置样例）：4 目标冻结预览（保留 / 新增 / 冲突跳过 / 敏感白名单拦截）", "warn");
+  } else if (num === 2) {
+    toast("场景 2（已重置样例）：请看 sentry 卡片中「Codex 用户」因 sse=false 置灰禁用，且项目 .mcp.json 正确显示已同步", "warn");
+    renderAll();
+  } else if (num === 3) {
+    state.pendingOps["mg_devops::codex-user"] = { op: "add", managedId: "mg_devops", managedRev: state.managedServers[0].managedRev, targetId: "codex-user" };
+    state.pendingOps["mg_devops::antigravity-user"] = { op: "add", managedId: "mg_devops", managedRev: state.managedServers[0].managedRev, targetId: "antigravity-user" };
+    state.simulateWriteFailTarget = "antigravity-user";
+    openDiffModal();
+    toast("场景 3（已重置样例）：预设 Antigravity 写入失败；应用→重试失败项→整批回滚将撤回全部 2 个文件", "warn");
+  } else if (num === 4) {
+    // No silent auto-apply! Opens preview waiting for explicit user click!
+    state.pendingOps["mg_devops::codex-user"] = { op: "add", managedId: "mg_devops", managedRev: state.managedServers[0].managedRev, targetId: "codex-user" };
+    openDiffModal();
+    toast("场景 4（已重置样例）：请点击「应用已选变更」将 devops 分发到 Codex，再验证独立授权与隔离", "ok");
+  } else if (num === 5) {
+    state.pendingOps["mg_devops::claude-user"] = { op: "add", managedId: "mg_devops", managedRev: state.managedServers[0].managedRev, targetId: "claude-user" };
+    openDiffModal();
+    toast("场景 5（已重置样例）：Claude 用户级 devops 已核对 0 差异（幂等，应用按钮禁用）", "ok");
+  }
+}
+
+// =============================================================================
+// 7. Rendering (Split Sidebar / Terminal / Settings / Diff to Preserve Form Drafts!)
+// =============================================================================
+function renderAll() {
+  document.documentElement.style.setProperty("--sidebar-w", state.sidebarWidth + "px");
+  // P2-1 FIX: Unified < 340px narrow breakpoint matching design doc!
+  document.getElementById("aiSidebar").classList.toggle("narrow", state.sidebarWidth < 340);
+
+  renderSidebar();
+  renderTerminalDock();
+  if (document.getElementById("settingsModal").classList.contains("open")) renderSettingsModal();
+  if (document.getElementById("diffModalScrim").classList.contains("open")) renderDiffModal();
+  if (document.getElementById("confirmModalScrim").classList.contains("open")) renderConfirmModal();
+}
+
+function renderTerminalDock() {
+  const dock = document.getElementById("termDock");
+  if (state.termSessions.length === 0) {
+    dock.classList.remove("open");
+    return;
+  }
+  const active = state.termSessions.find(t => t.termId === state.activeTermId) || state.termSessions[state.termSessions.length - 1];
+  state.activeTermId = active.termId;
+
+  document.getElementById("termTabs").innerHTML = state.termSessions.map(t => {
+    const dot = t.status === "running" ? "warn" : t.status === "done" ? "ok" : "err";
+    return `<button class="term-tab ${t.termId === active.termId ? "active" : ""}" data-action="select-term" data-termid="${esc(t.termId)}"><span class="dot ${dot}"></span>#${t.opSeq} ${esc(t.backend)}:${esc(t.serverName)}</button>`;
+  }).join("");
+  document.getElementById("termOut").textContent = active.lines.join("\n");
+  const cancelBtn = document.getElementById("btnTermCancel");
+  cancelBtn.disabled = active.status !== "running";
+  cancelBtn.textContent = active.status === "running" ? `取消 (#${active.opSeq})` : `已结束 (${active.status})`;
+}
+
+function renderSidebar() {
+  const list = getSessionServers();
+  const activeEnabled = list.filter(s => !s.disabled && !s.reservedConflict);
+  const disabledList = list.filter(s => s.disabled && !s.reservedConflict);
+  const connectedCount = activeEnabled.filter(s => s.status === "connected").length;
+  const issueServers = activeEnabled.filter(s => s.status === "needs-auth" || s.status === "auth-failed" || s.status === "forbidden");
+  const reloadCount = activeEnabled.filter(s => s.status === "needs-reload" || s.status === "authorized-pending-reload").length;
+  const unknownCount = activeEnabled.filter(s => s.status === "configured-unknown" || s.status === "pending").length;
+
+  const bInfo = {
+    claude: ["Claude", "Opus · 平衡 ▾", "输入消息，或 /mcp、/mcp auth devops、/mcp reconnect devops...", "支持 /mcp auth <名称> · /mcp reconnect <名称>"],
+    codex:  ["Codex (ACP)", "GPT-5.3 · High ▾", "输入消息，或 /mcp、/mcp auth <名称>、无参 /mcp reconnect...", "Codex 仅支持无参 /mcp reconnect"],
+    direct: ["直连 API", "DeepSeek · M3 待启用 ▾", "输入消息，或输入 /mcp 查看内置 gode 状态...", "直连 API 原生外部 MCP 归属 M3"]
+  }[state.backend];
+
+  document.getElementById("sessionTitleLabel").textContent = `✦ 排查 CI 构建失败 · ${state.sessionId === "sess_1" ? "会话 1" : "会话 2"}`;
+  document.getElementById("aiBackendLabel").innerHTML = `<span class="dot ${state.backend === "direct" ? "off" : "ok"}"></span><span class="trunc">${esc(bInfo[0])} ▾</span>`;
+  document.getElementById("modelLabel").textContent = bInfo[1];
+  document.getElementById("composerInput").placeholder = bInfo[2];
+  document.getElementById("popFootHint").textContent = bInfo[3];
+  document.getElementById("slashScopeBadge").textContent = `${bInfo[0]} · ${state.sessionId}`;
+
+  // Status Pill
+  const pill = document.getElementById("mcpStatusPill");
+  pill.className = "mcp-status-pill" + (issueServers.length ? " needs-auth" : "") + (state.popover === "mcp" ? " open" : "");
+  if (state.backend === "direct") {
+    pill.innerHTML = `<span class="dot ok"></span> MCP 1/1 · 仅内置`;
+  } else if (issueServers.length > 0) {
+    pill.innerHTML = `⚠ MCP ${connectedCount}/${activeEnabled.length} · ${issueServers.length} 异常`;
+  } else if (reloadCount > 0) {
+    pill.innerHTML = `<span class="dot warn"></span> MCP ${connectedCount}/${activeEnabled.length} · ${reloadCount} 待重载`;
+  } else if (unknownCount > 0) {
+    pill.innerHTML = `<span class="dot unknown"></span> MCP ${connectedCount}/${activeEnabled.length} · ${unknownCount} 未知`;
+  } else {
+    pill.innerHTML = `<span class="dot ok"></span> MCP ${connectedCount}/${activeEnabled.length}`;
+  }
+
+  // Sticky Stack (Session-bound Approval Card + Independent Per-Incident Recovery Cards)
+  const stack = document.getElementById("stickyStack");
+  let stackHTML = "";
+  const ap = state.pendingApproval;
+  if (ap && ap.backend === state.backend && ap.sessionId === state.sessionId) {
+    stackHTML += `
+      <div class="recovery-card approval-card">
+        <div class="recovery-top">
+          <span class="recovery-title">🛡 命令审批 (${esc(ap.reqId)}) · ${esc(ap.cmd)}</span>
+          <span class="tag violet">待决</span>
+        </div>
+        <div class="recovery-desc">绑定当前后端与会话。待决期间无法发起新工具执行，只读 /mcp 查询不夺取审批焦点。</div>
+        <div class="recovery-actions">
+          <button class="pill-btn primary sm" data-action="resolve-approval" data-decision="allow">允许本次</button>
+          <button class="pill-btn sm" data-action="resolve-approval" data-decision="deny">拒绝</button>
+        </div>
+      </div>`;
+  }
+
+  for (const srv of issueServers) {
+    const cardKey = `${currentSessionKey()}::${srv.name}::${srv.errorKind || srv.status}`;
+    if (state.dismissedCards[cardKey] === srv.incidentSeq) continue;
+
+    const busyStage = srv.authOp?.stage || "";
+    const isStaticHeader = srv.errorKind === "static-header-401";
+    const isForbidden = srv.errorKind === "forbidden-403";
+    const cliName = state.backend === "codex" ? "codex" : "claude";
+    const cardTone = isForbidden ? "err-card" : "";
+
+    let titleText = `⚠ ${srv.name} MCP 登录已失效`;
+    let descText = srv.errorDetail || "OAuth 令牌已过期或被拒绝。授权完成后先确认退出码，再按配置版本复查本会话连接。";
+    if (busyStage === "browser") {
+      descText = `[步骤 1/2] 等待 ${state.backend.toUpperCase()} (${state.sessionId}) 浏览器回调 (op=#${srv.authOp.opSeq})...`;
+    } else if (busyStage === "verifying") {
+      descText = `[步骤 2/2] CLI 授权完成，正在校验 cfgRev 与进程实例并复查工具...`;
+    } else if (isStaticHeader) {
+      titleText = `🔑 ${srv.name} 静态凭据无效 (401)`;
+      descText = "静态请求头认证不能走 OAuth；请前往设置更新凭据并重新应用配置。";
+    } else if (isForbidden) {
+      titleText = `⛔ ${srv.name} 权限不足 (403)`;
+      descText = `账号已登录但缺少权限 scope：${(srv.missingScopes || ["deploy:read"]).join(", ")}。`;
+    }
+
+    let primaryBtn = "";
+    let secondaryInline = "";
+    let trayBtns = "";
+    const isTrayOpen = state.openOverflowCard === cardKey;
+
+    if (isStaticHeader) {
+      primaryBtn = `<button class="pill-btn primary sm" data-action="open-settings-edit" data-name="${esc(srv.name)}">更新凭据</button>`;
+      secondaryInline = `<button class="pill-btn ghost sm hide-narrow" data-action="dismiss-card" data-card-key="${esc(cardKey)}" data-incident="${srv.incidentSeq}">忽略</button>`;
+      trayBtns = `<button data-action="dismiss-card" data-card-key="${esc(cardKey)}" data-incident="${srv.incidentSeq}">忽略此条提醒</button>`;
+    } else if (isForbidden) {
+      primaryBtn = `<button class="pill-btn sm" data-action="open-settings-local">查看配置与权限</button>`;
+      secondaryInline = `<button class="pill-btn ghost sm hide-narrow" data-action="dismiss-card" data-card-key="${esc(cardKey)}" data-incident="${srv.incidentSeq}">忽略</button>`;
+      trayBtns = `<button data-action="dismiss-card" data-card-key="${esc(cardKey)}" data-incident="${srv.incidentSeq}">忽略此条提醒</button>`;
+    } else {
+      primaryBtn = `<button class="pill-btn primary sm" ${busyStage ? "disabled" : ""} data-action="auth-bg" data-name="${esc(srv.name)}">${
+        busyStage === "browser" ? '<span class="spin">↻</span> 步骤 1/2 等待授权...' :
+        busyStage === "verifying" ? '<span class="spin">↻</span> 步骤 2/2 复查中...' :
+        `登录 ${esc(srv.name)}`
+      }</button>`;
+      secondaryInline = `
+        <button class="pill-btn sm hide-narrow" ${busyStage ? "disabled" : ""} data-action="auth-term" data-name="${esc(srv.name)}">终端 (${cliName})</button>
+        <button class="pill-btn ghost sm hide-narrow" data-action="dismiss-card" data-card-key="${esc(cardKey)}" data-incident="${srv.incidentSeq}">忽略</button>`;
+      trayBtns = `
+        <button ${busyStage ? "disabled" : ""} data-action="auth-term" data-name="${esc(srv.name)}">在终端登录 (${cliName} mcp login)</button>
+        <button data-action="dismiss-card" data-card-key="${esc(cardKey)}" data-incident="${srv.incidentSeq}">忽略此条提醒</button>`;
+    }
+
+    stackHTML += `
+      <div class="recovery-card ${cardTone}">
+        <div class="recovery-top">
+          <span class="recovery-title" title="${esc(titleText)}">${esc(titleText)}</span>
+          <span class="tag">${esc(srv.scopeLabel)}</span>
+        </div>
+        <div class="recovery-desc">${esc(descText)}</div>
+        <div class="recovery-actions">
+          ${primaryBtn}
+          ${secondaryInline}
+          <button class="pill-btn sm show-narrow-only" data-action="toggle-overflow" data-card-key="${esc(cardKey)}" aria-expanded="${isTrayOpen}" title="更多操作">⋯</button>
+        </div>
+        <div class="overflow-tray show-narrow-only ${isTrayOpen ? "open" : ""}">${trayBtns}</div>
+      </div>`;
+  }
+  stack.innerHTML = stackHTML;
+
+  // Popovers visibility
+  document.getElementById("mcpPopover").classList.toggle("open", state.popover === "mcp");
+  document.getElementById("slashPopover").classList.toggle("open", state.popover === "slash");
+
+  // /mcp Popover Summary
+  const parts = [`${bInfo[0]} · ${connectedCount}/${activeEnabled.length} 已连接`];
+  if (issueServers.length) parts.push(`${issueServers.length} 异常`);
+  if (reloadCount) parts.push(`${reloadCount} 待重载`);
+  if (disabledList.length) parts.push(`${disabledList.length} 已停用`);
+  document.getElementById("popSummaryBadge").textContent = parts.join(" · ");
+
+  const popNotice = document.getElementById("popNotice");
+  if (state.backend === "codex") {
+    popNotice.style.display = "flex";
+    popNotice.innerHTML = `
+      <span>Codex 列表仅反映配置（非实时在线）；M1 不写盘停用。重载影响当前 App Server 全部会话。</span>
+      <button class="pill-btn sm" data-action="codex-reload-all">↻ 重载 Codex MCP</button>`;
+  } else if (state.backend === "direct") {
+    popNotice.style.display = "flex";
+    popNotice.innerHTML = `<span>直连 API 原生外部 MCP 客户端归属 M3；当前仅内置 gode 可用。</span>`;
+  } else {
+    popNotice.style.display = "none";
+  }
+
+  // /mcp Popover Rows
+  document.getElementById("popServerList").innerHTML = list.map(s => {
+    const busy = !!s.authOp;
+    const dotCls = s.reservedConflict ? "err" : s.disabled ? "off" :
+      s.status === "connected" ? "ok" :
+      s.status === "pending" || s.status === "configured-unknown" ? "unknown" :
+      s.status === "forbidden" ? "err" : "warn";
+
+    const statusText = s.reservedConflict ? "与内置 gode 冲突 · 已隔离" :
+      s.disabled ? (state.backend === "claude" ? "已在此项目停用" : "配置已停用") :
+      s.status === "connected" ? `已连接 · ${s.tools.length} 工具` :
+      s.status === "pending" ? "待会话连接（加载中）" :
+      s.status === "configured-unknown" ? "已配置 · 连接未知" :
+      s.status === "needs-reload" ? "配置已更新 · 待重载验证" :
+      s.status === "authorized-pending-reload" ? "已授权 · 待重载 Codex MCP" :
+      s.errorKind === "static-header-401" ? "静态请求头无效 (401)" :
+      s.errorKind === "forbidden-403" ? `权限不足 (403)` :
+      "OAuth 过期 · 需重新登录";
+
+    let rightHTML = "";
+    if (s.builtin) {
+      rightHTML = `<span class="tag ok">内置</span>`;
+    } else if (s.reservedConflict) {
+      rightHTML = `<span class="tag err">已隔离</span>`;
+    } else if (state.backend === "direct") {
+      rightHTML = `<span class="tag">M3</span>`;
+    } else {
+      const authCap = checkActionCapability(s, state.backend, "auth");
+      const reconnCap = checkActionCapability(s, state.backend, "reconnect");
+      const toggleCap = checkActionCapability(s, state.backend, "toggle-disable");
+
+      const authBtn = authCap.allowed && (s.status === "needs-auth" || s.errorKind === "oauth-expired")
+        ? `<button class="pill-btn primary sm" ${busy ? "disabled" : ""} data-action="auth-bg" data-name="${esc(s.name)}">${busy ? '<span class="spin">↻</span>' : "登录"}</button>`
+        : (!s.disabled && s.errorKind === "static-header-401")
+          ? `<button class="pill-btn warn sm" data-action="open-settings-edit" data-name="${esc(s.name)}">改凭据</button>`
+          : "";
+      const reconnBtn = state.backend === "claude" && reconnCap.allowed
+        ? `<button class="icon-btn" title="热重连 ${esc(s.name)}" data-action="claude-reconnect" data-name="${esc(s.name)}">↻</button>` : "";
+      const switchCtrl = toggleCap.allowed
+        ? `<button class="switch ${s.disabled ? "" : "on"}" title="${s.disabled ? "在此项目重新启用" : "在此项目停用 (持久化至项目配置)"}" data-action="toggle-disable" data-name="${esc(s.name)}"></button>`
+        : `<span class="tag" title="${esc(toggleCap.reason)}">只读</span>`;
+      rightHTML = `${authBtn}<button class="icon-btn" title="详情与工具" data-action="toggle-tools" data-name="${esc(s.name)}">⋯</button>${reconnBtn}${switchCtrl}`;
+    }
+
+    const rKey = `${currentSessionKey()}::${s.name}`;
+    const drawerHTML = state.expandedTools[rKey] ? `
+      <div class="mcp-tools-drawer">
+        <div>物理文件：<code>${esc(s.configPath)}</code> · cfgRev=<code>${s.cfgRev}</code> · 协议：<code>${esc(s.transport)}</code></div>
+        ${s.tools.length > 0
+          ? `<div class="tool-tags">${s.tools.map(t => `<span class="tool-tag">${esc(t)}</span>`).join("")}</div>`
+          : `<div>当前无已确认工具列表（注：工具自报 ReadOnlyHint 仅限展示，不用于放行审批）。</div>`}
+      </div>` : "";
+
+    return `
+      <div class="mcp-row ${!s.disabled && (s.status === "needs-auth" || s.status === "auth-failed") ? "warn-row" : (s.reservedConflict || (!s.disabled && s.status === "forbidden")) ? "err-row" : ""}">
+        <div class="mcp-row-main">
+          <span class="dot ${dotCls}"></span>
+          <div class="mcp-meta" data-action="toggle-tools" data-name="${esc(s.name)}">
+            <div class="mcp-name"><span class="mcp-name-text" title="${esc(s.name)}">${esc(s.name)}</span></div>
+            <div class="mcp-sub" title="${esc(s.scopeLabel + " · " + s.transport + " · " + statusText)}">${esc(s.scopeLabel)} · ${esc(s.transport)} · ${esc(statusText)}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">${rightHTML}</div>
+        </div>
+        ${drawerHTML}
+      </div>`;
+  }).join("");
+
+  // P2-2 FIX: Backend-accurate slash list (Direct API hides external auth/reconnect!)
+  const slashItems = [{ cmd: "/mcp", desc: "打开当前会话 MCP 状态面板" }];
+  if (state.backend === "claude") {
+    slashItems.push(
+      { cmd: "/mcp auth devops", desc: "按名称校验能力并发起 devops OAuth 登录" },
+      { cmd: "/mcp auth billing-api", desc: "测试能力分流：静态头 401 拒绝走 OAuth" },
+      { cmd: "/mcp auth github", desc: "测试：当前会话不存在 github 时的明确反馈" },
+      { cmd: "/mcp reconnect devops", desc: "Claude 单服务热重连 devops" }
+    );
+  } else if (state.backend === "codex") {
+    slashItems.push(
+      { cmd: "/mcp auth devops", desc: "按名称发起 Codex 独立 OAuth 登录" },
+      { cmd: "/mcp auth postgres-local", desc: "测试能力分流：无认证 STDIO 拒绝登录" },
+      { cmd: "/mcp reconnect", desc: "Codex 无参重载当前 App Server 全部 MCP" },
+      { cmd: "/mcp reconnect postgres-local", desc: "测试保护：带服务名调用直接拒绝（零副作用）" }
+    );
+  }
+  slashItems.push({ cmd: "/mcp settings", desc: "打开「设置 › AI 与 MCP」托管与分发矩阵" });
+
+  document.getElementById("slashList").innerHTML = slashItems.map((it, i) => `
+    <div class="slash-item ${i === 0 ? "active" : ""}" data-action="run-slash" data-cmd="${esc(it.cmd)}">
+      <span class="slash-cmd">${esc(it.cmd)}</span>
+      <span class="slash-desc">${esc(it.desc)}</span>
+    </div>`).join("");
+}
+
+// =============================================================================
+// 8. Settings Modal & Form Rendering (Draft-Preserving)
+// =============================================================================
+function renderSettingsModal() {
+  document.querySelectorAll("#settingsTabSeg button").forEach(b => {
+    b.classList.toggle("active", b.dataset.tab === state.settingsTab);
+  });
+
+  const body = document.getElementById("settingsBody");
+  const pendingBar = document.getElementById("pendingBar");
+  const pendingCount = Object.keys(state.pendingOps).length;
+  const viewBatchBtn = document.getElementById("btnViewLastBatch");
+  viewBatchBtn.style.display = state.applyBatches.length > 0 ? "inline-flex" : "none";
+
+  if (state.settingsTab === "hub") {
+    pendingBar.style.display = "flex";
+    document.getElementById("pendingSummary").textContent = pendingCount > 0
+      ? `已暂存 ${pendingCount} 项分发/移除待办（取消勾选不删已有配置；应用前冻结预览快照）`
+      : "当前无待办变更。勾选目标加入待办，或点已有同步项右侧「×」显式移除。";
+    document.getElementById("btnDiscardPending").disabled = pendingCount === 0;
+    document.getElementById("btnOpenDiffPreview").disabled = pendingCount === 0;
+
+    body.innerHTML = `
+      <div class="scenario-strip">
+        <span style="font-weight:600;font-size:11.2px;color:var(--muted)">重置样例并运行验收场景：</span>
+        <button class="pill-btn sm warn" data-action="scenario" data-num="1">1. 4目标冲突+敏感拦截</button>
+        <button class="pill-btn sm" data-action="scenario" data-num="2">2. Codex 禁 SSE</button>
+        <button class="pill-btn sm danger" data-action="scenario" data-num="3">3. 失败重试+整批回滚</button>
+        <button class="pill-btn sm" data-action="scenario" data-num="4">4. 分发预览→单独授权</button>
+        <button class="pill-btn sm ok" data-action="scenario" data-num="5">5. 核对 0 差异</button>
+      </div>
+
+      <div class="set-card">
+        <div class="set-card-title">
+          <span>Gode 外部 MCP 托管库与物理目标分发矩阵</span>
+          <div style="display:flex;gap:6px">
+            <button class="pill-btn sm" data-action="switch-tab" data-tab="local">从本地只读发现收编...</button>
+            <button class="pill-btn sm primary" data-action="open-add-form">+ 添加 MCP</button>
+          </div>
+        </div>
+        <div class="sub-hint">
+          精确区分 <b>Claude 用户 (~/.claude.json)</b> 与 <b>项目 .mcp.json (&lt;repo&gt;/.mcp.json)</b> 物理节点；展示层零明文；项目 STDIO 提升到用户级全局前须二次确认。
+        </div>
+
+        ${renderFormHTML()}
+
+        <div style="display:flex;flex-direction:column;gap:9px">
+          ${state.managedServers.map(m => renderManagedCardHTML(m)).join("")}
+        </div>
+      </div>`;
+  } else if (state.settingsTab === "local") {
+    pendingBar.style.display = "none";
+    const resolved = getResolvedLocalConfigs().filter(c => state.localFilter === "all" || c.targetId === state.localFilter);
+    body.innerHTML = `
+      <div class="banner-info">
+        <span><b>纯静态只读扫描（与 ACP 预热彻底解耦）</b>：打开、筛选、刷新与复制均不启动任何外部 CLI 或 STDIO 进程；展示层自动掩码敏感参数。</span>
+      </div>
+      <div class="set-card">
+        <div class="set-card-title">
+          <span>本机物理配置文件发现列表</span>
+          <div class="seg">
+            <button class="${state.localFilter === "all" ? "active" : ""}" data-action="local-filter" data-filter="all">全部 (${state.localConfigs.length})</button>
+            <button class="${state.localFilter === "claude-user" ? "active" : ""}" data-action="local-filter" data-filter="claude-user">Claude 用户</button>
+            <button class="${state.localFilter === "claude-project" ? "active" : ""}" data-action="local-filter" data-filter="claude-project">项目 .mcp.json</button>
+            <button class="${state.localFilter === "codex-user" ? "active" : ""}" data-action="local-filter" data-filter="codex-user">Codex</button>
+            <button class="${state.localFilter === "cursor-user" ? "active" : ""}" data-action="local-filter" data-filter="cursor-user">Cursor</button>
+            <button class="${state.localFilter === "antigravity-user" ? "active" : ""}" data-action="local-filter" data-filter="antigravity-user">Antigravity</button>
+          </div>
+        </div>
+        <table class="disc-table">
+          <thead>
+            <tr>
+              <th>名称与协议</th>
+              <th>物理文件与节点</th>
+              <th>作用域与优先级</th>
+              <th>端点 / 命令（已掩码）</th>
+              <th style="text-align:right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${resolved.map(c => {
+              const masked = maskSpecForDisplay(c);
+              const ep = masked.transport === "STDIO"
+                ? `${masked.command} ${(masked.args || []).join(" ")}`
+                : `${masked.url}${masked.headerValue ? "  [" + masked.headerValue + "]" : ""}`;
+              const alreadySame = state.managedServers.some(m => m.name === c.rawName && computeConfigDigest(m) === computeConfigDigest(c));
+              return `
+                <tr class="${c.effective ? "" : "shadowed"}">
+                  <td>
+                    <div style="font-weight:600">${esc(c.rawName)}</div>
+                    <div style="margin-top:3px;display:flex;gap:4px;flex-wrap:wrap">
+                      <span class="tag">${esc(c.transport)}</span>
+                      ${c.disabledInProject ? `<span class="tag warn">项目已停用</span>` : ""}
+                      ${c.reservedConflict ? `<span class="tag err">保留名冲突</span>` : ""}
+                    </div>
+                  </td>
+                  <td>
+                    <div><b>${esc(getTargetMeta(c.targetId)?.label || c.clientId)}</b></div>
+                    <div style="font-family:var(--code-font);font-size:10.3px;color:var(--muted)">${esc(c.configPath)} · cfgRev=${c.cfgRev}</div>
+                  </td>
+                  <td>
+                    <span class="tag blue">${esc(c.scope)}</span>
+                    ${c.reservedConflict
+                      ? `<span class="tag err" style="margin-left:4px">已隔离</span>`
+                      : c.effective
+                        ? `<span class="tag ok" style="margin-left:4px">实际生效</span>`
+                        : `<span class="tag warn" style="margin-left:4px" title="被 ${esc(c.shadowedBy)} 覆盖">被覆盖</span>`}
+                  </td>
+                  <td style="font-family:var(--code-font);font-size:10.5px;color:var(--muted);max-width:240px;word-break:break-all">${esc(ep)}</td>
+                  <td style="text-align:right;white-space:nowrap">
+                    ${c.reservedConflict
+                      ? `<span class="tag err">禁止收编</span>`
+                      : alreadySame
+                        ? `<span class="tag ok">已在托管库</span>`
+                        : `<button class="pill-btn sm" data-action="copy-to-hub" data-uid="${esc(c.uid)}">复制到托管库</button>`}
+                  </td>
+                </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>`;
+  } else {
+    pendingBar.style.display = "none";
+    body.innerHTML = `
+      <div class="set-card">
+        <div class="set-card-title">
+          <span>Gode 入站 Passenger MCP 网关（仅内置 <code>gode</code>）</span>
+          <button class="pill-btn sm" data-action="copy-gw">复制配置 JSON</button>
+        </div>
+        <div class="sub-hint">
+          与上方出站外部 MCP 完全独立。M2 阶段将优先用 <code>internal/mcpconfig</code> 安全改写器替换现有 <code>clients.go</code> 的四客户端入站写入逻辑并通过全套回归测试，再开放外部 MCP 分发。
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;font-size:12px">
+          <span class="dot ok"></span><code>http://127.0.0.1:64345/mcp</code>
+          <span class="tag ok">监听中</span>
+          <span style="color:var(--muted)">外部同名 <code>gode</code> 配置将被隔离提示冲突</span>
+        </div>
+      </div>`;
+  }
+}
+
+function renderManagedCardHTML(m) {
+  const masked = maskSpecForDisplay(m);
+  const endpointText = masked.transport === "STDIO"
+    ? `$ ${masked.command} ${(masked.args || []).join(" ")}${Object.keys(masked.env || {}).length ? "  [env: " + Object.entries(masked.env).map(([k, v]) => `${k}=${v}`).join(", ") + "]" : ""}`
+    : `${masked.url}${masked.headerValue ? "  [" + masked.headerValue + "]" : ""}`;
+  const authLabel = { none: "无认证", oauth: "OAuth 2.1", header: "静态请求头", envref: "环境变量引用" }[m.authMode] || m.authMode;
+  const secretIssues = auditCredentials(m);
+
+  const chipsHTML = TARGETS.map(t => {
+    const rel = getTargetRelation(m, t.id);
+    if (rel.status === "unsupported") {
+      return `<button class="target-chip unsupported" title="${esc(rel.reason)}" data-action="toggle-target" data-mid="${esc(m.id)}" data-tid="${esc(t.id)}">⊘ ${esc(t.label)} · 禁 ${esc(m.transport)}</button>`;
+    }
+    if (rel.status === "synced") {
+      return `
+        <span class="target-chip synced" title="${esc(t.file)}">
+          <button style="color:inherit;font-size:inherit" data-action="toggle-target" data-mid="${esc(m.id)}" data-tid="${esc(t.id)}">✓ ${esc(t.label)} · 已同步</button>
+          <button class="rm-x" title="显式加入从 ${esc(t.file)} 移除的待办" data-action="stage-remove" data-mid="${esc(m.id)}" data-tid="${esc(t.id)}">×</button>
+        </span>`;
+    }
+    if (rel.status === "pending-rm") {
+      return `<button class="target-chip pending-rm" data-action="toggle-target" data-mid="${esc(m.id)}" data-tid="${esc(t.id)}">− ${esc(t.label)} · 待移除（撤销）</button>`;
+    }
+    if (rel.status === "drift") {
+      const staged = state.pendingOps[`${m.id}::${t.id}`]?.op === "add";
+      return `<button class="target-chip drift" title="目标 ${esc(t.file)} 已有同名不同配置，默认跳过" data-action="toggle-target" data-mid="${esc(m.id)}" data-tid="${esc(t.id)}">⚠ ${esc(t.label)} · ${staged ? "冲突(待预览)" : "同名冲突"}</button>`;
+    }
+    if (rel.status === "pending-add") {
+      return `<button class="target-chip pending-add" data-action="toggle-target" data-mid="${esc(m.id)}" data-tid="${esc(t.id)}">+ ${esc(t.label)} · 待分发</button>`;
+    }
+    return `<button class="target-chip" title="${esc(t.file)}" data-action="toggle-target" data-mid="${esc(m.id)}" data-tid="${esc(t.id)}">☐ ${esc(t.label)}</button>`;
+  }).join("");
+
+  return `
+    <div class="srv-card">
+      <div class="srv-card-top">
+        <div style="min-width:0;flex:1">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <b style="font-size:12.8px">${esc(m.name)}</b>
+            <span class="tag">${esc(m.transport)}</span>
+            <span class="tag blue">${esc(authLabel)}</span>
+            <span class="tag">${esc(m.originLabel)}</span>
+            ${m.provenance?.fromScope === "project" && m.transport === "STDIO" ? `<span class="tag violet">项目 STDIO · 提升全局需二次确认</span>` : ""}
+            ${secretIssues.length > 0 ? `<span class="tag warn" title="${esc(secretIssues.map(x => x.reason).join("；"))}">⚠ 含明文凭据（项目分发拦截）</span>` : ""}
+          </div>
+          <div class="srv-endpoint">${esc(endpointText)}</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0">
+          <button class="pill-btn sm" data-action="edit-managed" data-mid="${esc(m.id)}">编辑</button>
+          <button class="pill-btn sm danger" data-action="delete-managed" data-mid="${esc(m.id)}">移出托管</button>
+        </div>
+      </div>
+      <div class="matrix-row">
+        <span style="font-size:10.8px;color:var(--muted);margin-right:2px">物理目标：</span>
+        ${chipsHTML}
+      </div>
+    </div>`;
+}
+
+function renderFormHTML() {
+  if (!state.formOpen || !state.formDraft) return "";
+  const d = state.formDraft;
+  const isStdio = d.transport === "STDIO";
+  const isEdit = state.editingManagedId && state.editingManagedId !== "NEW";
+
+  return `
+    <div class="form-card" id="managedFormCard">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <b style="font-size:12.5px">${isEdit ? `编辑托管 MCP：${esc(d.name)} (rev=${state.editingManagedRev})` : "添加外部 MCP 到 Gode 托管库"}</b>
+        <span class="tag">保留名 gode 不可占用 · 后台刷新不丢草稿</span>
+      </div>
+      ${state.formError ? `<div class="form-err">${esc(state.formError)}</div>` : ""}
+      <div class="form-grid">
+        <div class="field">
+          <label>名称（仅字母/数字/下划线/连字符，禁止 gode）</label>
+          <input id="fName" data-draft-field="name" value="${esc(d.name)}" placeholder="例如 linear、devops" />
+        </div>
+        <div class="field">
+          <label>传输协议</label>
+          <div class="seg">
+            ${["HTTP", "SSE", "STDIO"].map(tr => `<button class="${d.transport === tr ? "active" : ""}" data-action="form-transport" data-val="${tr}">${tr}</button>`).join("")}
+          </div>
+        </div>
+      </div>
+      ${isStdio ? `
+        <div class="form-grid">
+          <div class="field">
+            <label>启动命令 (command)</label>
+            <input id="fCmd" data-draft-field="command" value="${esc(d.command || "")}" placeholder="npx" />
+          </div>
+          <div class="field">
+            <label>参数数组 (args，每行一项，保留空格与空串)</label>
+            <textarea id="fArgs" data-draft-field="argsText" rows="3" placeholder="-y&#10;@modelcontextprotocol/server-postgres&#10;\${DATABASE_URL}">${esc(d.argsText || "")}</textarea>
+          </div>
+        </div>
+        <div class="field">
+          <label>环境变量 (KEY=VALUE，每行一条；重复键报错；敏感值请写 \${VAR})</label>
+          <textarea id="fEnv" data-draft-field="envText" rows="2" placeholder="PGSSLMODE=disable">${esc(d.envText || "")}</textarea>
+        </div>
+      ` : `
+        <div class="form-grid">
+          <div class="field">
+            <label>服务地址 URL（需完整 http:// 或 https://）</label>
+            <input id="fUrl" data-draft-field="url" value="${esc(d.url || "")}" placeholder="https://mcp.example.com/mcp" />
+          </div>
+          <div class="field">
+            <label>认证方式（切无认证立即清空失效请求头）</label>
+            <div class="seg">
+              ${[["none","无认证"],["oauth","OAuth 2.1"],["header","静态请求头"],["envref","环境变量引用"]].map(([v, lbl]) =>
+                `<button class="${d.authMode === v ? "active" : ""}" data-action="form-auth" data-val="${v}">${lbl}</button>`
+              ).join("")}
+            </div>
+          </div>
+        </div>
+        ${d.authMode !== "none" ? `
+          <div class="field">
+            <label>
+              <span>请求头（项目分发仅允许纯 \${VAR} 引用，如 X-Org-Key: \${DEVOPS_ORG_KEY}）</span>
+              ${d.headerValue && !isPureHeaderVarRef(d.headerValue) ? `<button class="pop-link" data-action="form-fill-var-header">填入变量占位符（不直接保存）</button>` : ""}
+            </label>
+            <input id="fHeader" data-draft-field="headerValue" value="${esc(d.headerValue || "")}" placeholder="Authorization: Bearer \${API_TOKEN}" />
+          </div>
+        ` : ""}
+      `}
+      <div class="field">
+        <label>保存后加入待办（Codex 不支持 SSE 将禁用）</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          ${TARGETS.map(t => {
+            const unsupported = !t.supportsSSE && d.transport === "SSE";
+            const checked = !unsupported && (d.stageTargets || []).includes(t.id);
+            return `<button class="target-chip ${unsupported ? "unsupported" : checked ? "pending-add" : ""}" data-action="form-toggle-target" data-tid="${t.id}" ${unsupported ? `title="${esc(t.sseNote)}"` : ""}>${unsupported ? "⊘" : checked ? "✓" : "☐"} ${esc(t.label)}</button>`;
+          }).join("")}
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button class="pill-btn" data-action="form-cancel">取消</button>
+        <button class="pill-btn primary" data-action="form-save">保存到托管库</button>
+      </div>
+    </div>`;
+}
+
+// =============================================================================
+// 9. Frozen Diff Preview, Per-Batch Audit Ledger & Confirmation Modals
+// =============================================================================
+function openDiffModal(showBatchId = null) {
+  state.activeBatchViewId = showBatchId;
+  buildFrozenPreviewPlan();
+  document.getElementById("diffModalScrim").classList.add("open");
+  renderDiffModal();
+}
+
+function renderDiffModal() {
+  const plan = state.frozenPreviewPlan || buildFrozenPreviewPlan();
+  const body = document.getElementById("diffModalBody");
+  const foot = document.getElementById("diffModalFoot");
+  document.getElementById("diffModalSubtitle").textContent = `冻结计划 ${plan.planId} · 单文件合并提交 · 展示层零明文`;
+
+  let batchHTML = "";
+  const activeBatch = state.activeBatchViewId
+    ? state.applyBatches.find(b => b.batchId === state.activeBatchViewId)
+    : null;
+
+  if (activeBatch) {
+    const latestAttempt = activeBatch.attempts[activeBatch.attempts.length - 1];
+    const failedKeys = (latestAttempt?.results || []).filter(r => !r.ok).map(r => r.opKey);
+    const activeFiles = activeBatch.fileRecords.filter(f => !f.rolledBack);
+
+    batchHTML = `
+      <div class="set-card" style="border-color:${failedKeys.length ? "var(--warning-bd)" : "var(--success-bd)"}">
+        <div class="set-card-title">
+          <span>批次 ${esc(activeBatch.batchId)}（共 ${activeBatch.attempts.length} 次尝试 · 涉及 ${activeBatch.fileRecords.length} 个物理文件）</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${failedKeys.length ? `<button class="pill-btn sm primary" data-action="retry-failed" data-batchid="${esc(activeBatch.batchId)}">↻ 仅重试失败项 (${failedKeys.length})</button>` : ""}
+            ${activeFiles.length ? `<button class="pill-btn sm" data-action="sim-ext-edit" data-file="${esc(activeFiles[0].filePath)}" title="测试条件回滚遇到外部修改时停止保护">模拟外部改动 (${esc(activeFiles[0].filePath)})</button>` : ""}
+            ${activeFiles.length ? `<button class="pill-btn sm warn" data-action="rollback-batch" data-batchid="${esc(activeBatch.batchId)}">↩ 条件回滚本批全部成功文件 (${activeFiles.length})</button>` : ""}
+          </div>
+        </div>
+        ${activeBatch.attempts.map(att => `
+          <div style="font-size:11px;color:var(--muted);font-weight:600">尝试 #${att.attemptNo}：</div>
+          ${att.results.map(r => `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border-radius:7px;background:var(--card);border:1px solid ${r.ok ? "var(--success-bd)" : "var(--error-bd)"}">
+              <div style="min-width:0;flex:1">
+                <div style="font-weight:600;font-size:11.6px">${r.ok ? "✓" : "✗"} ${esc(r.managedName)} → ${esc(r.targetLabel)} <code style="font-size:10.3px;color:var(--muted)">${esc(r.file)}</code></div>
+                <div style="font-size:10.9px;color:${r.ok ? "var(--muted)" : "var(--error)"};margin-top:2px">${esc(r.message)}</div>
+              </div>
+              ${r.ok && r.postAction === "needs-auth" ? `<button class="pill-btn sm warn" data-action="jump-client-auth" data-backend="${esc(r.targetId.split("-")[0])}" data-name="${esc(r.managedName)}">去单独补授权</button>` : ""}
+            </div>`).join("")}
+        `).join("")}
+        ${activeBatch.fileRecords.some(f => f.rollbackStatus) ? `
+          <div style="font-size:11px;color:var(--muted);margin-top:4px">
+            <b>文件回滚记录：</b>
+            ${activeBatch.fileRecords.filter(f => f.rollbackStatus).map(f => `<div>• <code>${esc(f.filePath)}</code>: ${esc(f.rollbackStatus)}</div>`).join("")}
+          </div>` : ""}
+      </div>`;
+  }
+
+  const rows = plan.rows;
+  if (rows.length === 0) {
+    body.innerHTML = batchHTML + `
+      <div class="set-card" style="text-align:center;padding:22px">
+        <div style="font-weight:600;font-size:12.8px">当前无待办变更</div>
+        <div class="sub-hint" style="margin-top:4px">（注：空待办列表不等同于已核对幂等；如需核对请先勾选具体目标生成预览。）</div>
+      </div>`;
+    foot.innerHTML = `<span style="font-size:11px;color:var(--muted)">无待写入项</span><button class="pill-btn primary" data-action="close-diff">关闭</button>`;
+    return;
+  }
+
+  const actionableCount = rows.filter(r => r.canApply).length;
+  const noopCount = rows.filter(r => r.kind === "noop").length;
+  const skippedOrBlockedCount = rows.length - actionableCount - noopCount;
+  const allNoop = rows.length > 0 && noopCount === rows.length;
+
+  body.innerHTML = batchHTML + `
+    <div class="banner-info">
+      <span>当前计划已冻结（应用阶段严格写入以下内容，绝不因同批其它行发生漂移）。所有 Diff 片段与预览均与写入共用序列化器并在展示层掩码。</span>
+    </div>
+    <table class="disc-table">
+      <thead>
+        <tr><th>物理目标与文件</th><th>配置差异</th><th>本次操作</th><th>会话状态与生效时机</th></tr>
+      </thead>
+      <tbody>
+        ${rows.map(r => {
+          const isExp = !!state.expandedDiffRows[r.opKey];
+          const tone = r.kind === "add" ? "ok" : r.kind === "remove" ? "err" : r.kind === "noop" ? "blue" : "warn";
+          let ctrl = `<span class="tag ${tone}">${esc(r.actionLabel)}</span>`;
+          let extra = "";
+
+          if (r.kind === "conflict") {
+            extra = `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:5px">
+              <button class="pill-btn sm" data-action="toggle-diff-detail" data-opkey="${esc(r.opKey)}">${isExp ? "收起差异" : "查看差异"}</button>
+              <button class="pill-btn sm ${r.conflictChoice === "skip" ? "primary" : ""}" data-action="set-conflict" data-opkey="${esc(r.opKey)}" data-choice="skip">跳过</button>
+              <button class="pill-btn sm ${r.conflictChoice === "overwrite" ? "warn" : ""}" data-action="set-conflict" data-opkey="${esc(r.opKey)}" data-choice="overwrite">以 Gode 覆盖</button>
+              <button class="pill-btn sm ${r.conflictChoice === "pull" ? "ok" : ""}" data-action="set-conflict" data-opkey="${esc(r.opKey)}" data-choice="pull">拉回 Gode</button>
+            </div>`;
+          } else if (r.kind === "blocked-secret") {
+            extra = `<div style="margin-top:5px"><button class="pill-btn sm warn" data-action="edit-from-diff" data-mid="${esc(r.managedId)}">打开编辑修复敏感字段</button></div>`;
+          } else if (r.kind === "blocked-promote") {
+            extra = `<div style="margin-top:5px"><button class="pill-btn sm warn" data-action="open-promote-confirm" data-opkey="${esc(r.opKey)}">二次确认提升到全局...</button></div>`;
+          } else if (r.kind === "add" || r.kind === "remove") {
+            extra = `<div style="margin-top:5px"><button class="pill-btn sm" data-action="toggle-diff-detail" data-opkey="${esc(r.opKey)}">${isExp ? "收起片段" : "预览写入片段"}</button></div>`;
+          }
+
+          let detailRow = "";
+          if (isExp) {
+            let beforeLbl = `现有 (${r.filePath})`;
+            let afterLbl = `目标写入 (${r.filePath})`;
+            let beforeStr = r.existingSnapshot ? serializeForTarget(r.existingSnapshot, r.target.id, { masked: true }) : "(无此节点)";
+            let afterStr = r.kind === "remove" ? "(仅删除此物理节点，保留文件其余全部配置)" : serializeForTarget(r.sourceSnapshot, r.target.id, { masked: true });
+            if (r.kind === "conflict" && r.conflictChoice === "pull") {
+              beforeLbl = "Gode 托管库当前版本";
+              afterLbl = `从 ${r.target.label} (${r.filePath}) 拉回后托管版本`;
+              beforeStr = serializeForTarget(r.sourceSnapshot, r.target.id, { masked: true });
+              afterStr = serializeForTarget(r.existingSnapshot, r.target.id, { masked: true });
+            }
+            detailRow = `<tr><td colspan="4" style="padding-top:0"><div class="diff-code"><span class="diff-del">- ${esc(beforeLbl)}:\n${esc(beforeStr)}</span>\n\n<span class="diff-add">+ ${esc(afterLbl)}:\n${esc(afterStr)}</span></div></td></tr>`;
+          }
+
+          return `
+            <tr>
+              <td>
+                <div style="font-weight:600">${esc(r.managedName)} → ${esc(r.target.label)}</div>
+                <div style="font-family:var(--code-font);font-size:10.3px;color:var(--muted)">${esc(r.filePath)} · ${esc(r.target.scope)}</div>
+              </td>
+              <td style="max-width:230px;word-break:break-word">${esc(r.diffLabel)}</td>
+              <td>${ctrl}${extra}</td>
+              <td style="font-size:10.9px;color:var(--muted)">${esc(r.sessionHint)}</td>
+            </tr>${detailRow}`;
+        }).join("")}
+      </tbody>
+    </table>`;
+
+  foot.innerHTML = `
+    <span style="font-size:11.2px;color:var(--muted)">${
+      allNoop
+        ? `已核对 ${noopCount} 项均无差异（0 变更，幂等）`
+        : `可写入 <b>${actionableCount}</b> · 已核对无差异 <b>${noopCount}</b> · 跳过/阻断 <b>${skippedOrBlockedCount}</b>`
+    }</span>
+    <div style="display:flex;gap:8px">
+      <button class="pill-btn" data-action="close-diff">关闭</button>
+      <button class="pill-btn primary" ${actionableCount === 0 ? "disabled" : ""} data-action="apply-diff">应用已选变更 (${actionableCount})</button>
+    </div>`;
+}
+
+function renderConfirmModal() {
+  const cm = state.confirmModal;
+  if (!cm) return;
+  const titleEl = document.getElementById("confirmModalTitle");
+  const bodyEl = document.getElementById("confirmModalBody");
+  const footEl = document.getElementById("confirmModalFoot");
+
+  if (cm.mode === "copy-local") {
+    const c = maskSpecForDisplay(cm.cfg);
+    titleEl.textContent = "⚠ 安全确认：静态复制项目 STDIO MCP 到托管库";
+    bodyEl.innerHTML = `
+      <div>仅做静态复制入库，<b>不会自动运行命令，也不会自动获得分发到全局用户配置的权限</b>（后续若提升到用户级目标还需二次确认）：</div>
+      <div class="diff-code">来源文件: ${esc(c.configPath)}
+项目根目录: ${esc(c.projectRoot || CURRENT_PROJECT_ROOT)}
+实际执行工作目录 (cwd): ${esc(c.execCwd || c.projectRoot || CURRENT_PROJECT_ROOT)}
+服务名称: ${esc(c.rawName)}
+可执行文件: ${esc(c.command)}
+逐项参数: ${esc(JSON.stringify(c.args || []))}
+脱敏环境变量: ${esc(JSON.stringify(c.env || {}))}</div>`;
+    footEl.innerHTML = `
+      <span style="font-size:11px;color:var(--muted)">保留项目审批与工作区信任边界</span>
+      <div style="display:flex;gap:8px">
+        <button class="pill-btn" data-action="close-confirm">取消</button>
+        <button class="pill-btn warn" data-action="approve-confirm">确认静态复制入库</button>
+      </div>`;
+  } else if (cm.mode === "promote-global") {
+    const r = cm.row;
+    const m = maskSpecForDisplay(r.sourceSnapshot);
+    const p = m.provenance;
+    titleEl.textContent = `⚠ 二次确认：将项目 STDIO 提升到全局目标 (${r.target.label})`;
+    bodyEl.innerHTML = `
+      <div>该 STDIO 命令源自项目配置，即将写入<b>用户级全局文件 ${esc(r.filePath)}</b>（跨所有工作区生效）。请逐项核对执行参数与内容版本：</div>
+      <div class="diff-code">项目来源文件: ${esc(p.sourceFile)}
+原项目根目录: ${esc(p.projectRoot)}
+实际执行工作目录 (cwd): ${esc(p.execCwd)}
+目标全局文件: ${esc(r.filePath)} (${esc(r.target.label)})
+内容版本: rev=${r.managedRev} (${esc(computeConfigDigest(r.sourceSnapshot))})
+可执行文件: ${esc(m.command)}
+逐项参数: ${esc(JSON.stringify(m.args || []))}
+完整脱敏环境变量: ${esc(JSON.stringify(m.env || {}))}</div>`;
+    footEl.innerHTML = `
+      <span style="font-size:11px;color:var(--muted)">若后续编辑命令/参数/环境，本次确认自动失效</span>
+      <div style="display:flex;gap:8px">
+        <button class="pill-btn" data-action="close-confirm">取消</button>
+        <button class="pill-btn warn" data-action="approve-confirm">确认允许提升到此全局目标</button>
+      </div>`;
+  }
+}
+
+// =============================================================================
+// 10. Slash Command Router & Composer Submit (P1-1, P1-3, P1-4, P2-2)
+// =============================================================================
+function runSlashCommand(raw) {
+  state.popover = "";
+  document.getElementById("composerInput").value = "";
+  const trimmed = raw.trim();
+  const spaceIdx = trimmed.indexOf(" ");
+  const cmdHead = spaceIdx < 0 ? trimmed : trimmed.slice(0, spaceIdx);
+  const rest = spaceIdx < 0 ? "" : trimmed.slice(spaceIdx + 1).trim();
+  const subSpace = rest.indexOf(" ");
+  const sub = subSpace < 0 ? rest : rest.slice(0, subSpace);
+  const targetName = subSpace < 0 ? "" : rest.slice(subSpace + 1); // preserve exact spacing & case!
+
+  if (cmdHead === "/mcp") {
+    if (!sub || sub === "status") {
+      state.popover = "mcp";
+      renderSidebar();
+      return;
+    }
+    if (sub === "settings") {
+      document.getElementById("settingsModal").classList.add("open");
+      renderSettingsModal();
+      return;
+    }
+    if (sub === "auth") {
+      if (state.backend === "direct") {
+        toast("直连 API 原生外部 MCP（M3）尚未启用", "warn");
+        renderSidebar();
+        return;
+      }
+      if (!targetName) { toast("用法：/mcp auth <服务名称>", "warn"); renderSidebar(); return; }
+      const matches = getSessionServers().filter(s => s.name === targetName);
+      if (matches.length === 0) {
+        toast(`当前 ${state.backend.toUpperCase()} 会话中未找到名为「${targetName}」的 MCP`, "err");
+        renderSidebar();
+        return;
+      }
+      if (matches.length > 1) {
+        toast(`当前会话存在多个同名「${targetName}」，请在 /mcp 面板中选择具体来源`, "warn");
+        state.popover = "mcp";
+        renderSidebar();
+        return;
+      }
+      startAuthFlow(matches[0].name, false);
+      return;
+    }
+    if (sub === "reconnect") {
+      if (state.backend === "direct") {
+        toast("直连 API 原生外部 MCP（M3）尚未启用", "warn");
+        renderSidebar();
+        return;
+      }
+      if (state.backend === "codex") {
+        // P1-3 FIX: Refuse Codex /mcp reconnect <name> with ZERO side effects!
+        if (targetName) {
+          toast(`已拒绝（零副作用）：Codex 原生 /mcp reconnect 不支持指定服务名「${targetName}」。如需重载全部 MCP 请执行无参 /mcp reconnect`, "err");
+          renderSidebar();
+          return;
+        }
+        reloadAllCodexMCP();
+        return;
+      }
+      if (!targetName) { toast("用法：/mcp reconnect <服务名称>", "warn"); renderSidebar(); return; }
+      reconnectClaudeServer(targetName);
+      return;
+    }
+    toast(`未知 /mcp 子命令「${sub}」（不会转发给模型）`, "warn");
+    renderSidebar();
+    return;
+  }
+  toast(`未知命令「${trimmed}」（不会转发给模型）`, "warn");
+  renderSidebar();
+}
+
+function submitComposer() {
+  const input = document.getElementById("composerInput");
+  const text = input.value.trim();
+  if (!text) return;
+  if (text.startsWith("/")) { runSlashCommand(text); return; }
+
+  // P1-4 FIX: Block chat tool execution while an approval is pending in this session!
+  const ap = state.pendingApproval;
+  if (ap && ap.backend === state.backend && ap.sessionId === state.sessionId) {
+    toast(`当前会话存在待决审批 (${ap.reqId})，请先允许或拒绝审批后再发送新消息（只读 /mcp 查询仍可用）`, "warn");
+    return;
+  }
+
+  input.value = "";
+  const chat = document.getElementById("chatScroll");
+  const u = document.createElement("div");
+  u.className = "msg-user";
+  u.textContent = text;
+  chat.appendChild(u);
+
+  const devops = getSessionServers().find(s => s.name === "devops");
+  const a = document.createElement("div");
+  a.className = "msg-asst";
+
+  if (!devops) {
+    a.textContent = `当前 ${state.backend.toUpperCase()} 会话未配置 devops MCP。`;
+  } else if (devops.disabled) {
+    a.textContent = `已阻断调用：devops 在当前项目已停用（disabled）。`;
+  } else if (devops.status === "connected") {
+    const tp = document.createElement("div");
+    tp.className = "tool-pill";
+    tp.textContent = "✓ devops · ci_pipeline_status";
+    const msg = document.createElement("div");
+    msg.textContent = `已通过当前 ${state.backend.toUpperCase()} (${state.sessionId}) 调用 devops：pos_dashboard#6613 构建通过。`;
+    a.appendChild(tp);
+    a.appendChild(msg);
+  } else if (devops.status === "needs-reload" || devops.status === "authorized-pending-reload" || devops.status === "pending") {
+    a.textContent = `devops 当前状态为「${devops.status}」，尚未完成会话加载/重载验证，无法直接调用。`;
+  } else {
+    delete state.dismissedCards[`${currentSessionKey()}::devops::${devops.errorKind || devops.status}`];
+    a.textContent = `devops 在当前 ${state.backend.toUpperCase()} 会话未授权，请通过下方恢复卡完成登录。`;
+  }
+  chat.appendChild(a);
+  chat.scrollTop = chat.scrollHeight;
+  renderSidebar();
+}
+
+// =============================================================================
+// 11. Form Operations (P1-5 Field Fidelity + P1-6 Draft Sync & Existence Guard)
+// =============================================================================
+function openAddFormWithName(name) {
+  const localMatch = name ? state.localConfigs.find(c => c.rawName === name && !c.reservedConflict) : null;
+  state.editingManagedId = "NEW";
+  state.editingManagedRev = null;
+  state.formOpen = true;
+  state.formError = "";
+  state.formDraft = localMatch ? {
+    name: localMatch.rawName, transport: localMatch.transport,
+    url: localMatch.url || "", authMode: localMatch.authMode || "none",
+    headerValue: localMatch.headerValue || "", command: localMatch.command || "",
+    argsText: (localMatch.args || []).join("\n"),
+    envText: canonicalEnvEntries(localMatch.env).map(([k, v]) => `${k}=${v}`).join("\n"),
+    stageTargets: []
+  } : {
+    name: name || "", transport: "HTTP", url: "https://mcp.linear.app/mcp",
+    authMode: "oauth", headerValue: "", command: "", argsText: "", envText: "",
+    stageTargets: ["claude-user"]
+  };
+}
+
+function openEditForm(mid) {
+  const m = state.managedServers.find(x => x.id === mid);
+  if (!m) return;
+  state.editingManagedId = mid;
+  state.editingManagedRev = m.managedRev;
+  state.formOpen = true;
+  state.formError = "";
+  state.formDraft = {
+    name: m.name, transport: m.transport, url: m.url || "",
+    authMode: m.authMode || "none", headerValue: m.headerValue || "",
+    command: m.command || "",
+    argsText: (m.args || []).join("\n"),
+    envText: canonicalEnvEntries(m.env).map(([k, v]) => `${k}=${v}`).join("\n"),
+    stageTargets: []
+  };
+}
+
+function saveManagedForm() {
+  const d = state.formDraft;
+  if (!d) return;
+  const name = String(d.name || "").trim();
+  if (!name) { state.formError = "请填写 MCP 服务器名称。"; renderSettingsModal(); return; }
+  if (name.toLowerCase() === "gode") { state.formError = "「gode」为内置入站保留名称，禁止占用。"; renderSettingsModal(); return; }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
+    state.formError = "名称仅允许字母、数字、点、下划线与连字符（1–64 字符）。";
+    renderSettingsModal();
+    return;
+  }
+
+  let args = [];
+  let env = {};
+  if (d.transport === "STDIO") {
+    if (!String(d.command || "").trim()) { state.formError = "STDIO 模式必须填写启动命令 (command)。"; renderSettingsModal(); return; }
+    // P1-5 FIX: Preserve spaces and explicit args cleanly line-by-line!
+    args = d.argsText === "" ? [] : String(d.argsText).split("\n");
+    const seenEnv = new Set();
+    for (const rawLine of String(d.envText || "").split("\n")) {
+      if (!rawLine.trim()) continue;
+      const eq = rawLine.indexOf("=");
+      if (eq <= 0) { state.formError = `环境变量格式错误：「${rawLine}」，应为 KEY=VALUE`; renderSettingsModal(); return; }
+      const k = rawLine.slice(0, eq).trim();
+      const v = rawLine.slice(eq + 1);
+      if (seenEnv.has(k)) { state.formError = `环境变量存在重复键「${k}」，已拒绝静默覆盖`; renderSettingsModal(); return; }
+      seenEnv.add(k);
+      env[k] = v;
+    }
+  } else {
+    const u = String(d.url || "").trim();
+    if (!/^https?:\/\/[^\s]+$/i.test(u)) { state.formError = "请输入有效的 http:// 或 https:// 完整服务地址 URL。"; renderSettingsModal(); return; }
+  }
+
+  let savedId = state.editingManagedId;
+  let savedRev;
+  if (savedId === "NEW") {
+    if (state.managedServers.some(m => m.name === name)) {
+      state.formError = `Gode 托管库已存在名为「${name}」的条目，请直接编辑原条目。`;
+      renderSettingsModal();
+      return;
+    }
+    savedId = "mg_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 5);
+    savedRev = ++seq.managedRev;
+    state.managedServers.push({
+      id: savedId, name, managedRev: savedRev, originLabel: "Gode 托管创建", provenance: null,
+      transport: d.transport,
+      url: d.transport === "STDIO" ? "" : String(d.url || "").trim(),
+      authMode: d.transport === "STDIO" ? "none" : d.authMode,
+      headerValue: d.transport === "STDIO" || d.authMode === "none" ? "" : String(d.headerValue || "").trim(),
+      command: d.transport === "STDIO" ? String(d.command || "").trim() : "",
+      args, env
+    });
+  } else {
+    // P1-6 FIX: Verify record & version still exist before saving!
+    const m = state.managedServers.find(x => x.id === savedId);
+    if (!m) {
+      state.formError = "原托管记录已被删除，保存已中止（请新建或取消）。";
+      renderSettingsModal();
+      return;
+    }
+    if (m.managedRev !== state.editingManagedRev) {
+      state.formError = "原托管记录版本已变更，请重新打开编辑后再保存。";
+      renderSettingsModal();
+      return;
+    }
+    if (state.managedServers.some(x => x.id !== savedId && x.name === name)) {
+      state.formError = `托管库已存在另一条名为「${name}」的记录，禁止同名冲突。`;
+      renderSettingsModal();
+      return;
+    }
+    const renamedOrChanged = m.name !== name || m.transport !== d.transport || m.command !== String(d.command || "").trim();
+    m.name = name;
+    m.transport = d.transport;
+    m.url = d.transport === "STDIO" ? "" : String(d.url || "").trim();
+    m.authMode = d.transport === "STDIO" ? "none" : d.authMode;
+    m.headerValue = d.transport === "STDIO" || d.authMode === "none" ? "" : String(d.headerValue || "").trim();
+    m.command = d.transport === "STDIO" ? String(d.command || "").trim() : "";
+    m.args = args;
+    m.env = env;
+    m.managedRev = ++seq.managedRev;
+    savedRev = m.managedRev;
+    // P0-3 FIX: Invalidate stale conflict overrides, promote confirmations & rename-affected ops!
+    if (renamedOrChanged) invalidateManagedDecisions(savedId);
+    else {
+      for (const k of Object.keys(state.conflictOverrides)) if (k.startsWith(savedId + "::")) delete state.conflictOverrides[k];
+      for (const k of Object.keys(state.promoteConfirmed)) if (k.startsWith(savedId + "::")) delete state.promoteConfirmed[k];
+      state.frozenPreviewPlan = null;
+    }
+  }
+
+  for (const tid of (d.stageTargets || [])) {
+    state.pendingOps[`${savedId}::${tid}`] = { op: "add", managedId: savedId, managedRev: savedRev, targetId: tid };
+  }
+  state.formOpen = false;
+  state.formError = "";
+  toast(`已保存「${name}」到 Gode 托管库（rev=${savedRev}）`, "ok");
+  renderSettingsModal();
+}
+
+function copyLocalToManaged(cfg) {
+  if (cfg.rawName.toLowerCase() === "gode") { toast("内置保留名 gode 禁止收编", "err"); return; }
+  // P0-3 FIX: Enforce hub uniqueness (prevent creating silent colliding duplicates with same name!)
+  if (state.managedServers.some(m => m.name === cfg.rawName)) {
+    toast(`托管库已存在名为「${cfg.rawName}」的条目；如需同步差异请直接通过冲突预览的「反向拉回 Gode」更新`, "warn");
+    state.settingsTab = "hub";
+    renderSettingsModal();
+    return;
+  }
+  const id = "mg_" + cfg.rawName.replace(/[^a-z0-9_-]/gi, "_") + "_" + (++seq.managedRev);
+  state.managedServers.push({
+    id, name: cfg.rawName, managedRev: ++seq.managedRev,
+    originLabel: `复制自 ${getTargetMeta(cfg.targetId)?.label || cfg.clientId}`,
+    provenance: cfg.scope === "project" ? {
+      fromScope: "project",
+      sourceFile: cfg.configPath,
+      projectRoot: cfg.projectRoot || CURRENT_PROJECT_ROOT,
+      execCwd: cfg.execCwd || cfg.projectRoot || CURRENT_PROJECT_ROOT
+    } : null,
+    transport: cfg.transport, url: cfg.url || "", authMode: cfg.authMode || "none",
+    headerValue: cfg.headerValue || "", command: cfg.command || "",
+    args: [...(cfg.args || [])], env: { ...(cfg.env || {}) }
+  });
+  state.settingsTab = "hub";
+  toast(`已静态复制「${cfg.rawName}」到托管库（未自动分发或执行）`, "ok");
+  renderSettingsModal();
+}
+
+// =============================================================================
+// 12. Delegated Events (Zero Inline Handlers, Draft Live-Sync, Esc Focus Return)
+// =============================================================================
+document.addEventListener("input", (e) => {
+  const f = e.target.dataset?.draftField;
+  if (f && state.formDraft) {
+    state.formDraft[f] = e.target.value;
+  }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    if (state.openOverflowCard) {
+      const k = state.openOverflowCard;
+      state.openOverflowCard = "";
+      renderSidebar();
+      const trigger = document.querySelector(`[data-action="toggle-overflow"][data-card-key="${CSS.escape(k)}"]`);
+      if (trigger) trigger.focus();
+    } else if (state.popover) {
+      state.popover = "";
+      renderSidebar();
+    }
+  }
+});
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-action]");
+  if (!btn) return;
+  const act = btn.dataset.action;
+
+  if (act === "auth-bg") return startAuthFlow(btn.dataset.name, false);
+  if (act === "auth-term") { state.openOverflowCard = ""; return startAuthFlow(btn.dataset.name, true); }
+  if (act === "toggle-disable") return toggleProjectDisable(btn.dataset.name);
+  if (act === "claude-reconnect") return reconnectClaudeServer(btn.dataset.name);
+  if (act === "codex-reload-all") return reloadAllCodexMCP();
+  if (act === "select-term") { state.activeTermId = btn.dataset.termid; renderTerminalDock(); return; }
+  if (act === "dismiss-card") {
+    state.dismissedCards[btn.dataset.cardKey] = Number(btn.dataset.incident || 1);
+    state.openOverflowCard = "";
+    renderSidebar();
+    return;
+  }
+  if (act === "resolve-approval") {
+    const dec = btn.dataset.decision;
+    state.pendingApproval = null;
+    toast(dec === "allow" ? "已允许本次待决命令" : "已拒绝待决命令", dec === "allow" ? "ok" : "warn");
+    renderSidebar();
+    return;
+  }
+  if (act === "toggle-overflow") {
+    state.openOverflowCard = state.openOverflowCard === btn.dataset.cardKey ? "" : btn.dataset.cardKey;
+    renderSidebar();
+    return;
+  }
+  if (act === "toggle-tools") {
+    const k = `${currentSessionKey()}::${btn.dataset.name}`;
+    state.expandedTools[k] = !state.expandedTools[k];
+    renderSidebar();
+    return;
+  }
+  if (act === "run-slash") return runSlashCommand(btn.dataset.cmd);
+  if (act === "open-settings-local") { state.settingsTab = "local"; document.getElementById("settingsModal").classList.add("open"); renderSettingsModal(); return; }
+  if (act === "open-settings-edit") {
+    const ex = state.managedServers.find(m => m.name === btn.dataset.name);
+    state.settingsTab = "hub";
+    document.getElementById("settingsModal").classList.add("open");
+    if (ex) openEditForm(ex.id); else openAddFormWithName(btn.dataset.name);
+    renderSettingsModal();
+    return;
+  }
+  if (act === "switch-tab") { state.settingsTab = btn.dataset.tab; renderSettingsModal(); return; }
+  if (act === "local-filter") { state.localFilter = btn.dataset.filter; renderSettingsModal(); return; }
+  if (act === "copy-gw") { toast("已复制 Gode 入站 Passenger MCP 配置 JSON", "ok"); return; }
+
+  if (act === "copy-to-hub") {
+    const cfg = state.localConfigs.find(c => c.uid === btn.dataset.uid);
+    if (!cfg) return;
+    if (cfg.scope === "project" && cfg.transport === "STDIO") {
+      state.confirmModal = { mode: "copy-local", cfg };
+      document.getElementById("confirmModalScrim").classList.add("open");
+      renderConfirmModal();
+      return;
+    }
+    copyLocalToManaged(cfg);
+    return;
+  }
+
+  if (act === "toggle-target") return toggleTargetChip(btn.dataset.mid, btn.dataset.tid);
+  if (act === "stage-remove") return stageExplicitRemove(btn.dataset.mid, btn.dataset.tid);
+  if (act === "scenario") return runScenario(Number(btn.dataset.num));
+
+  if (act === "open-add-form") { openAddFormWithName(""); renderSettingsModal(); return; }
+  if (act === "edit-managed") { openEditForm(btn.dataset.mid); renderSettingsModal(); return; }
+  if (act === "delete-managed") {
+    state.managedServers = state.managedServers.filter(m => m.id !== btn.dataset.mid);
+    invalidateManagedDecisions(btn.dataset.mid);
+    toast("已从托管库移出（外部客户端已写入文件保持不动）", "ok");
+    renderSettingsModal();
+    return;
+  }
+  if (act === "form-transport") {
+    state.formDraft.transport = btn.dataset.val;
+    if (btn.dataset.val === "SSE") state.formDraft.stageTargets = (state.formDraft.stageTargets || []).filter(t => t !== "codex-user");
+    renderSettingsModal();
+    return;
+  }
+  if (act === "form-auth") {
+    state.formDraft.authMode = btn.dataset.val;
+    if (btn.dataset.val === "none") state.formDraft.headerValue = ""; // P0-4 FIX: clear stale header on switch to none!
+    renderSettingsModal();
+    return;
+  }
+  if (act === "form-fill-var-header") {
+    state.formDraft.headerValue = "X-Org-Key: ${DEVOPS_ORG_KEY}";
+    renderSettingsModal();
+    return;
+  }
+  if (act === "form-toggle-target") {
+    const tid = btn.dataset.tid;
+    const meta = getTargetMeta(tid);
+    if (!meta.supportsSSE && state.formDraft.transport === "SSE") { toast(meta.sseNote, "warn"); return; }
+    const set = new Set(state.formDraft.stageTargets || []);
+    if (set.has(tid)) set.delete(tid); else set.add(tid);
+    state.formDraft.stageTargets = [...set];
+    renderSettingsModal();
+    return;
+  }
+  if (act === "form-cancel") { state.formOpen = false; state.formError = ""; renderSettingsModal(); return; }
+  if (act === "form-save") return saveManagedForm();
+
+  // Diff Modal actions
+  if (act === "close-diff") { document.getElementById("diffModalScrim").classList.remove("open"); renderSettingsModal(); return; }
+  if (act === "toggle-diff-detail") { state.expandedDiffRows[btn.dataset.opkey] = !state.expandedDiffRows[btn.dataset.opkey]; renderDiffModal(); return; }
+  if (act === "set-conflict") {
+    state.conflictOverrides[btn.dataset.opkey] = btn.dataset.choice;
+    buildFrozenPreviewPlan();
+    renderDiffModal();
+    return;
+  }
+  if (act === "edit-from-diff") {
+    document.getElementById("diffModalScrim").classList.remove("open");
+    openEditForm(btn.dataset.mid);
+    renderSettingsModal();
+    return;
+  }
+  if (act === "open-promote-confirm") {
+    const row = state.frozenPreviewPlan?.rows.find(r => r.opKey === btn.dataset.opkey);
+    if (!row) return;
+    state.confirmModal = { mode: "promote-global", row };
+    document.getElementById("confirmModalScrim").classList.add("open");
+    renderConfirmModal();
+    return;
+  }
+  if (act === "apply-diff") return applyFrozenPlan();
+  if (act === "retry-failed") {
+    const b = state.applyBatches.find(x => x.batchId === btn.dataset.batchid);
+    const failedKeys = (b?.attempts[b.attempts.length - 1]?.results || []).filter(r => !r.ok).map(r => r.opKey);
+    return applyFrozenPlan(failedKeys, btn.dataset.batchid);
+  }
+  if (act === "rollback-batch") return rollbackBatch(btn.dataset.batchid);
+  if (act === "sim-ext-edit") return simulateExternalFileEdit(btn.dataset.file);
+  if (act === "jump-client-auth") {
+    document.getElementById("diffModalScrim").classList.remove("open");
+    document.getElementById("settingsModal").classList.remove("open");
+    state.backend = btn.dataset.backend;
+    document.querySelectorAll("#backendSeg button").forEach(b => b.classList.toggle("active", b.dataset.backend === state.backend));
+    state.popover = "mcp";
+    renderSidebar();
+    toast(`已切到 ${state.backend.toUpperCase()} 侧栏，可为 ${btn.dataset.name} 单独发起授权`, "ok");
+    return;
+  }
+
+  // Confirm Modal actions
+  if (act === "close-confirm") { state.confirmModal = null; document.getElementById("confirmModalScrim").classList.remove("open"); return; }
+  if (act === "approve-confirm") {
+    const cm = state.confirmModal;
+    state.confirmModal = null;
+    document.getElementById("confirmModalScrim").classList.remove("open");
+    if (!cm) return;
+    if (cm.mode === "copy-local") {
+      copyLocalToManaged(cm.cfg);
+    } else if (cm.mode === "promote-global") {
+      state.promoteConfirmed[cm.row.promoteKey] = true;
+      buildFrozenPreviewPlan();
+      renderDiffModal();
+      toast(`已二次确认将 ${cm.row.managedName} 提升至 ${cm.row.target.label}（仅对当前内容版本有效）`, "ok");
+    }
+    return;
+  }
+});
+
+// Static Control Bindings
+document.getElementById("backendSeg").addEventListener("click", (e) => {
+  if (!e.target.dataset.backend) return;
+  state.backend = e.target.dataset.backend;
+  state.openOverflowCard = "";
+  document.querySelectorAll("#backendSeg button").forEach(b => b.classList.toggle("active", b === e.target));
+  renderSidebar();
+});
+document.getElementById("sessionSeg").addEventListener("click", (e) => {
+  if (!e.target.dataset.sess) return;
+  state.sessionId = e.target.dataset.sess;
+  state.openOverflowCard = "";
+  document.querySelectorAll("#sessionSeg button").forEach(b => b.classList.toggle("active", b === e.target));
+  renderSidebar();
+});
+document.getElementById("widthSeg").addEventListener("click", (e) => {
+  if (!e.target.dataset.width) return;
+  state.sidebarWidth = Number(e.target.dataset.width);
+  document.querySelectorAll("#widthSeg button").forEach(b => b.classList.toggle("active", b === e.target));
+  document.documentElement.style.setProperty("--sidebar-w", state.sidebarWidth + "px");
+  document.getElementById("aiSidebar").classList.toggle("narrow", state.sidebarWidth < 340);
+});
+document.getElementById("themeSeg").addEventListener("click", (e) => {
+  if (!e.target.dataset.theme) return;
+  document.documentElement.dataset.theme = e.target.dataset.theme;
+  document.querySelectorAll("#themeSeg button").forEach(b => b.classList.toggle("active", b === e.target));
+});
+document.getElementById("settingsTabSeg").addEventListener("click", (e) => {
+  if (!e.target.dataset.tab) return;
+  state.settingsTab = e.target.dataset.tab;
+  renderSettingsModal();
+});
+
+document.getElementById("btnMultiAlert").onclick = () => {
+  state.backend = "claude";
+  document.querySelectorAll("#backendSeg button").forEach(b => b.classList.toggle("active", b.dataset.backend === "claude"));
+  const rtMap = state.runtimeBySession[currentSessionKey()];
+  const inc = ++seq.incidentSeq;
+  rtMap["devops"].status = "needs-auth";
+  rtMap["devops"].errorKind = "oauth-expired";
+  rtMap["devops"].incidentSeq = inc;
+  rtMap["billing-api"].status = "auth-failed";
+  rtMap["billing-api"].errorKind = "static-header-401";
+  rtMap["billing-api"].incidentSeq = inc;
+  rtMap["chowbus"].status = "forbidden";
+  rtMap["chowbus"].errorKind = "forbidden-403";
+  rtMap["chowbus"].missingScopes = ["logs:read", "k8s:inspect"];
+  rtMap["chowbus"].incidentSeq = inc;
+  toast("已触发 3 类独立异常（新 incidentSeq，旧忽略不会吞掉新异常）", "warn");
+  renderSidebar();
+};
+document.getElementById("btnToggleApproval").onclick = () => {
+  if (state.pendingApproval && state.pendingApproval.backend === state.backend && state.pendingApproval.sessionId === state.sessionId) {
+    state.pendingApproval = null;
+  } else {
+    state.pendingApproval = { backend: state.backend, sessionId: state.sessionId, turnId: "t_1", reqId: "req_42", cmd: "go test ./internal/mcpconfig/..." };
+  }
+  renderSidebar();
+};
+document.getElementById("btnToggleMcpPop").onclick = () => { state.popover = state.popover === "mcp" ? "" : "mcp"; renderSidebar(); };
+document.getElementById("mcpStatusPill").onclick = () => { state.popover = state.popover === "mcp" ? "" : "mcp"; renderSidebar(); };
+document.getElementById("btnPopClose").onclick = () => { state.popover = ""; renderSidebar(); };
+document.getElementById("btnPopRefresh").onclick = () => {
+  const msg = state.backend === "direct"
+    ? "直连 API 原生外部 MCP（M3）尚未启用，当前仅内置 gode 可用"
+    : state.backend === "codex"
+      ? "已只读刷新 Codex 配置列表（注：不代表实时在线状态）"
+      : `已向当前 Claude (${state.sessionId}) 发送 mcp_status 刷新状态`;
+  toast(msg, "ok");
+  renderSidebar();
+};
+document.getElementById("btnPopSettings").onclick = () => { state.popover = ""; document.getElementById("settingsModal").classList.add("open"); renderSettingsModal(); };
+document.getElementById("btnPopManage").onclick = () => { state.popover = ""; state.settingsTab = "hub"; document.getElementById("settingsModal").classList.add("open"); renderSettingsModal(); };
+document.getElementById("btnOpenSettings").onclick = () => { document.getElementById("settingsModal").classList.add("open"); renderSettingsModal(); };
+document.getElementById("btnHeadSettings").onclick = () => { document.getElementById("settingsModal").classList.add("open"); renderSettingsModal(); };
+document.getElementById("btnCloseSettings").onclick = () => document.getElementById("settingsModal").classList.remove("open");
+document.getElementById("settingsModal").addEventListener("click", (e) => { if (e.target.id === "settingsModal") e.target.classList.remove("open"); });
+
+document.getElementById("btnDiscardPending").onclick = () => {
+  state.pendingOps = {};
+  state.conflictOverrides = {};
+  state.frozenPreviewPlan = null;
+  toast("已清空待应用待办与旧冲突决定", "ok");
+  renderSettingsModal();
+};
+document.getElementById("btnViewLastBatch").onclick = () => {
+  if (state.applyBatches.length > 0) openDiffModal(state.applyBatches[0].batchId);
+};
+document.getElementById("btnOpenDiffPreview").onclick = () => openDiffModal(null);
+document.getElementById("btnCloseDiff").onclick = () => { document.getElementById("diffModalScrim").classList.remove("open"); renderSettingsModal(); };
+document.getElementById("diffModalScrim").addEventListener("click", (e) => { if (e.target.id === "diffModalScrim") { e.target.classList.remove("open"); renderSettingsModal(); } });
+document.getElementById("btnCloseConfirm").onclick = () => { state.confirmModal = null; document.getElementById("confirmModalScrim").classList.remove("open"); };
+
+document.getElementById("btnTermClose").onclick = () => document.getElementById("termDock").classList.remove("open");
+document.getElementById("btnTermCancel").onclick = cancelActiveTerminalAuth;
+
+document.getElementById("btnSlash").onclick = () => { state.popover = state.popover === "slash" ? "" : "slash"; renderSidebar(); };
+const composerInput = document.getElementById("composerInput");
+composerInput.addEventListener("input", () => {
+  const v = composerInput.value;
+  if (v === "/" || (v.startsWith("/mcp") && !v.includes(" "))) { state.popover = "slash"; renderSidebar(); }
+  else if (state.popover === "slash" && !v.startsWith("/")) { state.popover = ""; renderSidebar(); }
+});
+composerInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitComposer(); }
+  else if (e.key === "Escape") { state.popover = ""; renderSidebar(); }
+});
+document.getElementById("btnSend").onclick = submitComposer;
+
+renderAll();
+</script>
+</body>
+</html>

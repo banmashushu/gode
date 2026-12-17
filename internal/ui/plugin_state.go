@@ -836,7 +836,7 @@ func (a *App) applyPluginPersistedState(pluginID string, st godeplugin.HostPersi
 		// not reconfigure language servers or toolchains.
 		a.syncPluginConfigSnapshot()
 		if a.cfgPath != "" {
-			if err := config.Save(a.cfgPath, a.cfg); err != nil {
+			if err := config.SavePreservingManagedMCP(a.cfgPath, a.cfg); err != nil {
 				a.notifyToast(pluginID, err.Error(), "error")
 			}
 		}

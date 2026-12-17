@@ -110,6 +110,7 @@ type EventKind string
 
 const (
 	EventSessionInit      EventKind = "session_init"
+	EventMCPStatus        EventKind = "mcp_status"
 	EventThinkingDelta    EventKind = "thinking_delta"
 	EventTextDelta        EventKind = "text_delta"
 	EventToolStart        EventKind = "tool_start"
@@ -139,11 +140,14 @@ type QueuedPrompt struct {
 type Event struct {
 	Kind EventKind `json:"kind"`
 
-	// SessionInit
-	CLISessionID  string   `json:"cli_session_id,omitempty"`
-	Model         string   `json:"model,omitempty"`
-	SlashCommands []string `json:"slash_commands,omitempty"`
-	Skills        []string `json:"skills,omitempty"`
+	// SessionInit / MCPStatus
+	CLISessionID  string            `json:"cli_session_id,omitempty"`
+	Model         string            `json:"model,omitempty"`
+	SlashCommands []string          `json:"slash_commands,omitempty"`
+	Skills        []string          `json:"skills,omitempty"`
+	MCPServers    []MCPServerStatus `json:"mcp_servers,omitempty"`
+	MCPProcID     string            `json:"mcp_proc_id,omitempty"`
+	HasMCPServers bool              `json:"has_mcp_servers,omitempty"`
 
 	// ThinkingDelta / TextDelta / UserInjected / Error
 	Text        string              `json:"text,omitempty"`

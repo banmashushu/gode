@@ -80,7 +80,7 @@ func (a *App) setClaudeAutoCompact(model, value string) {
 	}
 	cfg := a.cfg
 	cfg.AI.ClaudeAutoCompact = changes
-	if err := config.Save(a.cfgPath, cfg); err != nil {
+	if err := config.SavePreservingManagedMCP(a.cfgPath, cfg); err != nil {
 		a.notifyToast(a.tr("无法保存压缩设置", "Could not save compaction settings"), err.Error(), "error")
 		return
 	}
