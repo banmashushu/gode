@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.7.20 (2026-12-17)
+
+### 中文
+
+- **MCP 异常提示统一收拢至 MCP 管理浮窗**：移除 AI 对话输入区上方自动弹出的内联 MCP 异常恢复卡，避免未登录服务反复打断聊天或忽略后重新弹出；所有 MCP 状态、登录、终端登录、401 改凭据、403 缺失权限及热重连入口均集中在工具栏 `MCP` 胶囊打开的 MCP 管理浮窗与设置页中。
+- **`claude.ai` 云端连接器一键登录自动轮询重连**：针对 `claude.ai Gendo`、`claude.ai Zoom for Claude` 等云端连接器在 `claude mcp login` 打开浏览器后立即退出 0 导致首次 `mcp_reconnect` 返回 `needs-auth`、需要点击两次的问题，改为自动识别并进入「等待浏览器…」后台轮询状态（支持随时取消），在浏览器完成授权后自动重连接通，超时则保持温和提示而非误报失败。
+- **准确识别 Gode 自身本地 Passenger MCP 网关**：将 `~/.claude.json` 等配置中由 Gode 自己注册的本机 loopback 网关（如 `http://127.0.0.1:64345/mcp`）识别为中性的「Gode 网关(下方管理)」，不再误标红色「保留名冲突(已隔离)」且不在 AI 侧栏重复报警；同时保留防误复制到外部托管库的保护，并继续隔离真正的第三方同名 `gode` 服务。
+
+### English
+
+- **Keep MCP alerts in the MCP manager instead of chat**: Removed intrusive inline MCP recovery cards above the AI chat composer so unauthenticated or dismissed servers never interrupt conversations; all MCP login, terminal auth, 401 credential update, 403 missing-scope inspection, and hot-reconnect controls live cleanly inside the toolbar `MCP` popover and Settings.
+- **Auto-poll `claude.ai` cloud connector browser OAuth (no second click required)**: Recognized `claude.ai` cloud connectors whose `claude mcp login` opens the browser and exits `0` immediately before browser consent completes, transitioning to a cancellable `Browser…` polling state that automatically reconnects once authorized instead of failing on the first click with `Server status: needs-auth`.
+- **Recognize Gode's own local Passenger MCP gateway**: Distinguished Gode's own loopback Passenger MCP endpoint (e.g. `http://127.0.0.1:64345/mcp`) as a calm `Gode Gateway (Managed Below)` entry rather than a red `Reserved Conflict (Quarantined)` warning (and suppressed duplicate conflict rows in the AI sidebar), while continuing to guard it from external hub copying and still quarantining genuine third-party `gode` conflicts.
+
+
 ## v0.7.19 (2026-12-17)
 
 ### 中文
@@ -27,7 +42,6 @@
   - Format-preserving JSON/TOML patching with atomic writes and full raw-node SHA-256 digest checks, serialized per-batch failed-only retry and conditional file rollback (skipping externally modified files), plus cross-window and workspace-switch runtime invalidation even if the initiating window closes mid-flight.
 - **AI chat UX & default policy fixes**: Honored the configured default AI approval policy on new chats with clean empty-draft syncing, and kept AI chat scroll anchored when toggling activity and plan disclosure panels.
 - **Faster Release CI macOS fallback**: Switched Release CI from `macos-15` to the `macos-26` fallback runner after 3 minutes in queue to reduce release build wait times.
-
 
 ## v0.7.18 (2026-12-16)
 
