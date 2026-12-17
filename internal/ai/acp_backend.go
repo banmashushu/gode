@@ -767,12 +767,17 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		instructions = req.scheduleInstructions()
 	}
 	if req.canDelegate() {
-		instructions += "\nFor multi-step work, publish a concrete plan in the user's language via your native planning tool. Keep its step statuses current. When native subagents are available, use them for independent investigations or explicit delegation requests. Wait for their results, verify them and summarize. Preserve the current sandbox and approvals."
+		instructions += "\nFor complex or multi-step work (3+ steps, including multi-repo investigation, drafting specs/plans, or cross-module implementation), publish concrete checklist steps in the user's language via your native planning tool before starting and keep each step's status current as you progress. When native subagents are available, use them for independent investigations or explicit delegation requests. Wait for their results, verify them and summarize. Preserve the current sandbox and approvals."
 		if req.Approval != ApprovalReadOnly {
 			instructions += " Assign each editing worker distinct files and serialize dependent edits."
 		} else {
 			instructions += " Delegate read-only analysis only."
 		}
+	} else if req.Mode == ModePlan && !req.interactiveAt.IsZero() && !req.DisableTools && req.schedulePermission == "" {
+		instructions += "\nFor multi-step investigations or plans (3+ steps), publish concrete checklist steps in the user's language via your native planning tool before starting and keep their statuses current."
+	}
+	if req.Mode == ModeAgent && req.wantsPlanProposal() {
+		instructions += "\n" + planProposalInstructions()
 	}
 	if instructions != "" {
 		promptText = "<ide_instructions>\n" + instructions + "\n</ide_instructions>\n\n" + promptText

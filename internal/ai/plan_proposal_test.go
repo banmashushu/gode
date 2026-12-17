@@ -251,14 +251,159 @@ func TestManagerPlanProposalCaptureStatusAndFork(t *testing.T) {
 		}
 	}
 
-	// 3. Unattended SendPromptWait must NOT auto-promote plan cards.
-	sScheduled := NewDraftSession(ws, "plan-bk", BackendOpenAICompat, "m", ModePlan, ApprovalReview)
-	m.PutSession(sScheduled)
-	if err := m.SendPromptWait(context.Background(), sScheduled, "plan-bk", "规划重构步骤", nil); err != nil {
+	// 3. Interactive SendPromptWait (e.g. plugin workflows) DOES promote ModePlan cards.
+	sWait := NewDraftSession(ws, "plan-bk", BackendOpenAICompat, "m", ModePlan, ApprovalReview)
+	m.PutSession(sWait)
+	if err := m.SendPromptWait(context.Background(), sWait, "plan-bk", "规划重构步骤", nil); err != nil {
 		t.Fatalf("SendPromptWait: %v", err)
+	}
+	snapWait, _, _, _ := m.SnapshotSession(sWait.ID)
+	if snapWait.Messages[1].PlanProposal == nil || snapWait.Messages[1].PlanProposal.Source != PlanSourceModePlan {
+		t.Fatalf("interactive SendPromptWait should capture PlanProposal, got %+v", snapWait.Messages[1].PlanProposal)
+	}
+
+	// 4. Unattended scheduled turn MUST NOT auto-promote interactive plan cards.
+	eng := testWorktreeEngine(t)
+	schedBackend := &scheduledBackend{run: func(_ context.Context, _ TurnRequest, emit func(Event)) error {
+		emit(Event{Kind: EventTextDelta, Text: planReply})
+		emit(Event{Kind: EventDone})
+		return nil
+	}}
+	m.RegisterBackend(schedBackend)
+	schedEnv := &scheduledEnvironment{
+		service:    newWorkspaceTaskService(eng, m.broker, TurnRequest{schedulePermission: ScheduleReadOnly}),
+		permission: ScheduleReadOnly,
+	}
+	defer schedEnv.close()
+	sScheduled := NewDraftSession(ws, schedBackend.ID(), schedBackend.Kind(), "m", ModePlan, ApprovalReview)
+	m.PutSession(sScheduled)
+	schedDone := make(chan error, 1)
+	if err := m.sendPrompt(context.Background(), sScheduled, schedBackend.ID(), "规划重构步骤", nil, false, schedDone, schedEnv); err != nil {
+		t.Fatalf("scheduled sendPrompt: %v", err)
+	}
+	if err := <-schedDone; err != nil {
+		t.Fatalf("scheduled turn error: %v", err)
 	}
 	snapUnattended, _, _, _ := m.SnapshotSession(sScheduled.ID)
 	if snapUnattended.Messages[1].PlanProposal != nil {
-		t.Fatalf("unattended SendPromptWait should not attach interactive PlanProposal")
+		t.Fatalf("unattended scheduled turn should not attach interactive PlanProposal, got %+v", snapUnattended.Messages[1].PlanProposal)
+	}
+}
+
+func TestSendPromptWaitPreservesInteractiveChecklistAndDelegation(t *testing.T) {
+	ws := t.TempDir()
+	m := NewManager(nil, NewSessionStore(t.TempDir()), nil)
+	defer m.Close()
+
+	var captured TurnRequest
+	b := &scheduledBackend{run: func(_ context.Context, req TurnRequest, emit func(Event)) error {
+		captured = req
+		emit(Event{Kind: EventTextDelta, Text: "ok"})
+		emit(Event{Kind: EventDone})
+		return nil
+	}}
+	m.RegisterBackend(b)
+
+	s := NewDraftSession(ws, b.ID(), BackendClaudeCLI, "sonnet", ModeAgent, ApprovalReview)
+	m.PutSession(s)
+	prompt := "请根据 Jira 工单 YAAS-23410 和附带的资料完成实现与单元测试。不要直接改动代码，先出一个spec文档"
+	if err := m.SendPromptWait(context.Background(), s, b.ID(), prompt, nil); err != nil {
+		t.Fatalf("SendPromptWait: %v", err)
+	}
+	if captured.interactiveAt.IsZero() {
+		t.Fatalf("SendPromptWait must mark turn as interactive (non-zero interactiveAt)")
+	}
+	if !captured.canDelegate() {
+		t.Fatalf("SendPromptWait in Agent mode must allow delegation and checklist tools")
+	}
+	if captured.DrainSteer != nil {
+		t.Fatalf("blocking SendPromptWait must not install DrainSteer")
+	}
+	args := BuildClaudeArgs(captured, "mcp.json", "")
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--agents", "TaskCreate", "TaskUpdate", "ExitPlanMode", "gode-plan"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("SendPromptWait Claude args missing %q: %s", want, joined)
+		}
+	}
+
+	// Scheduled turn remains non-interactive and cannot delegate or expose host task tools.
+	eng := testWorktreeEngine(t)
+	schedEnv := &scheduledEnvironment{
+		service:    newWorkspaceTaskService(eng, m.broker, TurnRequest{schedulePermission: ScheduleReadOnly}),
+		permission: ScheduleReadOnly,
+	}
+	defer schedEnv.close()
+	captured = TurnRequest{}
+	sSched := NewDraftSession(ws, b.ID(), BackendClaudeCLI, "sonnet", ModeAgent, ApprovalReview)
+	m.PutSession(sSched)
+	done := make(chan error, 1)
+	if err := m.sendPrompt(context.Background(), sSched, b.ID(), prompt, nil, false, done, schedEnv); err != nil {
+		t.Fatalf("scheduled sendPrompt: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("scheduled turn error: %v", err)
+	}
+	if !captured.interactiveAt.IsZero() || captured.canDelegate() {
+		t.Fatalf("scheduled turn must stay non-interactive: interactiveAt=%v canDelegate=%v", captured.interactiveAt, captured.canDelegate())
+	}
+}
+
+func TestWantsPlanProposalSpecKeywordsAndContinuation(t *testing.T) {
+	now := time.Now()
+	base := TurnRequest{
+		Mode:          ModeAgent,
+		Approval:      ApprovalReview,
+		interactiveAt: now,
+	}
+
+	for _, p := range []string{
+		"不要直接改动代码，先出一个spec文档",
+		"先出一个 spec 文档",
+		"请先写一份技术规格文档",
+		"Please draft a technical spec before we touch the API",
+	} {
+		req := base
+		req.Prompt = p
+		if !req.wantsPlanProposal() {
+			t.Errorf("expected wantsPlanProposal()=true for %q", p)
+		}
+	}
+
+	// Mentioning a *_spec test file must not trigger plan mode.
+	nonPlan := base
+	nonPlan.Prompt = "修复 user_spec.rb 里的单元测试报错"
+	if nonPlan.wantsPlanProposal() {
+		t.Errorf("test file mention should not trigger wantsPlanProposal")
+	}
+
+	// Short continuation ("继续") inherits an unresolved prior spec/plan request.
+	cont := base
+	cont.Prompt = "继续"
+	cont.History = []Message{
+		{Role: "user", Text: "请根据 Jira 工单 YAAS-23410 核实方案，不要直接改动代码，先出一个spec文档"},
+		{Role: "assistant", Text: ""},
+	}
+	if !cont.wantsPlanProposal() {
+		t.Errorf("short continuation after unresolved spec request should trigger wantsPlanProposal")
+	}
+
+	// Short continuation after an already approved or dismissed plan must NOT re-trigger plan card.
+	for _, st := range []string{PlanStatusApproved, PlanStatusDismissed} {
+		afterDecision := cont
+		afterDecision.History = []Message{
+			{Role: "user", Text: "先出一个spec文档"},
+			{Role: "assistant", PlanProposal: &PlanProposal{Content: "# Spec", Status: st}},
+		}
+		if afterDecision.wantsPlanProposal() {
+			t.Errorf("continuation after %q plan should not re-trigger wantsPlanProposal", st)
+		}
+	}
+
+	// Unrelated follow-up question must not inherit the older spec request.
+	unrelated := cont
+	unrelated.Prompt = "请解释一下这段代码"
+	if unrelated.wantsPlanProposal() {
+		t.Errorf("unrelated follow-up should not inherit prior spec request")
 	}
 }

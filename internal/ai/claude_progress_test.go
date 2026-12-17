@@ -173,3 +173,23 @@ func TestClaudePlanTaskDeltas(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudePlanTaskParallelTextOnlyAndAlphanumericID(t *testing.T) {
+	var last []PlanStep
+	p := newClaudeStreamParser(func(ev Event) {
+		if ev.Kind == EventPlanUpdate {
+			last = slices.Clone(ev.PlanSteps)
+		}
+	})
+	p.FeedLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskCreate","id":"c1","input":{"subject":"Read PRD"}},{"type":"tool_use","name":"TaskCreate","id":"c2","input":{"subject":"Draft spec"}}]}}`)
+	p.FeedLine(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"Task #task-1a created successfully: Read PRD"},{"type":"tool_result","tool_use_id":"c2","content":"Task #task-2b created successfully: Draft spec"}]}}`)
+	p.FeedLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskUpdate","id":"u1","input":{"taskId":"task-1a","status":"completed"}},{"type":"tool_use","name":"TaskUpdate","id":"u2","input":{"taskId":"task-2b","status":"in_progress"}}]}}`)
+	p.FeedLine(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"Updated task #task-1a"},{"type":"tool_result","tool_use_id":"u2","content":"Updated task #task-2b"}]}}`)
+	want := []PlanStep{
+		{Title: "Read PRD", Status: "done"},
+		{Title: "Draft spec", Status: "in_progress"},
+	}
+	if !slices.Equal(last, want) {
+		t.Fatalf("parallel alphanumeric TaskCreate/TaskUpdate steps = %+v, want %+v", last, want)
+	}
+}

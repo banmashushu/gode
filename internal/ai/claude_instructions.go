@@ -50,12 +50,12 @@ func claudeInstructions(req TurnRequest) string {
 	case ModeAsk:
 		sb.WriteString("Answer the question without modifying files or running mutating commands.")
 	case ModePlan:
-		sb.WriteString("Plan only. Do not modify files or run mutating commands. Keep TaskCreate/TaskUpdate or TodoWrite current for multi-step plans, and present a clear structured Markdown implementation plan.")
+		sb.WriteString("Plan only. Do not modify files or run mutating commands. For multi-step investigations or plans (3+ steps, including reading specs/docs and verifying code), create concrete checklist items via TaskCreate (or TodoWrite if available) before starting and update each item's status via TaskUpdate as you progress, then present a clear structured Markdown implementation plan.")
 	default:
 		sb.WriteString("Use Gode MCP for edits to preserve unsaved buffers and checkpoint undo. Do not use shell redirection for file edits.")
 	}
 	if req.canDelegate() {
-		sb.WriteString(" For multi-step work keep TaskCreate/TaskUpdate or TodoWrite current. Use relevant skills and delegate independent work when useful or requested. Prefer matching project agents; gode-research can investigate.")
+		sb.WriteString(" For complex or multi-step work (3+ steps, including multi-repo investigation, drafting specs/plans, or cross-module implementation), create concrete checklist items via TaskCreate (or TodoWrite if available) before starting and keep each step's status current via TaskUpdate as you start or finish it. Use relevant skills and delegate independent work when useful or requested. Prefer matching project agents; gode-research can investigate.")
 		if req.Approval != ApprovalReadOnly {
 			sb.WriteString(" Assign disjoint files to editing agents; gode-worker edits through Gode.")
 		}

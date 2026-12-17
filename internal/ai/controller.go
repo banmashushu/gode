@@ -965,27 +965,29 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	if env == nil && checkpointID != "" {
 		req.bindReviewSource = func(source string) { turnEngine.BindReviewSource(checkpointID, source) }
 	}
-	if finished == nil {
+	if env == nil {
 		req.interactiveAt = now
 		if cli, ok := backend.(*ClaudeCLIBackend); ok {
 			model := cli.ResolveContextModel(req.Model)
 			req.claudeAutoCompact = m.lastCfg.ClaudeAutoCompact[model]
 		}
-		req.DrainSteer = func() []QueuedPrompt {
-			m.mu.Lock()
-			if !rt.Running || len(rt.queuedPrompts) == 0 {
+		if finished == nil {
+			req.DrainSteer = func() []QueuedPrompt {
+				m.mu.Lock()
+				if !rt.Running || len(rt.queuedPrompts) == 0 {
+					m.mu.Unlock()
+					return nil
+				}
+				drained := make([]QueuedPrompt, len(rt.queuedPrompts))
+				for i, q := range rt.queuedPrompts {
+					q.Attachments = slices.Clone(q.Attachments)
+					drained[i] = q
+				}
+				rt.queuedPrompts = nil
 				m.mu.Unlock()
-				return nil
+				m.notify()
+				return drained
 			}
-			drained := make([]QueuedPrompt, len(rt.queuedPrompts))
-			for i, q := range rt.queuedPrompts {
-				q.Attachments = slices.Clone(q.Attachments)
-				drained[i] = q
-			}
-			rt.queuedPrompts = nil
-			m.mu.Unlock()
-			m.notify()
-			return drained
 		}
 	}
 	if env != nil {
@@ -999,7 +1001,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	}
 	if turnEngine != nil {
 		req.WorkspaceRoots = turnEngine.WorkspaceRoots()
-		if finished == nil || env == nil && session.FollowActiveFile {
+		if env == nil {
 			if ac, err := turnEngine.ActiveContext(ctx); err == nil && ac != nil {
 				req.ActiveFile = ac.ActiveFile
 			}
@@ -1021,7 +1023,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	if req.ScopeRoot != "" && !slices.ContainsFunc(req.WorkspaceRoots, func(root engine.WorkspaceRoot) bool {
 		return root.Name == req.ScopeRoot
 	}) {
-		if finished != nil {
+		if env != nil {
 			scopeErr = scheduleErrorf("scheduled workspace root %q is no longer attached", "定时任务使用的目录 %q 已从工作区移除", req.ScopeRoot)
 		} else {
 			scopeErr = scheduleErrorf("Project %q is no longer attached. Select a new AI scope.", "AI 作用范围 %q 已从工作区移除，请重新选择项目", req.ScopeRoot)
@@ -1054,7 +1056,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 				if curAsstIdx == len(session.Messages)-1 {
 					session.PlanSteps = slices.Clone(session.Messages[curAsstIdx].PlanSteps)
 				}
-				if finished == nil && turnErr == nil && ctx.Err() == nil && session.Messages[curAsstIdx].Error == "" {
+				if env == nil && turnErr == nil && ctx.Err() == nil && session.Messages[curAsstIdx].Error == "" {
 					session.Messages[curAsstIdx].captureScheduleProposal(req, backendID)
 					session.Messages[curAsstIdx].capturePlanProposal(req)
 				}

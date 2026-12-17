@@ -369,7 +369,7 @@ func (r claudePlanResult) statusTo() string {
 }
 
 // Older CLI versions may expose only the human-readable tool result.
-var claudeCreatedTask = regexp.MustCompile(`(?i)\bTask #?([0-9]+)\s+created\b`)
+var claudeCreatedTask = regexp.MustCompile(`(?i)\bTask #?([A-Za-z0-9._-]+)\s+created\b`)
 var claudeListedTask = regexp.MustCompile(`(?m)^#([0-9]+) \[(pending|in_progress|completed)\] (.+)$`)
 
 func (p *claudeStreamParser) syncTodoSteps(steps []PlanStep) {
