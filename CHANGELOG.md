@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.7.22 (2026-12-18)
+
+### 中文
+
+- **文件树大目录与多项目滚动性能优化**：
+  - 为左侧「文件」树接入基于预计算累计行偏移（兼容多根工作区首行 `26px` 与普通行 `24px`）的 `O(log N)` 虚拟滚动，仅渲染视口及上下 `8` 行缓冲区，大幅降低展开大目录时的每帧元素构建与文本排版耗时；同时在 `TrackScroll` 前同步键盘焦点跳转、自动跟随定位与内联新建/重命名的滚动偏移，确保目标行同帧可见。
+  - 移除文件树目录行与文件行的 115ms `HoverTransition` 过渡动画，改为瞬时 hover 背景，彻底消除快速滚轮滑动时的多行灰影残影与连续动画重绘。
+  - 为多根目录工作区的 `mergedTreeGitStatus()` 增加基于工作区根与各仓快照的轻量 `O(roots)` 指纹缓存（同时加速文件树与顶部标签栏），避免每帧重复拷贝全量 Git 变更切片与 `.gitignore` 映射表。
+  - 消除文件树单选/未选状态下的全树遍历，并在渲染循环外一次性预计算多选拖拽条目、剪切集合与 `AgentEditedFiles()` 快照，避免逐行重复遍历和加锁。
+
+### English
+
+- **Smooth file-explorer scrolling for large directories & multi-root workspaces**:
+  - Virtualized the sidebar file tree using cached cumulative row offsets (supporting mixed `26px` workspace-root headers and `24px` item rows) and `O(log N)` viewport windowing with an 8-row overscan buffer, cutting per-frame layout work from all expanded rows down to the visible viewport while syncing keyboard navigation, auto-follow reveal, and inline create/rename scroll targets on the same frame.
+  - Removed 115ms `HoverTransition` animations from file-tree rows in favor of crisp instant hover states, eliminating stacked gray hover trails and animation storms during fast trackpad/wheel scrolling.
+  - Added an automatic `O(roots)` fingerprint cache to `mergedTreeGitStatus()` (benefiting both the file tree and the top tab bar), eliminating per-frame allocations and full `.gitignore` map copies in multi-root workspaces.
+  - Skipped full-tree selection scans in single/empty selection states and hoisted multi-select drag payload construction, cut-path lookups, and `AgentEditedFiles()` snapshots out of the per-row render loop.
+
 ## v0.7.21 (2026-12-18)
 
 ### 中文
