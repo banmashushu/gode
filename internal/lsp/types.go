@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"encoding/json"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -23,13 +24,20 @@ type ServerConfig struct {
 	InitOptions                map[string]any // Optional custom initializationOptions
 	Settings                   map[string]any // Optional workspace/configuration payload
 	DisableAutoModReadonly     bool
-	ExtraBuildFlags            []string `json:"-"` // Runtime-only Go buildFlags (e.g. "-tags=wireinject")
-	MemoryLimit                string   `json:"-"` // Soft GOMEMLIMIT for gopls (e.g. "768MiB", "1GiB", "2GiB", "off")
-	ExtraExcludeDirs           []string `json:"-"` // Additional gopls directoryFilters exclusions
-	ScopedDirs                 []string `json:"-"` // Optional per-workspace top-level include dirs (Scoped Workspace)
-	LightweightTagView         bool     `json:"-"` // True for on-demand build-tag views (e.g. -tags=wireinject)
-	GoplsStaticcheck           bool     `json:"-"` // Enable gopls staticcheck analyzers in full workspace mode
-	GoplsCompositeLiteralTypes bool     `json:"-"` // Enable gopls compositeLiteralTypes inlay hints
+	ExtraBuildFlags            []string          `json:"-"` // Runtime-only Go buildFlags (e.g. "-tags=wireinject")
+	MemoryLimit                string            `json:"-"` // Soft GOMEMLIMIT for gopls (e.g. "768MiB", "1GiB", "2GiB", "off")
+	ExtraExcludeDirs           []string          `json:"-"` // Additional gopls directoryFilters exclusions
+	ScopedDirs                 []string          `json:"-"` // Optional per-workspace top-level include dirs (Scoped Workspace)
+	LightweightTagView         bool              `json:"-"` // True for on-demand build-tag views (e.g. -tags=wireinject)
+	GoplsStaticcheck           bool              `json:"-"` // Enable gopls staticcheck analyzers in full workspace mode
+	GoplsCompositeLiteralTypes bool              `json:"-"` // Enable gopls compositeLiteralTypes inlay hints
+	Env                        map[string]string `json:"-"` // Optional toolchain environment overrides (e.g. GOROOT, GOPROXY, GOPRIVATE, JAVA_HOME)
+}
+
+// SameEnv reports whether two server configurations carry identical runtime
+// environment overrides (treating nil and empty maps as equal).
+func (c ServerConfig) SameEnv(other ServerConfig) bool {
+	return maps.Equal(c.Env, other.Env)
 }
 
 // CanonicalKey returns the normalized routing key for this server configuration.

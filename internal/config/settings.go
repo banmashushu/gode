@@ -1893,6 +1893,13 @@ func (s Settings) BuildLSPConfigsForWorkspace(rootDir string) []lsp.ServerConfig
 			if scoped := s.ScopedDirsForWorkspace(rootDir); len(scoped) > 0 {
 				cfg.ScopedDirs = scoped
 			}
+			if goEnv := s.GoToolchainEnv(); len(goEnv) > 0 {
+				cfg.Env = goEnv
+			}
+		} else if key == "java" {
+			if javaEnv := s.MavenToolchainEnv(); len(javaEnv) > 0 {
+				cfg.Env = javaEnv
+			}
 		}
 		byKey[key] = cfg
 		order = append(order, key)

@@ -770,7 +770,8 @@ func sameServerConfig(a, b lsp.ServerConfig) bool {
 	}
 	return slices.Equal(a.Args, b.Args) &&
 		slices.Equal(a.ExtraExcludeDirs, b.ExtraExcludeDirs) &&
-		slices.Equal(a.ScopedDirs, b.ScopedDirs)
+		slices.Equal(a.ScopedDirs, b.ScopedDirs) &&
+		a.SameEnv(b)
 }
 
 func (e *Engine) lspEntryKey(rootDir, serverKey string) string {

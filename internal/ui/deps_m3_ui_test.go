@@ -541,3 +541,70 @@ func TestDepsM3MultiModuleAndEmptyStateRendering(t *testing.T) {
 		t.Fatalf("expected expanded child module dep junit-jupiter (test); texts=%v", tt.Texts())
 	}
 }
+
+func TestSettingsLSPEnglishFormattingAndErrorStatus(t *testing.T) {
+	ws := writeWorkspace(t, map[string]string{
+		"go.mod":  "module example.com/lspen\n\ngo 1.24\n",
+		"main.go": "package main\n\nfunc main() {}\n",
+	})
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	app := NewApp(eng, "Ask", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	prevLocale := UILocale()
+	t.Cleanup(func() { SetUILocale(prevLocale) })
+	app.cfg.Locale = "en"
+	SetUILocale("en")
+
+	pal := theme.Resolve(theme.Dark, true)
+	for _, tc := range []struct {
+		name   string
+		render func(c *ui.Context)
+	}{
+		{"editor", func(c *ui.Context) { app.settingsEditorPage(c, pal) }},
+		{"lsp", func(c *ui.Context) { app.settingsGoLSPPage(c, pal) }},
+	} {
+		tt := ui.NewTester(func(c *ui.Context) {
+			ui.Scroll(c).Fill().Children(func() {
+				ui.Column(c).FillWidth().Padding(16).Gap(12).Children(func() {
+					tc.render(c)
+				})
+			})
+		}, 900, 1400)
+		tt.Frame()
+		for _, txt := range tt.Texts() {
+			if strings.Contains(txt, "%!(") {
+				t.Fatalf("%s settings page rendered malformed English fmt string: %q", tc.name, txt)
+			}
+		}
+	}
+
+	for _, errStatus := range []string{
+		"error: workspace load failed",
+		"Error: failed to initialize",
+		"failed to start",
+		"disconnected",
+		"unavailable (missing binary)",
+		"not installed",
+	} {
+		if !isLSPErrorStatus(errStatus) {
+			t.Fatalf("expected isLSPErrorStatus(%q) == true", errStatus)
+		}
+	}
+	for _, nonErrStatus := range []string{
+		"ready",
+		"ready (-mod=readonly)",
+		"idle",
+		"starting...",
+		"indexing...",
+		"disabled",
+	} {
+		if isLSPErrorStatus(nonErrStatus) {
+			t.Fatalf("expected isLSPErrorStatus(%q) == false", nonErrStatus)
+		}
+	}
+}

@@ -910,7 +910,7 @@ func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
 		saveKey := keymap.DisplayStroke("⌘S")
 		a.settingsSwitchRow(c, p, "ed-fmt",
 			a.tr("保存时自动格式化", "Format on Save"),
-			fmt.Sprintf(a.tr("按 %s 或自动保存时调用已选格式化工具（在「格式化」页可按语言选择 gofmt / goimports / gofumpt / Prettier 等）", "Run selected formatter on save (configure per-language tools in Formatting)"), saveKey),
+			fmt.Sprintf(a.tr("按 %s 或自动保存时调用已选格式化工具（在「格式化」页可按语言选择 gofmt / goimports / gofumpt / Prettier 等）", "Run selected formatter on save via %s or auto-save (configure per-language tools in Formatting)"), saveKey),
 			&a.cfg.FmtOnSave, false)
 		a.settingsSwitchRow(c, p, "ed-autofollow",
 			a.tr("自动跟随文件树", "Auto-Follow File Tree"),
@@ -933,7 +933,7 @@ func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
 			&a.cfg.InlayHints, false)
 		a.settingsSwitchRow(c, p, "ed-errlens",
 			a.tr("Error Lens", "Error Lens"),
-			fmt.Sprintf(a.tr("直接在报错行尾渲染编译错误摘要，配合 %s / %s 快速跳转", "Render inline diagnostics directly at end of lines"), a.shortcutHint(keymap.ActionNextError), a.shortcutHint(keymap.ActionPrevError)),
+			fmt.Sprintf(a.tr("直接在报错行尾渲染编译错误摘要，配合 %s / %s 快速跳转", "Render inline diagnostics directly at end of lines (%s / %s to jump)"), a.shortcutHint(keymap.ActionNextError), a.shortcutHint(keymap.ActionPrevError)),
 			&a.cfg.ErrorLens, false)
 		a.settingsSwitchRow(c, p, "ed-codelens",
 			a.tr("Test CodeLens", "Test CodeLens"),
@@ -1491,10 +1491,10 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 		if ui.Cmd == ui.Ctrl {
 			cmdClick = "Ctrl+Click"
 		}
-		a.settingsSwitchRow(c, p, "go-impl", a.tr("Go 接口智能直达具体实现", "Smart Jump to Go Implementation"), fmt.Sprintf(a.tr("%s / %s 命中的是 Go interface 时自动跳过接口层直达唯一生产实现", "Jump directly from interface methods to concrete implementation"), a.shortcutHint(keymap.ActionGotoDeclaration), cmdClick), &a.cfg.SmartJumpImpl, false)
+		a.settingsSwitchRow(c, p, "go-impl", a.tr("Go 接口智能直达具体实现", "Smart Jump to Go Implementation"), fmt.Sprintf(a.tr("%s / %s 命中的是 Go interface 时自动跳过接口层直达唯一生产实现", "Jump directly from interface methods to concrete implementation (%s / %s)"), a.shortcutHint(keymap.ActionGotoDeclaration), cmdClick), &a.cfg.SmartJumpImpl, false)
 		a.settingsSwitchRow(c, p, "go-inlay", a.tr("行内参数名与类型提示 (LSP Inlay Hints)", "LSP Inlay Hints"), a.tr("对 Go / TypeScript / Rust / Python / Java 等支持 Inlay Hints 的 LSP 生效", "Enable inline parameter and type hints across LSPs"), &a.cfg.InlayHints, false)
-		a.settingsSwitchRow(c, p, "go-errlens", a.tr("行尾内联编译报错提示 (Error Lens)", "Inline Error Lens"), fmt.Sprintf(a.tr("直接在报错行尾渲染错误摘要，配合 %s / %s 快速跳转", "Render diagnostics inline at line ends"), a.shortcutHint(keymap.ActionNextError), a.shortcutHint(keymap.ActionPrevError)), &a.cfg.ErrorLens, false)
-		a.settingsSwitchRow(c, p, "go-fmt", a.tr("保存时自动格式化与整理 imports", "Format & Organize Imports on Save"), fmt.Sprintf(a.tr("对所有已就绪的语言服务器生效（%s）", "Apply formatting on save for active LSP servers"), keymap.DisplayStroke("⌘S")), &a.cfg.FmtOnSave, true)
+		a.settingsSwitchRow(c, p, "go-errlens", a.tr("行尾内联编译报错提示 (Error Lens)", "Inline Error Lens"), fmt.Sprintf(a.tr("直接在报错行尾渲染错误摘要，配合 %s / %s 快速跳转", "Render diagnostics inline at line ends (%s / %s to jump)"), a.shortcutHint(keymap.ActionNextError), a.shortcutHint(keymap.ActionPrevError)), &a.cfg.ErrorLens, false)
+		a.settingsSwitchRow(c, p, "go-fmt", a.tr("保存时自动格式化与整理 imports", "Format & Organize Imports on Save"), fmt.Sprintf(a.tr("对所有已就绪的语言服务器生效（%s）", "Apply formatting on save for active LSP servers (%s)"), keymap.DisplayStroke("⌘S")), &a.cfg.FmtOnSave, true)
 	})
 
 	// Multi-language LSP live status & enable/disable dashboard
@@ -1588,7 +1588,7 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 			} else if strings.Contains(status, "start") || strings.Contains(status, "index") {
 				dotCol = p.Warning
 				starting = true
-			} else if !installed || strings.Contains(status, "unavailable") || strings.Contains(status, "not installed") {
+			} else if !installed || isLSPErrorStatus(status) {
 				dotCol = p.Error
 			}
 			installTip := a.tr(pr.Install.SummaryZh, pr.Install.SummaryEn)
@@ -1639,7 +1639,7 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 			} else if enabled && (strings.Contains(status, "start") || strings.Contains(status, "index")) {
 				dotCol = p.Warning
 				starting = true
-			} else if enabled && !installed {
+			} else if enabled && (!installed || isLSPErrorStatus(status)) {
 				dotCol = p.Error
 			}
 			rows = append(rows, lspRowItem{
@@ -1684,7 +1684,11 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 						})
 						ui.Text(c, it.cmdLine).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 					})
-					ui.Text(c, it.status).FontSize(10.5).TextColor(it.dotCol).MaxWidth(165).SingleLine().Ellipsis("…")
+					statusTip := it.status
+					if isLSPErrorStatus(it.status) {
+						statusTip = it.status + "\n" + a.tr("可在底部「日志 / Logs」面板查看详细错误", "Open the bottom Logs panel for detailed diagnostics")
+					}
+					ui.Text(c, it.status).FontSize(10.5).TextColor(it.dotCol).MaxWidth(165).SingleLine().Ellipsis("…").Tooltip(statusTip)
 
 					if it.installing {
 						if wincPillBtn(c, p, "lsp-cancel:"+it.key, a.tr("取消", "Cancel"), false) {
@@ -1869,6 +1873,7 @@ func (a *App) commitToolchainSettings(notify bool) {
 	}
 	a.persistSettings()
 	a.syncDepsToolchainEnv()
+	a.reconfigureLSPs()
 	a.invalidateExternalLibraries(true)
 	a.refreshDepsModules(true)
 	if notify {
@@ -1951,13 +1956,22 @@ func (a *App) settingsToolchainCard(c *ui.Context, p theme.Palette) {
 		}
 
 		ui.Row(c.Key("tc-footer")).Padding(9, 14).Gap(10).AlignItems(ui.Center).FillWidth().Children(func() {
-			ui.Text(c, a.tr("覆盖的环境变量将自动应用于依赖图解析、构建任务与外部库加载", "Overrides apply automatically to dependency graph loading, build actions, and external libraries")).
+			ui.Text(c, a.tr("覆盖的环境变量将自动应用于语言服务器 (LSP)、依赖图解析、构建任务与外部库加载", "Overrides apply automatically to language servers (LSP), dependency graph loading, build actions, and external libraries")).
 				FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).Wrap()
 			if wincPillBtn(c, p, "tc-apply-btn", a.tr("保存并应用", "Save & Apply"), true) {
 				a.commitToolchainSettings(true)
 			}
 		})
 	})
+}
+
+func isLSPErrorStatus(status string) bool {
+	s := strings.ToLower(strings.TrimSpace(status))
+	return strings.HasPrefix(s, "error") ||
+		strings.HasPrefix(s, "failed") ||
+		s == "disconnected" ||
+		strings.Contains(s, "unavailable") ||
+		strings.Contains(s, "not installed")
 }
 
 type lspInstallTask struct {
