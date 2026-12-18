@@ -136,23 +136,66 @@ func TestWorkspaceProjectPickerAndPinnedGit(t *testing.T) {
 	a, left, right := workspacePair(t)
 	tt := ui.NewTester(a.view, 1450, 900)
 	tt.Frame()
-	if !tt.HasText("2 个项目") || !tt.HasText("跟随当前文件") {
+	if !tt.HasText("2 个项目") || !tt.HasText("跟随文件") {
 		t.Fatal("missing workspace count or Git follow mode")
+	}
+	if tt.HasText("Git 仓库  2") {
+		t.Fatal("redundant bottom Git repository tray should not be rendered")
 	}
 	chatClick(t, tt, "工作区")
 	chatClick(t, tt, "切换到项目 dashboard")
 	if a.activeProjectRoot() != right || a.activeGitRootDir() != right || a.eng.RootDir() != left {
 		t.Fatal("switching an attached project should follow the file without replacing the workspace")
 	}
+
+	// Clicking a repository row in the status bar picker switches active Git repo
+	// WITHOUT pinning it, so subsequent file tab changes keep auto-following.
+	chatClick(t, tt, "Git 操作仓库 dashboard")
+	chatClick(t, tt, "切换到仓库 harbor")
+	tt.Frame()
+	if a.activeProjectRoot() != right || a.activeGitRootDir() != left || a.pinnedGitRoot != "" || tt.HasText("已固定") {
+		t.Fatalf("clicking repo row should switch without pinning: project=%s git=%s pin=%s", a.activeProjectRoot(), a.activeGitRootDir(), a.pinnedGitRoot)
+	}
+	a.openFileTab(filepath.Join(left, "harbor.txt"))
+	a.openFileTab(filepath.Join(right, "dashboard.txt"))
+	tt.Frame()
+	if a.activeGitRootDir() != right {
+		t.Fatal("unpinned Git repository should resume following editor tab switches")
+	}
+
+	// Only clicking the dedicated pin button pins the repository across file switches.
+	chatClick(t, tt, "Git 操作仓库 dashboard")
 	chatClick(t, tt, "固定 Git 到 harbor")
 	a.openFileTab(filepath.Join(right, "dashboard.txt"))
 	tt.Frame()
-	if a.activeProjectRoot() != right || a.activeGitRootDir() != left || !tt.HasText("已固定") {
-		t.Fatal("pin should hold Git on harbor while editing dashboard")
+	if a.activeProjectRoot() != right || a.activeGitRootDir() != left || a.pinnedGitRoot != left || !tt.HasText("已固定") {
+		t.Fatal("pin button should hold Git on harbor while editing dashboard")
 	}
+
+	// Clicking the pin button again unpins and restores auto-following.
+	chatClick(t, tt, "Git 操作仓库 harbor")
+	chatClick(t, tt, "取消固定 harbor")
+	tt.Frame()
+	if a.pinnedGitRoot != "" || a.activeGitRootDir() != right || tt.HasText("已固定") {
+		t.Fatal("clicking pin button again should unpin and follow current file")
+	}
+
+	// Clicking a different repo row while pinned clears the old pin and switches unpinned.
+	chatClick(t, tt, "Git 操作仓库 dashboard")
+	chatClick(t, tt, "固定 Git 到 harbor")
+	chatClick(t, tt, "Git 操作仓库 harbor")
+	chatClick(t, tt, "切换到仓库 dashboard")
+	tt.Frame()
+	if a.pinnedGitRoot != "" || a.activeGitRootDir() != right || tt.HasText("已固定") {
+		t.Fatal("clicking another repo row while pinned should switch unpinned")
+	}
+
+	// Explicit "自动跟随当前文件" restores auto-following from a pinned state.
+	chatClick(t, tt, "Git 操作仓库 dashboard")
+	chatClick(t, tt, "固定 Git 到 harbor")
 	chatClick(t, tt, "Git 操作仓库 harbor")
 	chatClick(t, tt, "自动跟随当前文件")
-	if a.activeGitRootDir() != right {
+	if a.pinnedGitRoot != "" || a.activeGitRootDir() != right {
 		t.Fatal("clearing the pin did not restore the editor's repository")
 	}
 	a.closeTab(a.activeAbs)
@@ -160,6 +203,7 @@ func TestWorkspaceProjectPickerAndPinnedGit(t *testing.T) {
 		t.Fatal("closing the selected tab did not follow the remaining file")
 	}
 	tt.Frame()
+	chatClick(t, tt, "Git 操作仓库 harbor")
 	chatClick(t, tt, "固定 Git 到 dashboard")
 	a.removeFolderFromWorkspace(right)
 	tt.Frame()
@@ -187,12 +231,14 @@ func TestWorkspaceSplitFocusAndAIScope(t *testing.T) {
 	if a.activeProjectRoot() != right || a.activeGitRootDir() != right || !tt.HasText("跟随文件 · dashboard") {
 		t.Fatalf("split did not select dashboard: %s %s", a.activeProjectRoot(), a.activeGitRootDir())
 	}
+	chatClick(t, tt, "Git 操作仓库 dashboard")
 	chatClick(t, tt, "固定 Git 到 harbor")
 	chatClick(t, tt, "对话输入框")
 	if a.activeProjectRoot() != right || a.activeGitRootDir() != left || !tt.HasText("跟随文件 · dashboard") {
 		t.Fatal("AI focus or pin changed the last focused editor")
 	}
-	chatClick(t, tt, "恢复自动跟随")
+	chatClick(t, tt, "Git 操作仓库 harbor")
+	chatClick(t, tt, "自动跟随当前文件")
 	if a.activeGitRootDir() != right {
 		t.Fatal("did not follow the last focused split")
 	}
@@ -213,17 +259,20 @@ func TestWorkspaceNarrowRepositoryOverviewAndPicker(t *testing.T) {
 	tt.Frame()
 	tt.Advance(250 * time.Millisecond)
 	tt.Frame()
-	row, ok := tt.Find("固定 Git 到 harbor")
-	if !ok || row.X > 120 || row.W < 475 {
-		t.Errorf("repository overview doesn't span the tree and editor: %+v", row)
-	}
-	branch, ok := tt.Find(a.gitStatus.Branch)
-	if !ok || branch.X+branch.W > 1024 || branch.W < 166 {
-		t.Errorf("long branch isn't readable in overview: %+v", branch)
+	if tt.HasText("Git 仓库  2") {
+		t.Errorf("redundant bottom repository tray should not be visible")
 	}
 	if !tt.HasText(shortWorkspaceBranch(a.gitStatus.Branch, 26)) {
 		t.Errorf("status bar hid branch identifier at 1024px")
 	}
+	chatClick(t, tt, "Git 操作仓库 harbor")
+	sw, okSw := tt.Find("切换到仓库 harbor")
+	pin, okPin := tt.Find("固定 Git 到 harbor")
+	if !okSw || !okPin || pin.X < sw.X+sw.W {
+		t.Errorf("picker switch and pin buttons should be distinct siblings: sw=%+v(%v) pin=%+v(%v)", sw, okSw, pin, okPin)
+	}
+	a.gitRepoPickerOpen = false
+	tt.Frame()
 	chatClick(t, tt, "工作区")
 	if tt.HasText("✓ 已挂载") || !tt.HasText("最近的其他工作区") {
 		t.Errorf("attached roots duplicated as recent workspace targets")
@@ -384,9 +433,18 @@ func TestWorkspaceEmptyProjectScopeAndNonGit(t *testing.T) {
 	if a.activeProjectRoot() != empty || a.activeAbs != "" || a.gitStatus.IsRepo || a.tabs[filepath.Join(left, "harbor.txt")] == nil {
 		t.Fatal("empty folder did not retain other tabs")
 	}
-	if !tt.HasText("Git 仓库  2") || tt.HasText("固定 Git 到 notes") {
+	if tt.HasText("Git 仓库  2") {
+		t.Error("redundant bottom Git repository tray should not be rendered")
+	}
+	chatClick(t, tt, "Git 操作仓库 notes")
+	if tt.HasText("固定 Git 到 notes") || tt.HasText("切换到仓库 notes") {
 		t.Error("non-Git folder offered as a repository")
 	}
+	if !tt.HasText("切换到仓库 harbor") || !tt.HasText("切换到仓库 dashboard") {
+		t.Error("Git repositories missing from status bar picker")
+	}
+	a.gitRepoPickerOpen = false
+	tt.Frame()
 	a.sendRawAIPrompt(s, "inspect selected project")
 	waitForSavedChat(t, a, s, 2)
 	select {
