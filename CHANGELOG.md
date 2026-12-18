@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.7.21 (2026-12-18)
+
+### 中文
+
+- **修复 GUI 启动下 `gopls` 找不到 `go` 命令与工具链环境未同步问题**：
+  - 将「设置 → 构建与依赖工具链」中的 `GOROOT`、`GOPROXY`、`GOPRIVATE` 与 `JAVA_HOME` 覆盖自动透传到 Go / Java 语言服务器及 `vendor` 一致性检测，优先把 `<GOROOT>/bin`（及 `<JAVA_HOME>/bin`）前置到 LSP 子进程 `PATH`，保存工具链配置后实时同步 LSP。
+  - 扩展 `go` 工具链兜底发现与启动 `PATH` 合并，覆盖 GoLand / `golang.org/dl` 的 `~/sdk/go*/bin`（按版本号自然倒序优先最新）、`mise`（`~/.local/share/mise/shims` 与 `installs/go/*/bin`）、`goenv`、`gvm`、`asdf`、Homebrew keg-only `go` / `go@*` 及 `GOROOT`/`GOPATH` 环境变量。
+  - 优化登录 Shell 环境变量探测超时（总超时 `6s`、单次 `3.5s`），区分超时与快失败：重型 `~/.zshrc` 在 `-ilc` 超时时不再重复消耗预算重试，直接降级 `-lc`，并自动合入捕获到的 `GOROOT/bin`。
+- **设置页英文文案与 LSP 错误状态提示修复**：补齐英文模式下缺失的 `%s` 格式化占位符（消除 `%!(EXTRA ...)` 渲染异常）；将 `error: workspace load failed`、`failed`、`disconnected` 等 LSP 错误状态统一显示为红色指示点，并增加悬停提示引导查看底部日志面板。
+- **多仓库 Git 切换交互精简**：移除工作区底部重复的「Git 仓库」托盘，将状态栏「Git 操作仓库」弹窗中的仓库行拆分为两个独立操作——点击仓库行直接切换当前活跃仓库（不固定），点击右侧图钉按钮才固定/取消固定。
+- **AI 任务进度面板与计划提案触发修复**：修复 `SendPromptWait` 误将普通交互对话标记为非交互任务导致 Claude 跳过任务进度追踪的问题，强化多步任务清单提示词，并增强 `spec` 关键词、「继续」续写轮次回溯及字母数字任务 ID 识别。
+- **Go 插件原生渲染 SDK（M0–M4）与插件市场体验升级**：新增 `ui.widgets/1`、`ui.canvas/1`、`ui.bitmap/1` 与跨平台共享内存 `ui.bitmap.shm/1` 原生渲染能力、按会话能力收敛与 RPC 体积保护；优化自定义编辑器插件默认关联、内置预览快速切换、市场编辑器分类、兼容性诊断以及启动时插件更新检查。
+
+### English
+
+- **Fix `gopls` failing with `exec: "go": executable file not found in $PATH` on GUI launches**:
+  - Wired `GOROOT`, `GOPROXY`, `GOPRIVATE`, and `JAVA_HOME` overrides from **Settings → Build Systems & Toolchains** into Go/Java LSP configs and `vendor` consistency checks, prepending `<GOROOT>/bin` (and `<JAVA_HOME>/bin`) to LSP subprocess `PATH` and syncing LSP configs on toolchain save.
+  - Expanded Go toolchain fallback discovery and startup `PATH` merging to cover GoLand / `golang.org/dl` (`~/sdk/go*/bin`, natural newest-first), `mise` (`~/.local/share/mise/shims` and `installs/go/*/bin`), `goenv`, `gvm`, `asdf`, Homebrew keg-only `go` / `go@*`, and `GOROOT`/`GOPATH` env vars.
+  - Raised login-shell env hydration timeouts (`6s` total, `3.5s` per probe) and distinguished timeout from fast failure so slow `~/.zshrc` startups in `-ilc` fall through directly to `-lc` without burning a second probe budget, while ensuring captured `GOROOT/bin` is merged into `PATH`.
+- **Fix Settings English formatting & LSP error indicator**: Added missing `%s` format verbs to English Editor/LSP policy descriptions (eliminating `%!(EXTRA ...)` text), rendered `error:` / `failed` / `disconnected` LSP statuses with a red error dot, and added a status tooltip pointing to the bottom Logs panel.
+- **Streamline multi-repo Git switching**: Removed the duplicate bottom Git repository tray and separated rows in the status bar's Git repository picker into clicking the row body to switch active repo (without pinning) vs. clicking the right-side pin button to toggle pinning.
+- **Fix AI task checklist & plan proposal detection**: Stopped `SendPromptWait` from misclassifying interactive chats as non-interactive tasks, strengthened multi-step checklist instructions, and improved plan-proposal detection for `spec` prompts, continuation follow-ups, and alphanumeric task IDs.
+- **Go native plugin rendering SDK (M0–M4) & plugin marketplace UX**: Implemented `ui.widgets/1`, `ui.canvas/1`, `ui.bitmap/1`, and cross-platform `ui.bitmap.shm/1` shared-memory surfaces with per-session capability narrowing and per-method RPC size limits; added opt-in plugin editor defaults, built-in preview quick switch, marketplace editor category, compatibility diagnostics, and startup plugin update checks.
+
 ## v0.7.20 (2026-12-17)
 
 ### 中文
