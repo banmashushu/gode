@@ -96,12 +96,108 @@ func computeRootsSig(roots []engine.WorkspaceRoot) uint64 {
 	return h ^ (uint64(len(roots)) * 1099511628211)
 }
 
+const (
+	treePadTop          float32 = 2
+	treeRowHeight       float32 = 24
+	treeRootRowHeight   float32 = 26
+	treeVirtualOverscan         = 8
+)
+
 type fileTreeMemo struct {
 	key         fileTreeMemoKey
 	nodes       []*treeNode
 	expandedSig uint64
 	filterAct   bool
 	flat        []flatTreeRow
+	rowOffsets  []float32
+}
+
+func buildTreeRowOffsets(flat []flatTreeRow) []float32 {
+	offsets := make([]float32, len(flat)+1)
+	var y float32
+	for i, item := range flat {
+		offsets[i] = y
+		if item.node.isDir && item.node.isWorkspaceRoot {
+			y += treeRootRowHeight
+		} else {
+			y += treeRowHeight
+		}
+	}
+	offsets[len(flat)] = y
+	return offsets
+}
+
+// treeVisibleRowRange computes the visible half-open row slice [first, last)
+// for the file tree using precomputed cumulative row offsets (O(log N)).
+func treeVisibleRowRange(offsets []float32, scrollY, viewH, padTop float32, overscan int) (first, last int) {
+	total := len(offsets) - 1
+	if total <= 0 {
+		return 0, 0
+	}
+	if viewH <= 0 {
+		viewH = 640
+	}
+	visTop := scrollY - padTop
+	if visTop < 0 {
+		visTop = 0
+	}
+	visBot := visTop + viewH
+
+	first = sort.Search(total, func(i int) bool {
+		return offsets[i+1] > visTop
+	})
+	last = sort.Search(total, func(i int) bool {
+		return offsets[i] >= visBot
+	})
+	if first >= total || last <= first {
+		first = 0
+		last = sort.Search(total, func(i int) bool {
+			return offsets[i] >= viewH
+		})
+		if last <= 0 {
+			last = min(total, 1)
+		}
+	}
+	first -= overscan
+	if first < 0 {
+		first = 0
+	}
+	last += overscan
+	if last > total {
+		last = total
+	}
+	return first, last
+}
+
+// ensureTreeOffsetVisible adjusts st.Y minimally so the row spanning
+// [rowTop, rowBot) lies inside the viewport, returning the effective scrollY.
+func ensureTreeOffsetVisible(st *ui.ScrollState, rowTop, rowBot, padTop, viewH float32) float32 {
+	if st == nil {
+		return 0
+	}
+	sy := st.Y
+	if viewH <= 0 || rowBot <= rowTop {
+		return sy
+	}
+	top := padTop + rowTop
+	bot := padTop + rowBot
+	if top < sy {
+		target := top - padTop
+		if target < 0 {
+			target = 0
+		}
+		st.Y = target
+		return target
+	}
+	if bot > sy+viewH {
+		target := bot - viewH + padTop
+		if target < 0 {
+			target = 0
+		}
+		st.Y = target
+		return target
+	}
+	return sy
 }
 
 func computeExpandedSig(m map[string]bool) uint64 {
@@ -123,6 +219,11 @@ func computeExpandedSig(m map[string]bool) uint64 {
 }
 
 func (a *App) cachedVisibleFileTree() ([]*treeNode, []flatTreeRow, bool) {
+	nodes, flat, _, filterActive := a.cachedVisibleFileTreeWithOffsets()
+	return nodes, flat, filterActive
+}
+
+func (a *App) cachedVisibleFileTreeWithOffsets() ([]*treeNode, []flatTreeRow, []float32, bool) {
 	firstF, lastF := "", ""
 	if n := len(a.files); n > 0 {
 		firstF = a.files[0].RelPath
@@ -171,12 +272,13 @@ func (a *App) cachedVisibleFileTree() ([]*treeNode, []flatTreeRow, bool) {
 	}
 	if treeRebuilt || memo.flat == nil || memo.expandedSig != expSig || memo.filterAct != filterActive {
 		memo.flat = flattenVisibleTree(memo.nodes, a.expandedDirs, filterActive)
+		memo.rowOffsets = buildTreeRowOffsets(memo.flat)
 		memo.expandedSig = expSig
 		memo.filterAct = filterActive
 	}
-	nodes, flat := memo.nodes, memo.flat
+	nodes, flat, offsets := memo.nodes, memo.flat, memo.rowOffsets
 	treeMemoMu.Unlock()
-	return nodes, flat, filterActive
+	return nodes, flat, offsets, filterActive
 }
 
 func cachedPathModTime(absPath string) int64 {
@@ -627,6 +729,7 @@ func (a *App) beginTreeCreate(mode, parentDir string) {
 	if parentDir != "" {
 		a.expandAncestors(parentDir + "/_")
 		a.expandedDirs[parentDir] = true
+		a.pendingTreeFocusScroll = filepath.ToSlash(parentDir)
 	}
 	a.treeEditMode = mode // "new_file" or "new_folder"
 	a.treeEditTarget = parentDir
@@ -640,6 +743,7 @@ func (a *App) beginTreeRename(relPath string) {
 	a.treeEditTarget = filepath.ToSlash(relPath)
 	a.treeEditValue = filepath.Base(relPath)
 	a.treeEditErr = ""
+	a.pendingTreeFocusScroll = a.treeEditTarget
 }
 
 func (a *App) commitTreeEdit() {
@@ -1578,6 +1682,77 @@ func (a *App) sidebarToolbar(c *ui.Context, p theme.Palette) {
 
 }
 
+type treeRenderBatch struct {
+	multiDragEntries []treeDragEntry
+	cutSet           map[string]bool
+	agentEditedSet   map[string]bool
+}
+
+func (a *App) prepareTreeRenderBatch(flat []flatTreeRow, selectedPaths []string) treeRenderBatch {
+	var batch treeRenderBatch
+	if len(selectedPaths) > 1 {
+		targets := dedupeNestedRelPaths(selectedPaths)
+		if len(targets) > 1 {
+			isDirByRel := make(map[string]bool, len(targets))
+			for _, it := range flat {
+				if a.treeSelected[it.node.relPath] {
+					isDirByRel[it.node.relPath] = it.node.isDir
+				}
+			}
+			entries := make([]treeDragEntry, 0, len(targets))
+			for _, rel := range targets {
+				isDir, ok := isDirByRel[rel]
+				if !ok {
+					isDir = a.isTreeRelDir(rel, flat)
+				}
+				entries = append(entries, treeDragEntry{
+					RelPath: rel,
+					IsDir:   isDir,
+				})
+			}
+			batch.multiDragEntries = entries
+		}
+	}
+	if a.treeClipCut && len(a.treeClipPaths) > 0 {
+		batch.cutSet = make(map[string]bool, len(a.treeClipPaths))
+		for _, p := range a.treeClipPaths {
+			batch.cutSet[p] = true
+		}
+	}
+	if a.eng != nil {
+		if edited := a.eng.AgentEditedFiles(); len(edited) > 0 {
+			batch.agentEditedSet = make(map[string]bool, len(edited))
+			for _, abs := range edited {
+				batch.agentEditedSet[abs] = true
+			}
+		}
+	}
+	return batch
+}
+
+func (b treeRenderBatch) dragItemFor(n *treeNode, selected map[string]bool) treeDragItem {
+	item := treeDragItem{RelPath: n.relPath, IsDir: n.isDir}
+	if len(b.multiDragEntries) > 1 && selected[n.relPath] {
+		item.Items = b.multiDragEntries
+	}
+	return item
+}
+
+func (b treeRenderBatch) isCut(relPath string) bool {
+	if len(b.cutSet) == 0 {
+		return false
+	}
+	clean := strings.TrimSuffix(filepath.ToSlash(strings.TrimSpace(relPath)), "/")
+	return b.cutSet[clean]
+}
+
+func (b treeRenderBatch) isAgentEdited(absPath string) bool {
+	if len(b.agentEditedSet) == 0 {
+		return false
+	}
+	return b.agentEditedSet[filepath.Clean(absPath)]
+}
+
 func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 	// Optional compact filter bar (hidden by default to match Winc's ultra-clean tree)
 	if a.treeFilterOpen {
@@ -1590,23 +1765,7 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 		})
 	}
 
-	_, flat, filterActive := a.cachedVisibleFileTree()
-
-	// Programmatic Auto-Follow smooth scroll to the active file!
-	const rowPitch float32 = 24.0
-	if a.pendingTreeReveal != "" {
-		for idx, item := range flat {
-			if !item.node.isDir && item.node.relPath == a.pendingTreeReveal {
-				targetY := float32(idx)*rowPitch - 140
-				if targetY < 0 {
-					targetY = 0
-				}
-				a.treeScroll.ScrollTo(0, targetY, ui.Smooth)
-				break
-			}
-		}
-		a.pendingTreeReveal = ""
-	}
+	_, flat, rowOffsets, filterActive := a.cachedVisibleFileTreeWithOffsets()
 
 	// Inline creation bar at root if creating in root directory
 	if (a.treeEditMode == "new_file" || a.treeEditMode == "new_folder") && a.treeEditTarget == "" {
@@ -1614,7 +1773,10 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 	}
 
 	activeRel := filepath.ToSlash(a.activeRelPath())
-	selectedPaths := a.selectedTreePaths(flat)
+	var selectedPaths []string
+	if len(a.treeSelected) > 1 {
+		selectedPaths = a.selectedTreePaths(flat)
+	}
 
 	// Compact multi-selection action bar when 2+ files/folders are selected.
 	if len(selectedPaths) > 1 {
@@ -1640,7 +1802,7 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 		})
 	}
 
-	treeScrollEl := ui.Scroll(c.Key("tree-root-drop")).Grow(1).FillWidth().Focusable().TrackScroll(&a.treeScroll)
+	treeScrollEl := ui.Scroll(c.Key("tree-root-drop")).Grow(1).FillWidth().Focusable()
 	if a.pendingFocusTree {
 		treeScrollEl.Focus(ui.FocusOptions{PreventScroll: true})
 		a.pendingFocusTree = false
@@ -1907,6 +2069,36 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 			revealInOSFileManager(a.eng.RootDir())
 		}
 	})
+	// Apply programmatic reveal & keyboard focus scroll BEFORE TrackScroll so
+	// adoptScroll immediately adopts the updated offset on the same frame and
+	// the virtualized window includes the newly focused/edited row.
+	viewH := treeScrollEl.Bounds().H
+	if viewH <= 0 {
+		viewH = 640
+	}
+	if a.pendingTreeReveal != "" {
+		for idx, item := range flat {
+			if !item.node.isDir && item.node.relPath == a.pendingTreeReveal && idx+1 < len(rowOffsets) {
+				targetY := rowOffsets[idx] - viewH*0.35
+				if targetY < 0 {
+					targetY = 0
+				}
+				a.treeScroll.ScrollTo(0, targetY, ui.Smooth)
+				break
+			}
+		}
+		a.pendingTreeReveal = ""
+	}
+	if a.pendingTreeFocusScroll != "" {
+		if idx := findFlatTreeRow(flat, a.pendingTreeFocusScroll); idx >= 0 && idx+1 < len(rowOffsets) {
+			ensureTreeOffsetVisible(&a.treeScroll, rowOffsets[idx], rowOffsets[idx+1], treePadTop, viewH)
+		}
+		a.pendingTreeFocusScroll = ""
+	}
+	treeScrollEl.TrackScroll(&a.treeScroll)
+	scrollY := a.treeScroll.Y
+
+	batch := a.prepareTreeRenderBatch(flat, selectedPaths)
 	var dirDropHandled bool
 	treeScrollEl.Children(func() {
 		if len(flat) == 0 && !filterActive && a.treeEditMode == "" {
@@ -1923,8 +2115,25 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 			})
 			return
 		}
-		ui.Column(c).Padding(2, 6, 10, 6).Gap(0).Children(func() {
-			for _, item := range flat {
+		first, last := treeVisibleRowRange(rowOffsets, scrollY, viewH, treePadTop, treeVirtualOverscan)
+		if a.treeEditMode != "" && a.treeEditTarget != "" {
+			if editIdx := findFlatTreeRow(flat, a.treeEditTarget); editIdx >= 0 && (editIdx < first || editIdx >= last) {
+				if c.Shortcut(0, ui.KeyEscape) {
+					a.treeEditMode = ""
+					a.treeEditErr = ""
+				}
+			}
+		}
+		totalH := float32(0)
+		if len(rowOffsets) > 0 {
+			totalH = rowOffsets[len(rowOffsets)-1]
+		}
+		ui.Column(c).Padding(treePadTop, 6, 10, 6).Gap(0).FillWidth().Children(func() {
+			if first > 0 {
+				ui.Box(c.Key("tree-top-spacer")).Height(rowOffsets[first]).Shrink(0).FillWidth()
+			}
+			for i := first; i < last; i++ {
+				item := flat[i]
 				n := item.node
 				depth := item.depth
 
@@ -1935,7 +2144,7 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 				}
 
 				if n.isDir {
-					if a.renderTreeDirRow(c, p, n, depth, item.open, flat, treeScrollEl, treeFocused) {
+					if a.renderTreeDirRow(c, p, n, depth, item.open, flat, treeScrollEl, treeFocused, batch) {
 						dirDropHandled = true
 					}
 					// If creating inside this folder, render inline input as its first child!
@@ -1945,7 +2154,13 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 					continue
 				}
 
-				a.renderTreeFileRow(c, p, n, depth, activeRel == n.relPath, flat, treeScrollEl, treeFocused)
+				a.renderTreeFileRow(c, p, n, depth, activeRel == n.relPath, flat, treeScrollEl, treeFocused, batch)
+			}
+			if last < len(flat) {
+				botH := totalH - rowOffsets[last]
+				if botH > 0 {
+					ui.Box(c.Key("tree-bot-spacer")).Height(botH).Shrink(0).FillWidth()
+				}
 			}
 		})
 	})
@@ -2081,22 +2296,21 @@ func (a *App) renderMultiSelectContextMenu(c *ui.Context, m *ui.Menu, targets []
 	}
 }
 
-func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, depth int, open bool, flat []flatTreeRow, treeScrollEl ui.Element, treeFocused bool) bool {
+func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, depth int, open bool, flat []flatTreeRow, treeScrollEl ui.Element, treeFocused bool, batch treeRenderBatch) bool {
 	indent := float32(8 + depth*16)
 	isMultiSel := a.treeSelected[n.relPath]
 	isFocusedRow := treeFocused && a.treeFocusedRel == n.relPath
 	isSelectedDir := !isMultiSel && len(a.treeSelected) == 0 && a.treeSelectedDir == n.relPath && a.activeRelPath() == ""
 
-	row := ui.Row(c.Key("dir:"+n.relPath)).Height(24).Padding(0, 10, 0, indent).Gap(5).
-		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-		Transition(theme.HoverTransition())
+	row := ui.Row(c.Key("dir:"+n.relPath)).Height(treeRowHeight).Padding(0, 10, 0, indent).Gap(5).
+		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
 	if !n.isWorkspaceRoot {
-		row.Drag(a.makeTreeDragItem(n, flat))
-		if a.isTreeCutPath(n.relPath) {
+		row.Drag(batch.dragItemFor(n, a.treeSelected))
+		if batch.isCut(n.relPath) {
 			row.Opacity(0.5)
 		}
 	} else {
-		row.Height(26)
+		row.Height(treeRootRowHeight)
 	}
 
 	dragOver := false
@@ -2118,10 +2332,6 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 		row.Background(p.CurrentFile)
 	} else if row.Hovered() {
 		row.Background(p.Hover)
-	}
-	if a.pendingTreeFocusScroll == n.relPath {
-		row.ScrollIntoView()
-		a.pendingTreeFocusScroll = ""
 	}
 
 	row.Children(func() {
@@ -2290,16 +2500,16 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 	return droppedHere
 }
 
-func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, depth int, activeEditor bool, flat []flatTreeRow, treeScrollEl ui.Element, treeFocused bool) {
+func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, depth int, activeEditor bool, flat []flatTreeRow, treeScrollEl ui.Element, treeFocused bool, batch treeRenderBatch) {
 	indent := float32(8 + depth*16 + 14)
 	isMultiSel := a.treeSelected[n.relPath]
 	isFocusedRow := treeFocused && a.treeFocusedRel == n.relPath
 	highlightSelected := isMultiSel || (len(a.treeSelected) == 0 && activeEditor)
 
-	row := ui.Row(c.Key("file:"+n.relPath)).Height(24).Padding(0, 10, 0, indent).Gap(6).
+	row := ui.Row(c.Key("file:"+n.relPath)).Height(treeRowHeight).Padding(0, 10, 0, indent).Gap(6).
 		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-		Drag(a.makeTreeDragItem(n, flat))
-	if a.isTreeCutPath(n.relPath) {
+		Drag(batch.dragItemFor(n, a.treeSelected))
+	if batch.isCut(n.relPath) {
 		row.Opacity(0.5)
 	}
 	if highlightSelected {
@@ -2313,16 +2523,8 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		}
 	} else if activeEditor {
 		row.Background(p.CurrentFile)
-	} else {
-		// A document switch changes selection immediately, like the tab strip.
-		row.Transition(theme.HoverTransition())
-		if row.Hovered() {
-			row.Background(p.Hover)
-		}
-	}
-	if a.pendingTreeFocusScroll == n.relPath {
-		row.ScrollIntoView()
-		a.pendingTreeFocusScroll = ""
+	} else if row.Hovered() {
+		row.Background(p.Hover)
 	}
 
 	row.Children(func() {
@@ -2333,7 +2535,7 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 			nameCol = p.Text
 		}
 		ui.Text(c, n.name).FontSize(12.5).TextColor(nameCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-		if n.entry != nil && a.eng.IsAgentEdited(n.entry.AbsPath) {
+		if n.entry != nil && batch.isAgentEdited(n.entry.AbsPath) {
 			ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3).
 				Background(p.AIViolet.Alpha(0.16)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.35)).Children(func() {
 				ui.Text(c, "AI").FontSize(8.5).Bold().TextColor(p.AIViolet).SingleLine()
