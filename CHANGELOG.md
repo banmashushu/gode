@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.23 (2026-12-19)
+
+### 中文
+
+- **AI 侧栏任务清单卡片全面对齐 Claude Desktop 体验**：
+  - 将任务清单卡片固定锚定在助手回复顶部（紧跟用户气泡下方），无论流式生成中还是回复结束后都不再从底部跳到顶部；默认保持展开显示（点击头部仍可手动折叠/展开），并在卡片顶部直接呈现自然语言引导句（`PlanIntro`），下方配齐等径旋转圆环（进行中）、虚线圆（待处理）、勾选圆（已完成）与错误图标，同时自动隐藏带前缀的原始 `update_plan` 工具调用行。
+  - 在 Gode 内置 MCP 服务新增只读免审批工具 `mcp__gode__update_plan`（并开放至交互式 Agent / Plan 模式白名单），支持一次调用写入引导句 `intro` + 任务列表 `items`，以及单次增量推进（`{"advance": true}`、`{"done": [...], "start": N}`、`{"fail": N}`），大幅降低多步任务更新成本。
+  - 统一 Claude CLI、ACP（Codex / OpenCode，带重复通知幂等保护）、Direct API 后端以及本机历史对话导入的计划状态机（`ApplyPlanUpdateJSON`）与 `PlanIntro` 持久化透传，并优化多步任务触发引导（覆盖 2 步及以上的 Slack/Jira/日志排查、文档对比、方案撰写与代码实现）。
+
+### English
+
+- **Claude Desktop-style AI task checklist card & low-friction `update_plan` tool**:
+  - Anchored the AI sidebar task checklist card consistently at the top of each assistant reply (directly beneath the user bubble, without jumping from bottom to top on completion), kept cards expanded by default (while preserving manual collapse/expand on header click), rendered the natural-language overview sentence (`PlanIntro`) above matched-diameter spinning ring / dashed circle / check / error step icons, and hid raw prefixed `update_plan` tool rows.
+  - Added a read-only, zero-approval built-in MCP tool `mcp__gode__update_plan` (allowed automatically in interactive Agent and Plan modes) supporting single-call initialization with `intro` + `items` and lightweight incremental transitions (`{"advance": true}`, `{"done": [...], "start": N}`, `{"fail": N}`).
+  - Unified checklist state handling (`ApplyPlanUpdateJSON`) and `PlanIntro` persistence across Claude CLI, ACP (with per-tool-call idempotent advancement), Direct API backends, and imported local Claude Desktop transcripts, and lowered multi-step checklist guidance to 2+ step investigations, log/Slack/Jira checks, spec drafting, and coding tasks.
+
 ## v0.7.22 (2026-12-18)
 
 ### 中文
@@ -55,7 +71,6 @@
 - **Keep MCP alerts in the MCP manager instead of chat**: Removed intrusive inline MCP recovery cards above the AI chat composer so unauthenticated or dismissed servers never interrupt conversations; all MCP login, terminal auth, 401 credential update, 403 missing-scope inspection, and hot-reconnect controls live cleanly inside the toolbar `MCP` popover and Settings.
 - **Auto-poll `claude.ai` cloud connector browser OAuth (no second click required)**: Recognized `claude.ai` cloud connectors whose `claude mcp login` opens the browser and exits `0` immediately before browser consent completes, transitioning to a cancellable `Browser…` polling state that automatically reconnects once authorized instead of failing on the first click with `Server status: needs-auth`.
 - **Recognize Gode's own local Passenger MCP gateway**: Distinguished Gode's own loopback Passenger MCP endpoint (e.g. `http://127.0.0.1:64345/mcp`) as a calm `Gode Gateway (Managed Below)` entry rather than a red `Reserved Conflict (Quarantined)` warning (and suppressed duplicate conflict rows in the AI sidebar), while continuing to guard it from external hub copying and still quarantining genuine third-party `gode` conflicts.
-
 
 ## v0.7.19 (2026-12-17)
 
