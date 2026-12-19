@@ -931,6 +931,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	}
 	session.attachLegacyPlan()
 	session.PlanSteps = nil
+	session.PlanIntro = ""
 	session.Messages = append(session.Messages, userMsg, asstMsg)
 	asstIdx := len(session.Messages) - 1
 
@@ -1055,6 +1056,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 				session.Messages[curAsstIdx].finishProgress(ctx.Err() != nil, failed && !errors.Is(turnErr, errClaudeBackgroundDisconnected))
 				if curAsstIdx == len(session.Messages)-1 {
 					session.PlanSteps = slices.Clone(session.Messages[curAsstIdx].PlanSteps)
+					session.PlanIntro = session.Messages[curAsstIdx].PlanIntro
 				}
 				if env == nil && turnErr == nil && ctx.Err() == nil && session.Messages[curAsstIdx].Error == "" {
 					session.Messages[curAsstIdx].captureScheduleProposal(req, backendID)
@@ -1302,8 +1304,10 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 
 	case EventPlanUpdate:
 		msg.PlanSteps = slices.Clone(ev.PlanSteps)
+		msg.PlanIntro = ev.PlanIntro
 		if asstIdx == len(s.Messages)-1 {
 			s.PlanSteps = slices.Clone(msg.PlanSteps)
+			s.PlanIntro = msg.PlanIntro
 		}
 
 	case EventPlanProposal:
@@ -1340,8 +1344,8 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		seq := queuedPromptSeq.Add(1)
 		// Steering splits the transcript, not the turn. Move the live
 		// checklist and agents so later events update the same card.
-		steps, agents, planProp := msg.PlanSteps, msg.Subagents, msg.PlanProposal
-		msg.PlanSteps, msg.Subagents, msg.PlanProposal = nil, nil, nil
+		steps, intro, agents, planProp := msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal
+		msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal = nil, "", nil, nil
 		s.Messages = append(s.Messages,
 			Message{
 				ID:          fmt.Sprintf("u-steer-%d-%d", now.UnixNano(), seq),
@@ -1355,6 +1359,7 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 				ID:           fmt.Sprintf("a-steer-%d-%d", now.UnixNano(), seq),
 				Role:         "assistant",
 				PlanSteps:    steps,
+				PlanIntro:    intro,
 				Subagents:    agents,
 				PlanProposal: planProp,
 				CreatedAt:    now,
@@ -1519,6 +1524,7 @@ func (m *Manager) AppendLocalNote(sessionID, userText, markdownNote string) {
 	rt.cancelFollowUps()
 	rt.Session.attachLegacyPlan()
 	rt.Session.PlanSteps = nil
+	rt.Session.PlanIntro = ""
 	now := time.Now()
 	if strings.TrimSpace(userText) != "" {
 		rt.Session.Messages = append(rt.Session.Messages, Message{

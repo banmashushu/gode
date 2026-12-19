@@ -45,6 +45,7 @@ type Session struct {
 	WindowEstimated  bool           `json:"window_estimated"`
 	CostUSD          float64        `json:"cost_usd,omitempty"`
 	PlanSteps        []PlanStep     `json:"plan_steps,omitempty"`
+	PlanIntro        string         `json:"plan_intro,omitempty"`
 	CreatedAt        time.Time      `json:"created_at"`
 	UpdatedAt        time.Time      `json:"updated_at"`
 	Messages         []Message      `json:"messages"`
@@ -236,9 +237,11 @@ func (s *Session) Fork(messageIndex int) *Session {
 	cp.CreatedAt = now
 	cp.UpdatedAt = now
 	cp.PlanSteps = nil
+	cp.PlanIntro = ""
 	cp.Messages = cp.Messages[: messageIndex+1 : messageIndex+1]
 	if messageIndex >= 0 {
 		cp.PlanSteps = slices.Clone(cp.Messages[messageIndex].PlanSteps)
+		cp.PlanIntro = cp.Messages[messageIndex].PlanIntro
 	}
 	return &cp
 }

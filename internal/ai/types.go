@@ -190,6 +190,7 @@ type Event struct {
 
 	// PlanUpdate / PlanProposal
 	PlanSteps       []PlanStep       `json:"plan_steps,omitempty"`
+	PlanIntro       string           `json:"plan_intro,omitempty"`
 	PlanProposal    *PlanProposal    `json:"plan_proposal,omitempty"`
 	Subagent        *SubagentRun     `json:"subagent,omitempty"`
 	BackgroundTasks []BackgroundTask `json:"-"`
@@ -311,6 +312,7 @@ type Message struct {
 	CheckpointID     string              `json:"checkpoint_id,omitempty"` // user message pre-turn checkpoint for "↺ 回到此处"
 	Blocks           []ContentBlock      `json:"blocks,omitempty"`        // ordered assistant blocks
 	PlanSteps        []PlanStep          `json:"plan_steps,omitempty"`
+	PlanIntro        string              `json:"plan_intro,omitempty"`
 	Subagents        []SubagentRun       `json:"subagents,omitempty"`
 	BackgroundTasks  []BackgroundTask    `json:"-"`
 	Error            string              `json:"error,omitempty"`

@@ -26,7 +26,7 @@ const (
 	// through Gode's MCP server -> live editor.Buffer + Pre-Turn Checkpoint.
 	claudeAgentDisallowedTools = "Edit,Write,NotebookEdit"
 
-	claudePlanTrackingTools = "TaskCreate,TaskUpdate,TaskList,TaskGet,TodoWrite,EnterPlanMode,ExitPlanMode"
+	claudePlanTrackingTools = "mcp__gode__update_plan,TaskCreate,TaskUpdate,TaskList,TaskGet,TodoWrite,EnterPlanMode,ExitPlanMode"
 
 	// Read-only Gode MCP tools allowed in Plan/Ask mode.
 	claudeReadOnlyAllowedTools = "mcp__gode__workspace_roots,mcp__gode__workspace_files,mcp__gode__workspace_search,mcp__gode__editor_context,mcp__gode__editor_read,mcp__gode__lsp_diagnostics,mcp__gode__lsp_hover,mcp__gode__lsp_definition,mcp__gode__lsp_references,mcp__gode__lsp_implementations,mcp__gode__lsp_symbols,mcp__gode__lsp_type_definition,mcp__gode__lsp_workspace_symbols,mcp__gode__lsp_code_actions,mcp__gode__debug_list_breakpoints,mcp__gode__debug_state,mcp__gode__git_status,mcp__gode__git_diff,mcp__gode__git_log,mcp__gode__git_blame,mcp__gode__pr_list,mcp__gode__pr_get"
@@ -1873,6 +1873,7 @@ type claudeStreamParser struct {
 	lastCost    float64
 	emit        func(Event)
 	progress    claudeProgress
+	planIntro   string
 	answer      claudeAnswer
 
 	streamedThinkingThisMsg bool
@@ -2319,9 +2320,10 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 		FilePath:    meta.FilePath,
 	})
 	if IsPlanToolName(name) {
-		if steps, ok := ParsePlanStepsFromJSON([]byte(inputJSON)); ok {
+		if steps, intro, ok := ApplyPlanUpdateJSON(p.currentPlanSteps(), p.planIntro, []byte(inputJSON)); ok {
 			p.syncTodoSteps(steps)
-			p.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
+			p.planIntro = intro
+			p.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps, PlanIntro: intro})
 		}
 	}
 	if name == "ExitPlanMode" {

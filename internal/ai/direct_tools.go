@@ -164,11 +164,24 @@ func directTurnTools(req TurnRequest) []openAIToolDef {
 	if mode != ModeAsk {
 		tools = append(tools,
 			def("update_plan",
-				"Report or update the structured step-by-step checklist shown in the user's IDE sidebar.",
+				"Create or update the turn's lightweight task checklist card shown right below the user's message. Call once before multi-step work with a concise 1-sentence intro (in the user's language) and concrete items (first active item in_progress), then advance with {\"advance\": true} or {\"done\": [...], \"start\": N}.",
 				map[string]any{
+					"intro": strProp("Short 1-sentence overview in the user's language shown at the top of the checklist card"),
+					"items": map[string]any{
+						"type":        "array",
+						"description": "Ordered checklist items with status (pending, in_progress, done, failed)",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"content": strProp("Short imperative step title"),
+								"status":  strProp("One of: pending, in_progress, done, failed"),
+							},
+							"required": []string{"content"},
+						},
+					},
 					"steps": map[string]any{
 						"type":        "array",
-						"description": "Ordered list of task steps with status (pending, in_progress, done, failed)",
+						"description": "Alias for items",
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
@@ -178,7 +191,15 @@ func directTurnTools(req TurnRequest) []openAIToolDef {
 							"required": []string{"title", "status"},
 						},
 					},
-				}, []string{"steps"}),
+					"advance": boolProp("Mark the current in_progress item done and start the next pending item"),
+					"done": map[string]any{
+						"type":        "array",
+						"items":       map[string]any{"type": "integer"},
+						"description": "1-based item numbers to mark done",
+					},
+					"start": intProp("1-based item number to mark in_progress"),
+					"fail":  intProp("1-based item number to mark failed"),
+				}, nil),
 			def("ask_user_question",
 				"Ask the user a structured clarifying question with selectable options and wait for their reply before proceeding.",
 				map[string]any{
@@ -333,11 +354,23 @@ func executeDirectTool(
 		body, failed := req.loadSkill(argsJSON)
 		return body, failed, 0, 0
 	case "update_plan", "TodoWrite", "update_steps":
-		steps, ok := ParsePlanStepsFromJSON([]byte(argsJSON))
-		if !ok {
-			return "invalid plan steps payload", true, 0, 0
+		if steps, ok := ParsePlanStepsFromJSON([]byte(argsJSON)); ok {
+			return fmt.Sprintf("Plan updated (%d steps).", len(steps)), false, 0, 0
 		}
-		return fmt.Sprintf("Plan updated (%d steps).", len(steps)), false, 0, 0
+		var delta struct {
+			Intro       string      `json:"intro"`
+			Explanation string      `json:"explanation"`
+			Advance     bool        `json:"advance"`
+			Done        flexIntList `json:"done"`
+			Start       flexIntList `json:"start"`
+			Fail        flexIntList `json:"fail"`
+		}
+		if json.Unmarshal([]byte(argsJSON), &delta) == nil &&
+			(delta.Advance || len(delta.Done) > 0 || len(delta.Start) > 0 || len(delta.Fail) > 0 ||
+				strings.TrimSpace(delta.Intro) != "" || strings.TrimSpace(delta.Explanation) != "") {
+			return "Plan updated.", false, 0, 0
+		}
+		return "invalid plan steps payload", true, 0, 0
 	case "ask_user_question", "AskUserQuestion":
 		if broker == nil {
 			return "interactive question broker is not available", true, 0, 0

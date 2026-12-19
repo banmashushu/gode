@@ -101,6 +101,92 @@ func IsPlanToolName(name string) bool {
 	return false
 }
 
+type flexIntList []int
+
+func (l *flexIntList) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*l = nil
+		return nil
+	}
+	var one int
+	if err := json.Unmarshal(data, &one); err == nil {
+		*l = []int{one}
+		return nil
+	}
+	var many []int
+	if err := json.Unmarshal(data, &many); err == nil {
+		*l = many
+		return nil
+	}
+	return nil
+}
+
+type rawPlanItem struct {
+	Content    string `json:"content"`
+	Title      string `json:"title"`
+	Step       string `json:"step"`
+	ActiveForm string `json:"activeForm"`
+	Status     string `json:"status"`
+}
+
+func parseRawPlanItems(items []rawPlanItem) []PlanStep {
+	var out []PlanStep
+	for _, it := range items {
+		t := strings.TrimSpace(it.Content)
+		if t == "" {
+			t = strings.TrimSpace(it.Title)
+		}
+		if t == "" {
+			t = strings.TrimSpace(it.Step)
+		}
+		if t == "" {
+			t = strings.TrimSpace(it.ActiveForm)
+		}
+		if t != "" {
+			out = append(out, PlanStep{Title: t, Status: NormalizePlanStepStatus(it.Status)})
+		}
+	}
+	return out
+}
+
+func planListsOverlap(a, b []PlanStep) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(a))
+	for _, s := range a {
+		if t := strings.TrimSpace(s.Title); t != "" {
+			seen[t] = struct{}{}
+		}
+	}
+	for _, s := range b {
+		if _, ok := seen[strings.TrimSpace(s.Title)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// ParsePlanIntroFromJSON extracts an optional overview sentence (`intro` or
+// `explanation`) from a plan/checklist tool input JSON payload.
+func ParsePlanIntroFromJSON(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var p struct {
+		Intro       string `json:"intro"`
+		Explanation string `json:"explanation"`
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return ""
+	}
+	if intro := strings.TrimSpace(p.Intro); intro != "" {
+		return intro
+	}
+	return strings.TrimSpace(p.Explanation)
+}
+
 // ParsePlanStepsFromJSON parses structured task steps from ACP `plan` notifications
 // or TodoWrite / update_plan / update_steps tool inputs.
 func ParsePlanStepsFromJSON(raw []byte) ([]PlanStep, bool) {
@@ -108,75 +194,142 @@ func ParsePlanStepsFromJSON(raw []byte) ([]PlanStep, bool) {
 		return nil, false
 	}
 	var p struct {
-		Entries []struct {
-			Content string `json:"content"`
-			Title   string `json:"title"`
-			Status  string `json:"status"`
-		} `json:"entries"`
-		Steps []struct {
-			Title  string `json:"title"`
-			Step   string `json:"step"`
-			Status string `json:"status"`
-		} `json:"steps"`
-		Plan []struct {
-			Title  string `json:"title"`
-			Step   string `json:"step"`
-			Status string `json:"status"`
-		} `json:"plan"`
-		Todos []struct {
-			Content    string `json:"content"`
-			ActiveForm string `json:"activeForm"`
-			Status     string `json:"status"`
-		} `json:"todos"`
+		Items   []rawPlanItem `json:"items"`
+		Entries []rawPlanItem `json:"entries"`
+		Steps   []rawPlanItem `json:"steps"`
+		Plan    []rawPlanItem `json:"plan"`
+		Todos   []rawPlanItem `json:"todos"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, false
 	}
-	var out []PlanStep
-	for _, e := range p.Entries {
-		t := strings.TrimSpace(e.Content)
-		if t == "" {
-			t = strings.TrimSpace(e.Title)
-		}
-		if t != "" {
-			out = append(out, PlanStep{Title: t, Status: NormalizePlanStepStatus(e.Status)})
+	for _, list := range [][]rawPlanItem{p.Items, p.Entries, p.Steps, p.Plan, p.Todos} {
+		if steps := parseRawPlanItems(list); len(steps) > 0 {
+			return steps, true
 		}
 	}
-	if len(out) > 0 {
-		return out, true
+	return nil, false
+}
+
+// ApplyPlanUpdateJSON applies either a full checklist replacement (`items` /
+// `steps` / `plan` / `todos` / `entries`) or a lightweight incremental update
+// (`advance`, 1-based `done`, `start`, `fail`) and optional `intro` /
+// `explanation` onto the turn's previous checklist state.
+func ApplyPlanUpdateJSON(prev []PlanStep, prevIntro string, raw []byte) ([]PlanStep, string, bool) {
+	if len(raw) == 0 {
+		return nil, "", false
 	}
-	for _, s := range p.Steps {
-		t := strings.TrimSpace(s.Title)
-		if t == "" {
-			t = strings.TrimSpace(s.Step)
-		}
-		if t != "" {
-			out = append(out, PlanStep{Title: t, Status: NormalizePlanStepStatus(s.Status)})
+	var p struct {
+		Intro       string        `json:"intro"`
+		Explanation string        `json:"explanation"`
+		Items       []rawPlanItem `json:"items"`
+		Entries     []rawPlanItem `json:"entries"`
+		Steps       []rawPlanItem `json:"steps"`
+		Plan        []rawPlanItem `json:"plan"`
+		Todos       []rawPlanItem `json:"todos"`
+		Advance     bool          `json:"advance"`
+		Done        flexIntList   `json:"done"`
+		Start       flexIntList   `json:"start"`
+		Fail        flexIntList   `json:"fail"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, "", false
+	}
+	newIntro := strings.TrimSpace(p.Intro)
+	if newIntro == "" {
+		newIntro = strings.TrimSpace(p.Explanation)
+	}
+
+	var parsedSteps []PlanStep
+	for _, list := range [][]rawPlanItem{p.Items, p.Entries, p.Steps, p.Plan, p.Todos} {
+		if steps := parseRawPlanItems(list); len(steps) > 0 {
+			parsedSteps = steps
+			break
 		}
 	}
-	if len(out) > 0 {
-		return out, true
-	}
-	for _, s := range p.Plan {
-		t := strings.TrimSpace(s.Step)
-		if t == "" {
-			t = strings.TrimSpace(s.Title)
+
+	var next []PlanStep
+	intro := strings.TrimSpace(prevIntro)
+	changed := false
+
+	if len(parsedSteps) > 0 {
+		next = parsedSteps
+		changed = true
+		if newIntro != "" {
+			intro = newIntro
+		} else if !planListsOverlap(prev, parsedSteps) {
+			intro = ""
 		}
-		if t != "" {
-			out = append(out, PlanStep{Title: t, Status: NormalizePlanStepStatus(s.Status)})
+	} else {
+		if len(prev) == 0 {
+			return nil, "", false
+		}
+		next = append([]PlanStep(nil), prev...)
+		if newIntro != "" {
+			intro = newIntro
+			changed = true
 		}
 	}
-	if len(out) > 0 {
-		return out, true
-	}
-	for _, td := range p.Todos {
-		t := strings.TrimSpace(td.Content)
-		if t == "" {
-			t = strings.TrimSpace(td.ActiveForm)
+
+	if p.Advance && len(next) > 0 {
+		activeIdx := -1
+		for i := range next {
+			if next[i].Status == "in_progress" {
+				activeIdx = i
+				break
+			}
 		}
-		if t != "" {
-			out = append(out, PlanStep{Title: t, Status: NormalizePlanStepStatus(td.Status)})
+		if activeIdx >= 0 {
+			next[activeIdx].Status = "done"
+			changed = true
+			promoted := false
+			for i := activeIdx + 1; i < len(next); i++ {
+				if next[i].Status == "pending" {
+					next[i].Status = "in_progress"
+					promoted = true
+					break
+				}
+			}
+			if !promoted {
+				for i := 0; i < activeIdx; i++ {
+					if next[i].Status == "pending" {
+						next[i].Status = "in_progress"
+						break
+					}
+				}
+			}
+		} else {
+			for i := range next {
+				if next[i].Status == "pending" {
+					next[i].Status = "in_progress"
+					changed = true
+					break
+				}
+			}
 		}
 	}
-	return out, len(out) > 0
+
+	for _, n := range p.Done {
+		if n >= 1 && n <= len(next) {
+			next[n-1].Status = "done"
+			changed = true
+		}
+	}
+	for _, n := range p.Fail {
+		if n >= 1 && n <= len(next) {
+			next[n-1].Status = "failed"
+			changed = true
+		}
+	}
+	for _, n := range p.Start {
+		if n >= 1 && n <= len(next) {
+			next[n-1].Status = "in_progress"
+			changed = true
+		}
+	}
+
+	if !changed {
+		return nil, "", false
+	}
+	return next, intro, true
 }

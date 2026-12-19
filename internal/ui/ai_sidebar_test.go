@@ -830,16 +830,23 @@ func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
 	}
 	tt.Frame()
 
-	// Plan Steps progress strip (collapsed 1/2 -> click expands full checklist)
-	if !tt.HasText("计划 1/2") || !tt.HasText("Add caching layer") {
-		t.Fatalf("expected PlanSteps 1/2 summary bar; texts=%v", tt.Texts())
+	// Plan Steps checklist card starts expanded by default, collapses on click, and re-expands on second click.
+	if !tt.HasText("计划 1/2") || !tt.HasText("Analyze module layout") || !tt.HasText("Add caching layer") {
+		t.Fatalf("expected expanded PlanSteps card; texts=%v", tt.Texts())
 	}
 	if err := tt.Click("计划 1/2"); err != nil {
-		t.Fatalf("click plan steps toggle: %v", err)
+		t.Fatalf("click plan steps collapse toggle: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("Analyze module layout") || !tt.HasText("Add caching layer") {
+		t.Fatalf("expected collapsed PlanSteps summary bar; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("计划 1/2"); err != nil {
+		t.Fatalf("click plan steps re-expand toggle: %v", err)
 	}
 	tt.Frame()
 	if !tt.HasText("Analyze module layout") {
-		t.Fatalf("expected expanded PlanSteps list; texts=%v", tt.Texts())
+		t.Fatalf("expected re-expanded PlanSteps list; texts=%v", tt.Texts())
 	}
 
 	// Context Window Usage Meter (80% >= 75% shows 1-click Compact pill, and clicking opens detail popover!)

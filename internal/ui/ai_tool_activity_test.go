@@ -46,9 +46,16 @@ func TestChatActivityReadFileAndPlanContext(t *testing.T) {
 	}})
 	tt := ui.NewTester(app.view, 1250, 800)
 	tt.Frame()
+	if !tt.HasText("先确认启动流程，再检查配置。") || !tt.HasText("检查入口") {
+		t.Fatalf("expected plan introduction and steps expanded by default; texts=%v", tt.Texts())
+	}
 	chatClick(t, tt, "计划 1/1")
-	if !tt.HasText("先确认启动流程，再检查配置。") {
-		t.Fatal("missing plan introduction")
+	if tt.HasText("检查入口") {
+		t.Fatal("clicking plan header should collapse checklist")
+	}
+	chatClick(t, tt, "计划 1/1")
+	if !tt.HasText("先确认启动流程，再检查配置。") || !tt.HasText("检查入口") {
+		t.Fatal("missing plan introduction after re-expand")
 	}
 	chatClick(t, tt, "探索了 1 个文件/目录")
 	chatClick(t, tt, "打开")
@@ -402,14 +409,25 @@ func TestChatScrolledActivityToggleStaysAnchored(t *testing.T) {
 	}
 
 	// Re-arm stickyBottom at bottom and verify clicking the plan progress toggle
-	// also stays anchored without jumping to top.
+	// (collapse then re-expand) stays anchored without jumping to top.
 	tt.Frame()
 	if !app.ai.aiStreamScroll.stickyBottom {
 		t.Fatalf("expected stickyBottom re-engaged at bottom after collapse")
 	}
+	if !tt.HasText("核对 Nexus 权限") {
+		t.Fatalf("expected plan steps visible by default before toggle")
+	}
 	chatClick(t, tt, "计划 2/2")
 	tt.Frame()
-	if y := app.ai.aiStreamScroll.scroll.Y; y < beforeY-2 || y > beforeY+2 {
+	if tt.HasText("核对 Nexus 权限") {
+		t.Fatalf("expected plan steps hidden after collapse")
+	}
+	if y := app.ai.aiStreamScroll.scroll.Y; y < beforeY-120 || y > beforeY+120 {
+		t.Fatalf("collapsing progress card jumped scroll from %v to %v", beforeY, y)
+	}
+	chatClick(t, tt, "计划 2/2")
+	tt.Frame()
+	if y := app.ai.aiStreamScroll.scroll.Y; y < beforeY-120 || y > beforeY+120 {
 		t.Fatalf("expanding progress card jumped scroll from %v to %v", beforeY, y)
 	}
 	if !tt.HasText("核对 Nexus 权限") {

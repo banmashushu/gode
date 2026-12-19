@@ -1,8 +1,11 @@
 package ai
 
 import (
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestClaudeSubagentStreams(t *testing.T) {
@@ -191,5 +194,123 @@ func TestClaudePlanTaskParallelTextOnlyAndAlphanumericID(t *testing.T) {
 	}
 	if !slices.Equal(last, want) {
 		t.Fatalf("parallel alphanumeric TaskCreate/TaskUpdate steps = %+v, want %+v", last, want)
+	}
+}
+
+func TestApplyPlanUpdateJSON(t *testing.T) {
+	// 1. Initial Claude Desktop-style payload with intro + items.
+	steps, intro, ok := ApplyPlanUpdateJSON(nil, "", []byte(`{
+		"intro": "先读 Slack 列表，再逐条核对日志明细。",
+		"items": [
+			{"content": "读取 Slack 列表", "status": "in_progress"},
+			{"content": "核对写入日志", "status": "pending"},
+			{"content": "输出核对结论", "status": "pending"}
+		]
+	}`))
+	if !ok || intro != "先读 Slack 列表，再逐条核对日志明细。" {
+		t.Fatalf("initial ApplyPlanUpdateJSON ok=%v intro=%q", ok, intro)
+	}
+	want1 := []PlanStep{
+		{Title: "读取 Slack 列表", Status: "in_progress"},
+		{Title: "核对写入日志", Status: "pending"},
+		{Title: "输出核对结论", Status: "pending"},
+	}
+	if !slices.Equal(steps, want1) {
+		t.Fatalf("initial steps = %+v, want %+v", steps, want1)
+	}
+
+	// 2. Incremental {"advance": true} marks step 1 done, starts step 2, and preserves intro.
+	steps, intro, ok = ApplyPlanUpdateJSON(steps, intro, []byte(`{"advance": true}`))
+	if !ok || intro != "先读 Slack 列表，再逐条核对日志明细。" {
+		t.Fatalf("advance 1 ok=%v intro=%q", ok, intro)
+	}
+	want2 := []PlanStep{
+		{Title: "读取 Slack 列表", Status: "done"},
+		{Title: "核对写入日志", Status: "in_progress"},
+		{Title: "输出核对结论", Status: "pending"},
+	}
+	if !slices.Equal(steps, want2) {
+		t.Fatalf("after advance 1 = %+v, want %+v", steps, want2)
+	}
+
+	// 3. Explicit done + start + fail (1-based) also preserves intro.
+	steps, intro, ok = ApplyPlanUpdateJSON(steps, intro, []byte(`{"done": [2], "start": 3}`))
+	if !ok || intro != "先读 Slack 列表，再逐条核对日志明细。" {
+		t.Fatalf("done/start ok=%v intro=%q", ok, intro)
+	}
+	if steps[1].Status != "done" || steps[2].Status != "in_progress" {
+		t.Fatalf("after done/start = %+v", steps)
+	}
+
+	// 4. Final advance completes the last active step.
+	steps, intro, ok = ApplyPlanUpdateJSON(steps, intro, []byte(`{"advance": true}`))
+	if !ok || steps[2].Status != "done" || intro != "先读 Slack 列表，再逐条核对日志明细。" {
+		t.Fatalf("final advance steps=%+v intro=%q ok=%v", steps, intro, ok)
+	}
+
+	// 5. Unrelated full replacement without intro clears stale intro.
+	steps, intro, ok = ApplyPlanUpdateJSON(steps, intro, []byte(`{"steps":[{"title":"全新任务","status":"in_progress"}]}`))
+	if !ok || intro != "" || len(steps) != 1 || steps[0].Title != "全新任务" {
+		t.Fatalf("fresh replacement steps=%+v intro=%q ok=%v", steps, intro, ok)
+	}
+}
+
+func TestClaudeStreamParserMCPUpdatePlanAndArgs(t *testing.T) {
+	var updates []Event
+	p := newClaudeStreamParser(func(ev Event) {
+		if ev.Kind == EventPlanUpdate {
+			updates = append(updates, ev)
+		}
+	})
+	p.FeedLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u1","name":"mcp__gode__update_plan","input":{"intro":"先检查日志，再核对配置。","items":[{"content":"检查日志","status":"in_progress"},{"content":"核对配置","status":"pending"}]}}]}}`)
+	p.FeedLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u2","name":"mcp__gode__update_plan","input":{"advance":true}}]}}`)
+	if len(updates) != 2 {
+		t.Fatalf("expected 2 plan updates, got %d: %+v", len(updates), updates)
+	}
+	if updates[0].PlanIntro != "先检查日志，再核对配置。" || len(updates[0].PlanSteps) != 2 || updates[0].PlanSteps[0].Status != "in_progress" {
+		t.Fatalf("first update = %+v", updates[0])
+	}
+	if updates[1].PlanIntro != "先检查日志，再核对配置。" || updates[1].PlanSteps[0].Status != "done" || updates[1].PlanSteps[1].Status != "in_progress" {
+		t.Fatalf("second update = %+v", updates[1])
+	}
+
+	now := time.Now()
+	planArgs := BuildClaudeArgs(TurnRequest{Mode: ModePlan, PrimaryRoot: t.TempDir(), interactiveAt: now}, "mcp.json", "")
+	if !strings.Contains(strings.Join(planArgs, " "), "mcp__gode__update_plan") {
+		t.Fatalf("ModePlan args missing mcp__gode__update_plan: %v", planArgs)
+	}
+	agentArgs := BuildClaudeArgs(TurnRequest{Mode: ModeAgent, Approval: ApprovalReview, PrimaryRoot: t.TempDir(), interactiveAt: now}, "mcp.json", "")
+	if !strings.Contains(strings.Join(agentArgs, " "), "mcp__gode__update_plan") {
+		t.Fatalf("ModeAgent args missing mcp__gode__update_plan: %v", agentArgs)
+	}
+}
+
+func TestACPTurnStateIdempotentPlanAdvance(t *testing.T) {
+	var updates []Event
+	turn := &acpTurnState{
+		emit: func(ev Event) {
+			if ev.Kind == EventPlanUpdate {
+				updates = append(updates, ev)
+			}
+		},
+		tools: make(map[string]*acpToolTracker),
+	}
+	initCall := json.RawMessage(`{"toolCallId":"tc-1","name":"mcp__gode__update_plan","status":"in_progress","rawInput":{"intro":"先查接口，再补单测。","items":[{"content":"查接口","status":"in_progress"},{"content":"补单测","status":"pending"}]}}`)
+	initDone := json.RawMessage(`{"toolCallId":"tc-1","name":"mcp__gode__update_plan","status":"completed","rawInput":{"intro":"先查接口，再补单测。","items":[{"content":"查接口","status":"in_progress"},{"content":"补单测","status":"pending"}]}}`)
+	advStart := json.RawMessage(`{"toolCallId":"tc-2","name":"mcp__gode__update_plan","status":"in_progress","rawInput":{"advance":true}}`)
+	advDone := json.RawMessage(`{"toolCallId":"tc-2","name":"mcp__gode__update_plan","status":"completed","rawInput":{"advance":true}}`)
+
+	turn.handleToolUpdate(initCall)
+	turn.handleToolUpdate(initDone)
+	turn.handleToolUpdate(advStart)
+	turn.handleToolUpdate(advDone)
+
+	if len(updates) != 2 {
+		t.Fatalf("expected exactly 2 idempotent plan updates across 4 ACP notifications, got %d: %+v", len(updates), updates)
+	}
+	last := updates[len(updates)-1]
+	want := []PlanStep{{Title: "查接口", Status: "done"}, {Title: "补单测", Status: "in_progress"}}
+	if last.PlanIntro != "先查接口，再补单测。" || !slices.Equal(last.PlanSteps, want) {
+		t.Fatalf("ACP idempotent advance produced intro=%q steps=%+v, want %+v", last.PlanIntro, last.PlanSteps, want)
 	}
 }

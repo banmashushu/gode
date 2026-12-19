@@ -647,8 +647,19 @@ func loadClaudeExternalSession(ext ExternalSession) (*Session, error) {
 		if len(blocks) == 0 {
 			return
 		}
+		applyImportedPlan := func(msg *Message, added []ContentBlock) {
+			for _, b := range added {
+				if b.Type == "tool" && b.Tool != nil && IsPlanToolName(b.Tool.Name) && b.Tool.InputJSON != "" {
+					if steps, intro, ok := ApplyPlanUpdateJSON(msg.PlanSteps, msg.PlanIntro, []byte(b.Tool.InputJSON)); ok {
+						msg.PlanSteps = steps
+						msg.PlanIntro = intro
+					}
+				}
+			}
+		}
 		if n := len(sess.Messages); n > 0 && sess.Messages[n-1].Role == "assistant" {
 			sess.Messages[n-1].Blocks = append(sess.Messages[n-1].Blocks, blocks...)
+			applyImportedPlan(&sess.Messages[n-1], blocks)
 			for i := range sess.Messages[n-1].Blocks {
 				if b := &sess.Messages[n-1].Blocks[i]; b.Type == "tool" && b.Tool != nil && b.Tool.ID != "" {
 					toolIndex[b.Tool.ID] = b.Tool
@@ -668,6 +679,7 @@ func loadClaudeExternalSession(ext ExternalSession) (*Session, error) {
 			CreatedAt: ts,
 		})
 		last := &sess.Messages[len(sess.Messages)-1]
+		applyImportedPlan(last, blocks)
 		for i := range last.Blocks {
 			if b := &last.Blocks[i]; b.Type == "tool" && b.Tool != nil && b.Tool.ID != "" {
 				toolIndex[b.Tool.ID] = b.Tool

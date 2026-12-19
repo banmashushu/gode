@@ -14,6 +14,9 @@ func (s *Session) attachLegacyPlan() {
 	last := &s.Messages[len(s.Messages)-1]
 	if last.Role == "assistant" && len(last.PlanSteps) == 0 {
 		last.PlanSteps = slices.Clone(s.PlanSteps)
+		if last.PlanIntro == "" {
+			last.PlanIntro = s.PlanIntro
+		}
 	}
 }
 

@@ -2545,6 +2545,9 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 					} else {
 						if i == len(sess.Messages)-1 && len(msg.PlanSteps) == 0 {
 							msg.PlanSteps = sess.PlanSteps
+							if msg.PlanIntro == "" {
+								msg.PlanIntro = sess.PlanIntro
+							}
 						}
 						a.aiAssistantMessageCard(c, p, sess, msg, i, running, running && i == len(sess.Messages)-1, mdOpts)
 						if msg.Done && msg.Error == "" && msg.ScheduleProposal != nil && a.ai.popover != "schedules" {
@@ -2733,15 +2736,10 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 			blocks = visibleProgressBlocks(blocks, len(msg.PlanSteps) > 0, hasPlanCard)
 		}
 		segs := groupAssistantBlocks(blocks)
-		// Keep a live checklist next to the work it describes, above the
-		// final activity. Historical plans remain collapsed at the start.
-		planAt := 0
-		if isStreaming {
-			planAt = len(segs)
-			if planAt > 0 && (segs[planAt-1].kind == "tool" || segs[planAt-1].kind == "thinking") {
-				planAt--
-			}
-		}
+		// Anchor the checklist card consistently at the top of the assistant
+		// reply (directly beneath the user bubble, matching Claude Desktop) so
+		// it never jumps from bottom to top when a turn completes.
+		const planAt = 0
 		for i, seg := range segs {
 			if progress && i == planAt {
 				a.agentProgressCard(c, p, msg, isStreaming)

@@ -88,6 +88,7 @@ func NewWithOptions(svc engine.Service, opts ServerOptions) *mcp.Server {
 	}, nil)
 
 	registerWorkspaceTools(srv, wrapped)
+	registerPlanTools(srv, wrapped)
 	if opts.Windows != nil {
 		registerMultiWindowTools(srv, wrapped, opts.Windows, opts.SessionRouter)
 	}
@@ -1370,6 +1371,40 @@ func registerGitTools(srv *mcp.Server, svc engine.Service) {
 			res["root"] = strings.TrimSpace(args.Root)
 		}
 		return jsonResult(res), nil
+	})
+}
+
+func registerPlanTools(srv *mcp.Server, svc engine.Service) {
+	type planItemArg struct {
+		Content string `json:"content,omitempty" jsonschema:"concise step title in the user's language"`
+		Title   string `json:"title,omitempty" jsonschema:"alias for content"`
+		Status  string `json:"status,omitempty" jsonschema:"step status: pending, in_progress, done, completed, or failed"`
+	}
+	type updatePlanArgs struct {
+		Intro       string        `json:"intro,omitempty" jsonschema:"short 1-sentence overview in the user's language displayed at the top of the checklist card"`
+		Explanation string        `json:"explanation,omitempty" jsonschema:"alias for intro"`
+		Items       []planItemArg `json:"items,omitempty" jsonschema:"ordered checklist items (set the first active item to in_progress)"`
+		Steps       []planItemArg `json:"steps,omitempty" jsonschema:"alias for items"`
+		Advance     bool          `json:"advance,omitempty" jsonschema:"mark the current in_progress item done and start the next pending item"`
+		Done        []int         `json:"done,omitempty" jsonschema:"1-based item numbers to mark done"`
+		Start       int           `json:"start,omitempty" jsonschema:"1-based item number to mark in_progress"`
+		Fail        int           `json:"fail,omitempty" jsonschema:"1-based item number to mark failed"`
+	}
+	addGuardedTool(srv, svc, &mcp.Tool{
+		Name:        "update_plan",
+		Description: "Create or update the turn's lightweight task checklist card shown right below the user's message. Call once at the start of any multi-step task (2+ steps) with a concise 1-sentence intro (in the user's language) and concrete items (marking the first active item in_progress), then advance with {\"advance\": true} or {\"done\": [1], \"start\": 2} as you progress.",
+	}, "", func(_ context.Context, args updatePlanArgs) (*mcp.CallToolResult, error) {
+		count := len(args.Items)
+		if count == 0 {
+			count = len(args.Steps)
+		}
+		if count > 0 {
+			return textResult(fmt.Sprintf("Checklist updated (%d items).", count)), nil
+		}
+		if args.Advance || len(args.Done) > 0 || args.Start > 0 || args.Fail > 0 || strings.TrimSpace(args.Intro) != "" || strings.TrimSpace(args.Explanation) != "" {
+			return textResult("Checklist updated."), nil
+		}
+		return nil, fmt.Errorf("update_plan requires items/steps, intro, advance, done, start, or fail")
 	})
 }
 

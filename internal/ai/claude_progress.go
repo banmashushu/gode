@@ -372,6 +372,19 @@ func (r claudePlanResult) statusTo() string {
 var claudeCreatedTask = regexp.MustCompile(`(?i)\bTask #?([A-Za-z0-9._-]+)\s+created\b`)
 var claudeListedTask = regexp.MustCompile(`(?m)^#([0-9]+) \[(pending|in_progress|completed)\] (.+)$`)
 
+func (p *claudeStreamParser) currentPlanSteps() []PlanStep {
+	if len(p.progress.plan) == 0 {
+		return nil
+	}
+	steps := make([]PlanStep, 0, len(p.progress.plan))
+	for _, task := range p.progress.plan {
+		if strings.TrimSpace(task.Subject) != "" {
+			steps = append(steps, PlanStep{Title: task.Subject, Status: NormalizePlanStepStatus(task.Status)})
+		}
+	}
+	return steps
+}
+
 func (p *claudeStreamParser) syncTodoSteps(steps []PlanStep) {
 	tasks := make([]claudePlanTask, 0, len(steps))
 	for i, s := range steps {
@@ -477,5 +490,5 @@ func (p *claudeStreamParser) updateClaudePlan(st claudeToolState, text string, r
 			steps = append(steps, PlanStep{Title: task.Subject, Status: NormalizePlanStepStatus(task.Status)})
 		}
 	}
-	p.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
+	p.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps, PlanIntro: p.planIntro})
 }

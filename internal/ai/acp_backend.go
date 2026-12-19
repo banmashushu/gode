@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -767,14 +768,14 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		instructions = req.scheduleInstructions()
 	}
 	if req.canDelegate() {
-		instructions += "\nFor complex or multi-step work (3+ steps, including multi-repo investigation, drafting specs/plans, or cross-module implementation), publish concrete checklist steps in the user's language via your native planning tool before starting and keep each step's status current as you progress. When native subagents are available, use them for independent investigations or explicit delegation requests. Wait for their results, verify them and summarize. Preserve the current sandbox and approvals."
+		instructions += "\nFor any multi-step task (2+ steps, including reading or comparing docs, Slack/Jira/log checks, multi-repo investigation, drafting specs/plans, or implementing and testing code), publish a concise 1-sentence intro/explanation and 2-5 concrete checklist items in the user's language via your planning tool (or mcp__gode__update_plan) before starting, and keep each step's status current as you progress. When native subagents are available, use them for independent investigations or explicit delegation requests. Wait for their results, verify them and summarize. Preserve the current sandbox and approvals."
 		if req.Approval != ApprovalReadOnly {
 			instructions += " Assign each editing worker distinct files and serialize dependent edits."
 		} else {
 			instructions += " Delegate read-only analysis only."
 		}
 	} else if req.Mode == ModePlan && !req.interactiveAt.IsZero() && !req.DisableTools && req.schedulePermission == "" {
-		instructions += "\nFor multi-step investigations or plans (3+ steps), publish concrete checklist steps in the user's language via your native planning tool before starting and keep their statuses current."
+		instructions += "\nFor any multi-step investigation or plan (2+ steps), publish a concise 1-sentence intro/explanation and 2-5 concrete checklist items in the user's language via your planning tool (or mcp__gode__update_plan) before starting and keep their statuses current."
 	}
 	if req.Mode == ModeAgent && req.wantsPlanProposal() {
 		instructions += "\n" + planProposalInstructions()
@@ -1768,6 +1769,10 @@ type acpToolTracker struct {
 	startedAt        time.Time
 	started          bool
 	done             bool
+	planApplied      bool
+	planAppliedInput string
+	planBaseSteps    []PlanStep
+	planBaseIntro    string
 }
 
 type acpTurnState struct {
@@ -1785,6 +1790,8 @@ type acpTurnState struct {
 	mu         sync.Mutex
 	tools      map[string]*acpToolTracker
 	childCalls map[string]string // provider agent ID -> spawning tool call
+	planSteps  []PlanStep
+	planIntro  string
 }
 
 func (t *acpTurnState) handleUpdate(kind string, raw json.RawMessage) {
@@ -1803,8 +1810,15 @@ func (t *acpTurnState) handleUpdate(kind string, raw json.RawMessage) {
 		t.handleToolUpdate(raw)
 
 	case "plan":
-		if steps, ok := ParsePlanStepsFromJSON(raw); ok {
-			t.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
+		t.mu.Lock()
+		steps, intro, ok := ApplyPlanUpdateJSON(t.planSteps, t.planIntro, raw)
+		if ok {
+			t.planSteps = slices.Clone(steps)
+			t.planIntro = intro
+		}
+		t.mu.Unlock()
+		if ok {
+			t.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps, PlanIntro: intro})
 		}
 
 	case "usage_update":
@@ -1954,7 +1968,29 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 				toolKind: tr.kind, InputJSON: tr.inputJSON, outputSet: hasOutput, Output: extractACPToolOutput(p.RawOutput, p.Content)}
 		}
 	}
-	inputJSON := tr.inputJSON
+	var planEv *Event
+	if IsPlanToolName(toolName) && tr.inputJSON != "" && (doneEv == nil || !doneEv.IsError) {
+		if !tr.planApplied || tr.planAppliedInput != tr.inputJSON {
+			baseSteps := t.planSteps
+			baseIntro := t.planIntro
+			if tr.planApplied {
+				baseSteps = tr.planBaseSteps
+				baseIntro = tr.planBaseIntro
+			}
+			if steps, intro, ok := ApplyPlanUpdateJSON(baseSteps, baseIntro, []byte(tr.inputJSON)); ok {
+				if !tr.planApplied {
+					tr.planBaseSteps = slices.Clone(t.planSteps)
+					tr.planBaseIntro = t.planIntro
+					tr.planApplied = true
+				}
+				tr.planAppliedInput = tr.inputJSON
+				t.planSteps = slices.Clone(steps)
+				t.planIntro = intro
+				ev := Event{Kind: EventPlanUpdate, PlanSteps: steps, PlanIntro: intro}
+				planEv = &ev
+			}
+		}
+	}
 	t.mu.Unlock()
 
 	for _, event := range updates {
@@ -1969,10 +2005,8 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 	if doneEv != nil {
 		t.emit(*doneEv)
 	}
-	if IsPlanToolName(toolName) && inputJSON != "" && (doneEv == nil || !doneEv.IsError) {
-		if steps, ok := ParsePlanStepsFromJSON([]byte(inputJSON)); ok {
-			t.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
-		}
+	if planEv != nil {
+		t.emit(*planEv)
 	}
 }
 
