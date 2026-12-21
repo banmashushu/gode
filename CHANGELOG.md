@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.26 (2026-12-21)
+
+### 中文
+
+- **修复模态弹窗内鼠标滑动与点击明显掉帧的问题**：
+  - 将 `wincDialog` 从实时毛玻璃材质 `glass.Glass` 改为不透明 `PopupBg` 卡片与轻量化阴影，避免弹窗内每次悬停/点击动画在 Metal 渲染器上触发整窗全量重绘与多 Pass 离屏高斯模糊，恢复局部脏矩形重绘。
+  - 在任意模态弹窗打开期间跳过 `gode-root` 根节点的 `PointerPosition()` 追踪，消除鼠标每移动 1 像素触发整棵 UI 树全量重建的问题。
+  - 缓存插件虚拟文档（Jira/Confluence）的 Markdown 目录大纲提取结果，避免背景文档在每帧重建时重复全量扫描正文。
+
+### English
+
+- **Fix modal dialog hover and click frame drops**:
+  - Switched `wincDialog` from live `glass.Glass` backdrop-blur material to an opaque `PopupBg` card with a lighter elevation shadow, restoring Metal partial dirty-rect redraw instead of forcing full-window redraws and multi-pass offscreen blur on every hover/click animation frame.
+  - Skipped `gode-root` `PointerPosition()` tracking while a blocking modal is open so pointer movement across dialogs no longer triggers full-window UI tree rebuilds on every pixel moved.
+  - Cached parsed Markdown outline headings on plugin virtual document tabs (Jira/Confluence) so background documents no longer rescan the full Markdown body on each frame.
+
 ## v0.7.25 (2026-12-21)
 
 ### 中文
