@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.29 (2026-12-21)
+
+### 中文
+
+- **支持 Claude Code CLI 与 Codex ACP 轮内实时注入消息（Mid-Turn Steering）**：
+  - **Claude Code CLI 实时注入**：为持久双向 `stream-json` 会话启用 `--replay-user-messages` 并携带 RFC 4122 UUID 回执，在工具执行或思考期间发送补充说明时，立即写入运行中的 `stdin` 并在当前步骤结束后直接并入本轮对话上屏（`EventUserInjected`），无需干等整轮结束；若恰好赶上纯文本收尾阶段则自动挂起首段 `result` 无缝续接，异常或超时自动丢弃脏进程并无损回退。
+  - **Codex ACP 实时注入**：握手阶段自动识别 `_meta.steering.supported`，在 `session/prompt` 执行期间通过 `_session/steering`（`idleBehavior: "promptRequired"`）将补充指令实时注入当前轮次并直接上屏，同时不打断运行中的工具调用并正确回填其完成状态；若遇到 `promptRequired`、报错或后端不支持，自动无损回退至队列头并在轮末续发。
+  - **在途状态可见且可取消恢复**：已送入流但等待边界回执的补充消息在底部显示「已送达本轮 / 注入中」状态，避免消息短暂消失或误触撤回；若在落地前点击停止，仍会自动恢复回输入框不丢失任何内容。
+
+### English
+
+- **Add mid-turn message steering for Claude Code CLI and Codex ACP**:
+  - **Claude Code CLI live injection**: Enabled `--replay-user-messages` with RFC 4122 UUID acknowledgments on persistent bidirectional `stream-json` sessions so follow-up instructions submitted during tool execution flow directly into live `stdin` and merge into the active turn at the next step boundary (`EventUserInjected`) without waiting for the entire turn to finish. Late steers arriving during final text streaming cleanly hold the interim `result` until acknowledged, with lossless subprocess drop and requeue fallback on timeout or error.
+  - **Codex ACP live injection**: Detected `_meta.steering.supported` during `initialize` and wired concurrent `_session/steering` calls (`idleBehavior: "promptRequired"`) while `session/prompt` is running, injecting messages directly into the transcript without falsely interrupting in-flight tool calls and losslessly requeuing on `promptRequired`, errors, or unsupported adapters.
+  - **In-flight delivery visibility & stop recovery**: Messages already written to a live stream awaiting boundary acknowledgment display an explicit "Joining turn / Injecting" badge instead of vanishing, and stopping the turn before landing still restores them cleanly to the composer.
+
 ## v0.7.28 (2026-12-21)
 
 ### 中文
