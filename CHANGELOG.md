@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.28 (2026-12-21)
+
+### 中文
+
+- **为插件操作按钮与表单提交按钮增加按压态反馈与异步加载动画**：
+  - 为通用胶囊按钮（`wincPillBtn` / `wincPillBtnBusy`）补充 `Pressed()` 按下态视觉反馈，并支持在异步动作执行期间内联展示旋转加载动画（`wincSpinner`）及自动防重复点击。
+  - 在宿主 `executePluginAction` 中按 `(pluginID, documentURI, actionID)` 追踪进行中的插件异步动作，并在插件停用/卸载时自动清理未完成的挂起状态。
+  - 全面接入插件虚拟文档顶部工具栏（如 Jira 的「一键执行任务」「变更状态」「登记工时」「添加评论」「父子任务视图」「刷新」等）、右侧工时登记卡片及表单弹窗提交按钮，后台刷新文档时顶部面包屑亦同步显示加载指示。
+
+### English
+
+- **Add pressed-state feedback and inline loading spinners for plugin action buttons**:
+  - Added `Pressed()` visual feedback to `wincPillBtn` / `wincPillBtnBusy` along with an inline `wincSpinner` busy state that clearly indicates in-flight work and prevents accidental duplicate clicks.
+  - Tracked in-flight plugin actions by `(pluginID, documentURI, actionID)` inside `executePluginAction`, clearing pending state automatically on completion or plugin disable/uninstall.
+  - Wired live loading indicators across plugin document header actions (such as Jira workflow/transition/worklog/comment/refresh buttons), the right-hand time-tracking card, modal form submit buttons, and the document header breadcrumb during background reloads.
+
 ## v0.7.27 (2026-12-21)
 
 ### 中文
