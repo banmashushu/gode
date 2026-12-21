@@ -19,18 +19,21 @@ import (
 
 // SessionRuntime tracks live execution state for one active or background AI session.
 type SessionRuntime struct {
-	Session         *Session
-	Running         bool
-	scheduled       bool
-	PendingApproval bool
-	queuedPrompts   []QueuedPrompt
-	SuggestedPrompt string
-	followUps       *followUpJob
-	contextChanged  bool // ignore late usage/MCP events for a previous backend/model/root selection
-	turnBackendID   string
-	turnRoot        string
-	cancel          context.CancelFunc
-	thinkStart      time.Time
+	Session          *Session
+	Running          bool
+	scheduled        bool
+	PendingApproval  bool
+	queuedPrompts    []QueuedPrompt
+	deliveringSteers []QueuedPrompt // drained into a live backend stream, awaiting EventUserInjected
+	steerNotify      chan struct{}
+	turnStartAsstIdx int
+	SuggestedPrompt  string
+	followUps        *followUpJob
+	contextChanged   bool // ignore late usage/MCP events for a previous backend/model/root selection
+	turnBackendID    string
+	turnRoot         string
+	cancel           context.CancelFunc
+	thinkStart       time.Time
 }
 
 var queuedPromptSeq atomic.Uint64
@@ -43,7 +46,35 @@ func (rt *SessionRuntime) enqueue(text string, attachments []ContextAttachment) 
 		QueuedAt:    time.Now(),
 	}
 	rt.queuedPrompts = append(rt.queuedPrompts, q)
+	if rt.steerNotify != nil {
+		select {
+		case rt.steerNotify <- struct{}{}:
+		default:
+		}
+	}
 	return q
+}
+
+func (rt *SessionRuntime) removeDelivering(ids []string) {
+	if len(rt.deliveringSteers) == 0 || len(ids) == 0 {
+		return
+	}
+	drop := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			drop[id] = true
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	kept := rt.deliveringSteers[:0]
+	for _, q := range rt.deliveringSteers {
+		if !drop[q.ID] {
+			kept = append(kept, q)
+		}
+	}
+	rt.deliveringSteers = kept
 }
 
 // MergeQueuedPrompts folds one or more queued follow-up messages into a single
@@ -685,13 +716,20 @@ func (m *Manager) CancelAndTakeQueued(sessionID string) []QueuedPrompt {
 	var taken []QueuedPrompt
 	if rt != nil {
 		rt.cancelFollowUps()
-		if len(rt.queuedPrompts) > 0 {
-			taken = make([]QueuedPrompt, len(rt.queuedPrompts))
-			for i, q := range rt.queuedPrompts {
+		if total := len(rt.deliveringSteers) + len(rt.queuedPrompts); total > 0 {
+			taken = make([]QueuedPrompt, 0, total)
+			for _, q := range rt.deliveringSteers {
 				q.Attachments = slices.Clone(q.Attachments)
-				taken[i] = q
+				q.Delivering = false
+				taken = append(taken, q)
+			}
+			for _, q := range rt.queuedPrompts {
+				q.Attachments = slices.Clone(q.Attachments)
+				q.Delivering = false
+				taken = append(taken, q)
 			}
 		}
+		rt.deliveringSteers = nil
 		rt.queuedPrompts = nil
 		rt.SuggestedPrompt = ""
 		cancel = rt.cancel
@@ -736,13 +774,19 @@ func (m *Manager) QueuedPrompts(sessionID string) []QueuedPrompt {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	rt := m.sessions[sessionID]
-	if rt == nil || len(rt.queuedPrompts) == 0 {
+	if rt == nil || (len(rt.deliveringSteers) == 0 && len(rt.queuedPrompts) == 0) {
 		return nil
 	}
-	out := make([]QueuedPrompt, len(rt.queuedPrompts))
-	for i, q := range rt.queuedPrompts {
+	out := make([]QueuedPrompt, 0, len(rt.deliveringSteers)+len(rt.queuedPrompts))
+	for _, q := range rt.deliveringSteers {
 		q.Attachments = slices.Clone(q.Attachments)
-		out[i] = q
+		q.Delivering = true
+		out = append(out, q)
+	}
+	for _, q := range rt.queuedPrompts {
+		q.Attachments = slices.Clone(q.Attachments)
+		q.Delivering = false
+		out = append(out, q)
 	}
 	return out
 }
@@ -941,6 +985,9 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	rt.contextChanged = false
 	rt.turnBackendID = session.BackendID
 	rt.turnRoot = session.WorkspaceRoot
+	rt.turnStartAsstIdx = asstIdx
+	rt.deliveringSteers = nil
+	rt.steerNotify = nil
 	rt.cancelFollowUps()
 	rt.SuggestedPrompt = ""
 	rt.cancel = cancel
@@ -973,6 +1020,9 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			req.claudeAutoCompact = m.lastCfg.ClaudeAutoCompact[model]
 		}
 		if finished == nil {
+			steerCh := make(chan struct{}, 1)
+			rt.steerNotify = steerCh
+			req.steerNotify = steerCh
 			req.DrainSteer = func() []QueuedPrompt {
 				m.mu.Lock()
 				if !rt.Running || len(rt.queuedPrompts) == 0 {
@@ -982,12 +1032,41 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 				drained := make([]QueuedPrompt, len(rt.queuedPrompts))
 				for i, q := range rt.queuedPrompts {
 					q.Attachments = slices.Clone(q.Attachments)
+					q.Delivering = false
 					drained[i] = q
+					inflight := q
+					inflight.Attachments = slices.Clone(q.Attachments)
+					inflight.Delivering = true
+					rt.deliveringSteers = append(rt.deliveringSteers, inflight)
 				}
 				rt.queuedPrompts = nil
 				m.mu.Unlock()
 				m.notify()
 				return drained
+			}
+			req.requeueSteer = func(items []QueuedPrompt) {
+				if len(items) == 0 {
+					return
+				}
+				m.mu.Lock()
+				if !rt.Running || ctx.Err() != nil {
+					m.mu.Unlock()
+					return
+				}
+				ids := make([]string, 0, len(items))
+				restored := make([]QueuedPrompt, len(items))
+				for i, q := range items {
+					q.Attachments = slices.Clone(q.Attachments)
+					q.Delivering = false
+					restored[i] = q
+					if q.ID != "" {
+						ids = append(ids, q.ID)
+					}
+				}
+				rt.removeDelivering(ids)
+				rt.queuedPrompts = append(restored, rt.queuedPrompts...)
+				m.mu.Unlock()
+				m.notify()
 			}
 		}
 	}
@@ -1038,6 +1117,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 
 	go func() {
 		var turnErr error
+		var emitMu sync.Mutex
 		curAsstIdx := asstIdx
 		defer cancel()
 		defer func() {
@@ -1049,18 +1129,26 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			}
 			var nextQueuedText string
 			var nextQueuedAttachments []ContextAttachment
+			emitMu.Lock()
+			finalAsstIdx := curAsstIdx
+			emitMu.Unlock()
 			m.mu.Lock()
-			if curAsstIdx < len(session.Messages) {
-				session.Messages[curAsstIdx].Done = true
-				failed := turnErr != nil || session.Messages[curAsstIdx].Error != ""
-				session.Messages[curAsstIdx].finishProgress(ctx.Err() != nil, failed && !errors.Is(turnErr, errClaudeBackgroundDisconnected))
-				if curAsstIdx == len(session.Messages)-1 {
-					session.PlanSteps = slices.Clone(session.Messages[curAsstIdx].PlanSteps)
-					session.PlanIntro = session.Messages[curAsstIdx].PlanIntro
+			for mi := asstIdx; mi <= finalAsstIdx && mi < len(session.Messages); mi++ {
+				if session.Messages[mi].Role != "assistant" {
+					continue
 				}
-				if env == nil && turnErr == nil && ctx.Err() == nil && session.Messages[curAsstIdx].Error == "" {
-					session.Messages[curAsstIdx].captureScheduleProposal(req, backendID)
-					session.Messages[curAsstIdx].capturePlanProposal(req)
+				session.Messages[mi].Done = true
+				failed := turnErr != nil || session.Messages[mi].Error != ""
+				session.Messages[mi].finishProgress(ctx.Err() != nil, failed && !errors.Is(turnErr, errClaudeBackgroundDisconnected))
+			}
+			if finalAsstIdx < len(session.Messages) {
+				if finalAsstIdx == len(session.Messages)-1 {
+					session.PlanSteps = slices.Clone(session.Messages[finalAsstIdx].PlanSteps)
+					session.PlanIntro = session.Messages[finalAsstIdx].PlanIntro
+				}
+				if env == nil && turnErr == nil && ctx.Err() == nil && session.Messages[finalAsstIdx].Error == "" {
+					session.Messages[finalAsstIdx].captureScheduleProposal(req, backendID)
+					session.Messages[finalAsstIdx].capturePlanProposal(req)
 				}
 			}
 			session.UpdatedAt = time.Now()
@@ -1068,20 +1156,23 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			rt.scheduled = false
 			rt.turnBackendID = ""
 			rt.turnRoot = ""
+			rt.turnStartAsstIdx = 0
+			rt.deliveringSteers = nil
+			rt.steerNotify = nil
 			rt.cancel = nil
 			stillPresent := m.sessions[session.ID] == rt
 			if stillPresent && len(rt.queuedPrompts) > 0 && ctx.Err() == nil {
 				nextQueuedText, nextQueuedAttachments = MergeQueuedPrompts(rt.queuedPrompts)
 				rt.queuedPrompts = nil
 			} else if stillPresent && finished == nil && ctx.Err() == nil && turnErr == nil &&
-				m.lastCfg.GenerateFollowUps && curAsstIdx == len(session.Messages)-1 && session.Messages[curAsstIdx].Error == "" {
-				m.startFollowUpsLocked(rt, backend, req.Model, prompt, session.Messages[curAsstIdx].PlainText())
+				m.lastCfg.GenerateFollowUps && finalAsstIdx == len(session.Messages)-1 && session.Messages[finalAsstIdx].Error == "" {
+				m.startFollowUpsLocked(rt, backend, req.Model, prompt, session.Messages[finalAsstIdx].PlainText())
 			}
 			finalSnap := cloneSession(session)
 			if ctx.Err() != nil {
 				turnErr = ctx.Err()
-			} else if finished != nil && turnErr == nil && curAsstIdx < len(finalSnap.Messages) && finalSnap.Messages[curAsstIdx].Error != "" {
-				turnErr = errors.New(finalSnap.Messages[curAsstIdx].Error)
+			} else if finished != nil && turnErr == nil && finalAsstIdx < len(finalSnap.Messages) && finalSnap.Messages[finalAsstIdx].Error != "" {
+				turnErr = errors.New(finalSnap.Messages[finalAsstIdx].Error)
 			}
 			m.mu.Unlock()
 
@@ -1111,6 +1202,8 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			turnErr = scheduleErrorf("AI backend %q was not found", "未找到 AI 后端 %q", backendID)
 		default:
 			turnErr = backend.RunTurn(ctx, req, func(ev Event) {
+				emitMu.Lock()
+				defer emitMu.Unlock()
 				if ctx.Err() == nil && ev.Kind == EventToolDone {
 					ev.blocked = req.blockedCommand(ev)
 				}
@@ -1232,53 +1325,65 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		})
 
 	case EventToolProgress, EventToolDone:
-		for i := len(msg.Blocks) - 1; i >= 0; i-- {
-			if msg.Blocks[i].Type == "tool" && msg.Blocks[i].Tool != nil && msg.Blocks[i].Tool.ID == ev.ToolCallID {
-				t := msg.Blocks[i].Tool
-				if ev.Kind == EventToolProgress && !t.Running {
-					break
-				}
-				if ev.InputJSON != "" {
-					t.InputJSON = ev.InputJSON
-				}
-				if ev.toolKind != "" {
-					t.ToolKind = ev.toolKind
-				}
-				if ev.Kind == EventToolProgress {
-					if ev.outputSet || ev.Output != "" {
-						t.LiveOutput = ev.Output
+		startIdx := asstIdx
+		if rt.Running && rt.turnStartAsstIdx >= 0 && rt.turnStartAsstIdx < startIdx {
+			startIdx = rt.turnStartAsstIdx
+		}
+		found := false
+		for mi := asstIdx; mi >= startIdx && !found; mi-- {
+			if s.Messages[mi].Role != "assistant" {
+				continue
+			}
+			blocks := s.Messages[mi].Blocks
+			for i := len(blocks) - 1; i >= 0; i-- {
+				if blocks[i].Type == "tool" && blocks[i].Tool != nil && blocks[i].Tool.ID == ev.ToolCallID {
+					t := blocks[i].Tool
+					found = true
+					if ev.Kind == EventToolProgress && !t.Running {
+						break
 					}
-					break
-				}
-				t.DurationMs = ev.DurationMs
-				// A fast job's terminal notification can precede its tool's
-				// launch acknowledgement. Keep the terminal details in history.
-				if t.BackgroundStatus != "" && !ev.IsError {
-					if t.BackgroundStatus == "in_progress" {
-						t.Output = ev.Output
+					if ev.InputJSON != "" {
+						t.InputJSON = ev.InputJSON
 					}
-					break
-				}
-				t.Output = ev.Output
-				// A status-only completion follows the last ACP output snapshot.
-				// Keep that output visible without treating the call as still live.
-				if !ev.outputSet && t.Output == "" {
-					t.Output = t.LiveOutput
-				}
-				t.finish(ev.toolOutcome, ev.IsError)
-				t.BlockedCommand = ev.blocked
-				if ev.AddedLines > 0 || ev.DeletedLines > 0 {
-					t.AddedLines = ev.AddedLines
-					t.DeletedLines = ev.DeletedLines
-				} else if !ev.IsError && t.FilePath != "" && !t.ReadOnly && turnEngine != nil {
-					if abs, _, err := turnEngine.ResolvePath(t.FilePath); err == nil {
-						for _, h := range turnEngine.AgentFileHunks(abs) {
-							t.AddedLines += h.NewCount
-							t.DeletedLines += h.OldCount
+					if ev.toolKind != "" {
+						t.ToolKind = ev.toolKind
+					}
+					if ev.Kind == EventToolProgress {
+						if ev.outputSet || ev.Output != "" {
+							t.LiveOutput = ev.Output
+						}
+						break
+					}
+					t.DurationMs = ev.DurationMs
+					// A fast job's terminal notification can precede its tool's
+					// launch acknowledgement. Keep the terminal details in history.
+					if t.BackgroundStatus != "" && !ev.IsError {
+						if t.BackgroundStatus == "in_progress" {
+							t.Output = ev.Output
+						}
+						break
+					}
+					t.Output = ev.Output
+					// A status-only completion follows the last ACP output snapshot.
+					// Keep that output visible without treating the call as still live.
+					if !ev.outputSet && t.Output == "" {
+						t.Output = t.LiveOutput
+					}
+					t.finish(ev.toolOutcome, ev.IsError)
+					t.BlockedCommand = ev.blocked
+					if ev.AddedLines > 0 || ev.DeletedLines > 0 {
+						t.AddedLines = ev.AddedLines
+						t.DeletedLines = ev.DeletedLines
+					} else if !ev.IsError && t.FilePath != "" && !t.ReadOnly && turnEngine != nil {
+						if abs, _, err := turnEngine.ResolvePath(t.FilePath); err == nil {
+							for _, h := range turnEngine.AgentFileHunks(abs) {
+								t.AddedLines += h.NewCount
+								t.DeletedLines += h.OldCount
+							}
 						}
 					}
+					break
 				}
-				break
 			}
 		}
 		if ev.IsError && ev.Output != "" && m.mcpEventOriginValidLocked(rt, s, ev) {
@@ -1337,15 +1442,22 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		// Mid-turn steering message absorbed without interrupting the running turn:
 		// close out the current assistant segment cleanly, insert the user bubble
 		// in exact chronological order, and open a fresh continuing assistant bubble.
+		// Keep still-running tools in the earlier segment live so their EventToolDone
+		// updates land cleanly without false "interrupted" markers; end-of-turn
+		// teardown finalizes any tool still unfinished across all turn segments.
 		rt.thinkStart = time.Time{}
 		msg.Done = true
-		msg.finishTools("interrupted")
+		if len(ev.injectedPromptIDs) > 0 {
+			rt.removeDelivering(ev.injectedPromptIDs)
+		} else {
+			rt.deliveringSteers = nil
+		}
 		now := time.Now()
 		seq := queuedPromptSeq.Add(1)
 		// Steering splits the transcript, not the turn. Move the live
-		// checklist and agents so later events update the same card.
-		steps, intro, agents, planProp := msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal
-		msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal = nil, "", nil, nil
+		// checklist, agents, and background tasks so later events update the same card.
+		steps, intro, agents, planProp, bgTasks := msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal, msg.BackgroundTasks
+		msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal, msg.BackgroundTasks = nil, "", nil, nil, nil
 		s.Messages = append(s.Messages,
 			Message{
 				ID:          fmt.Sprintf("u-steer-%d-%d", now.UnixNano(), seq),
@@ -1356,13 +1468,14 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 				CreatedAt:   now,
 			},
 			Message{
-				ID:           fmt.Sprintf("a-steer-%d-%d", now.UnixNano(), seq),
-				Role:         "assistant",
-				PlanSteps:    steps,
-				PlanIntro:    intro,
-				Subagents:    agents,
-				PlanProposal: planProp,
-				CreatedAt:    now,
+				ID:              fmt.Sprintf("a-steer-%d-%d", now.UnixNano(), seq),
+				Role:            "assistant",
+				PlanSteps:       steps,
+				PlanIntro:       intro,
+				Subagents:       agents,
+				PlanProposal:    planProp,
+				BackgroundTasks: bgTasks,
+				CreatedAt:       now,
 			},
 		)
 		asstIdx = len(s.Messages) - 1
@@ -1411,10 +1524,13 @@ func (m *Manager) SnapshotSession(sessionID string) (Session, bool, []string, bo
 	}
 	cp := cloneSession(rt.Session)
 	var queued []string
-	if len(rt.queuedPrompts) > 0 {
-		queued = make([]string, len(rt.queuedPrompts))
-		for i, turn := range rt.queuedPrompts {
-			queued[i] = turn.Text
+	if total := len(rt.deliveringSteers) + len(rt.queuedPrompts); total > 0 {
+		queued = make([]string, 0, total)
+		for _, turn := range rt.deliveringSteers {
+			queued = append(queued, turn.Text)
+		}
+		for _, turn := range rt.queuedPrompts {
+			queued = append(queued, turn.Text)
 		}
 	}
 	return cp, rt.Running, queued, true

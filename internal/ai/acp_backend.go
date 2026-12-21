@@ -27,6 +27,7 @@ const (
 	acpInitTimeout       = 25 * time.Second
 	acpCancelGracePeriod = 600 * time.Millisecond
 	acpReloadCancelGrace = 500 * time.Millisecond
+	acpSteerFinishGrace  = 300 * time.Millisecond
 	acpMaxStderrBytes    = 16 * 1024
 )
 
@@ -706,6 +707,12 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 	}
 
 	turnCtx, endTurn := context.WithCancel(ctx)
+	var emitMu sync.Mutex
+	safeEmit := func(ev Event) {
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		emit(ev)
+	}
 	var turn *acpTurnState
 	defer func() {
 		endTurn()
@@ -721,7 +728,7 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 	if len(cmds) == 0 {
 		cmds = b.CachedSlashCommands()
 	}
-	emit(Event{
+	safeEmit(Event{
 		Kind:          EventSessionInit,
 		CLISessionID:  proc.acpSessionID,
 		Model:         proc.currentModel,
@@ -800,11 +807,34 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		mode:               req.Mode,
 		approval:           req.Approval,
 		schedulePermission: req.schedulePermission,
-		emit:               emit,
+		emit:               safeEmit,
 		broker:             b.Broker,
 		tools:              make(map[string]*acpToolTracker),
 	}
 	proc.setActiveTurn(turn)
+
+	var (
+		promptSent  chan struct{}
+		stopSteerCh chan struct{}
+		steerDone   chan struct{}
+		stopSteer   sync.Once
+	)
+	finishSteer := func() {
+		if stopSteerCh != nil {
+			stopSteer.Do(func() { close(stopSteerCh) })
+			<-steerDone
+		}
+	}
+	defer finishSteer()
+	if proc.supportsSteering && req.DrainSteer != nil && !b.suggestionsOnly && req.schedulePermission == "" {
+		promptSent = make(chan struct{})
+		stopSteerCh = make(chan struct{})
+		steerDone = make(chan struct{})
+		go func() {
+			defer close(steerDone)
+			b.runACPSteerLoop(turnCtx, promptSent, stopSteerCh, proc, req, safeEmit)
+		}()
+	}
 
 	var promptResult struct {
 		StopReason string `json:"stopReason"`
@@ -815,13 +845,21 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		} `json:"usage"`
 	}
 
-	callErr := proc.client.call(ctx, "session/prompt", map[string]any{
+	var sentOnce sync.Once
+	onPromptSent := func() {
+		if promptSent != nil {
+			sentOnce.Do(func() { close(promptSent) })
+		}
+	}
+	callErr := proc.client.callWithOnSent(ctx, "session/prompt", map[string]any{
 		"sessionId": proc.acpSessionID,
 		"prompt":    promptBlocks,
-	}, &promptResult)
+	}, &promptResult, onPromptSent)
 
 	if callErr != nil {
 		if ctx.Err() != nil {
+			endTurn()
+			finishSteer()
 			cancelWriteCtx, cancelWrite := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			_ = proc.client.notifyCtx(cancelWriteCtx, "session/cancel", map[string]any{
 				"sessionId": proc.acpSessionID,
@@ -834,19 +872,23 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 			b.dropSessionProc(req.SessionID, proc)
 			return ctx.Err()
 		}
+		finishSteer()
 		if proc.client.isClosed() {
 			b.dropSessionProc(req.SessionID, proc)
 		}
 		return fmt.Errorf("%s 执行失败: %w", b.Info.Name, callErr)
 	}
 
+	// Let any in-flight _session/steering settle (either emitting EventUserInjected
+	// or requeuing on promptRequired) before finalizing the turn and EventDone.
+	finishSteer()
 	// No request may outlive its prompt, even on an orderly end_turn.
 	endTurn()
 	// Finishing a prompt does not confirm an outstanding tool succeeded.
 	turn.finalizePendingTools()
 
 	if promptResult.Usage != nil && (promptResult.Usage.InputTokens > 0 || promptResult.Usage.OutputTokens > 0 || promptResult.Usage.CostUSD > 0) {
-		emit(Event{
+		safeEmit(Event{
 			Kind:         EventUsage,
 			InputTokens:  promptResult.Usage.InputTokens,
 			OutputTokens: promptResult.Usage.OutputTokens,
@@ -854,11 +896,168 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		})
 	}
 
-	emit(Event{
+	safeEmit(Event{
 		Kind:       EventDone,
 		StopReason: promptResult.StopReason,
 	})
 	return nil
+}
+
+func buildACPSteerPromptBlocks(text string, attachments []ContextAttachment) []map[string]any {
+	var imageBlocks []map[string]any
+	var nonImages []ContextAttachment
+	for _, att := range attachments {
+		if att.Kind == "image" {
+			if mime, b64, err := LoadImageAttachmentBase64(att); err == nil && b64 != "" {
+				imageBlocks = append(imageBlocks, map[string]any{
+					"type":     "image",
+					"data":     b64,
+					"mimeType": mime,
+				})
+			}
+		} else {
+			nonImages = append(nonImages, att)
+		}
+	}
+	promptText := buildPromptWithAttachments(TurnRequest{
+		Prompt:       text,
+		Attachments:  nonImages,
+		CLISessionID: "omit",
+	})
+	blocks := make([]map[string]any, 0, 1+len(imageBlocks))
+	blocks = append(blocks, map[string]any{
+		"type": "text",
+		"text": promptText,
+	})
+	blocks = append(blocks, imageBlocks...)
+	return blocks
+}
+
+func (b *ACPBackend) runACPSteerLoop(
+	turnCtx context.Context,
+	promptSent <-chan struct{},
+	stopSteerCh <-chan struct{},
+	proc *acpSessionProc,
+	req TurnRequest,
+	emitEvent func(Event),
+) {
+	// Ensure session/prompt has been written to stdio before sending _session/steering
+	// so adapters (e.g. codex-acp) always observe the active turn first.
+	select {
+	case <-promptSent:
+	case <-stopSteerCh:
+		return
+	case <-turnCtx.Done():
+		return
+	}
+
+	var pollTicker *time.Ticker
+	var pollCh <-chan time.Time
+	if req.steerNotify == nil {
+		pollTicker = time.NewTicker(25 * time.Millisecond)
+		defer pollTicker.Stop()
+		pollCh = pollTicker.C
+	}
+
+	drainAndSteer := func() bool {
+		if turnCtx.Err() != nil {
+			return false
+		}
+		select {
+		case <-stopSteerCh:
+			return false
+		default:
+		}
+		steered := req.DrainSteer()
+		if len(steered) == 0 {
+			return true
+		}
+		text, atts := MergeQueuedPrompts(steered)
+		if text == "" {
+			return true
+		}
+
+		callCtx, cancelCall := context.WithCancel(turnCtx)
+		stopWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-stopWatch:
+				return
+			case <-turnCtx.Done():
+				return
+			case <-stopSteerCh:
+				timer := time.NewTimer(acpSteerFinishGrace)
+				defer timer.Stop()
+				select {
+				case <-stopWatch:
+				case <-turnCtx.Done():
+				case <-timer.C:
+					cancelCall()
+				}
+			}
+		}()
+
+		var steerRes struct {
+			Outcome string `json:"outcome"`
+			Reason  string `json:"reason"`
+		}
+		err := proc.client.call(callCtx, "_session/steering", map[string]any{
+			"sessionId": proc.acpSessionID,
+			"prompt":    buildACPSteerPromptBlocks(text, atts),
+			"_meta": map[string]any{
+				"steering": map[string]any{
+					"idleBehavior": "promptRequired",
+				},
+			},
+		}, &steerRes)
+		close(stopWatch)
+		cancelCall()
+
+		if err == nil && steerRes.Outcome == "injected" {
+			ids := make([]string, 0, len(steered))
+			for _, it := range steered {
+				if it.ID != "" {
+					ids = append(ids, it.ID)
+				}
+			}
+			emitEvent(Event{
+				Kind:              EventUserInjected,
+				Text:              text,
+				Attachments:       atts,
+				injectedPromptIDs: ids,
+			})
+			return true
+		}
+
+		// Not injected (e.g. promptRequired, failed, or RPC error): restore prompts
+		// to the front of the queue so post-turn handoff sends them cleanly without
+		// spin-looping inside the current turn.
+		if turnCtx.Err() == nil && req.requeueSteer != nil {
+			req.requeueSteer(steered)
+		}
+		return false
+	}
+
+	if !drainAndSteer() {
+		return
+	}
+
+	for {
+		select {
+		case <-turnCtx.Done():
+			return
+		case <-stopSteerCh:
+			return
+		case <-req.steerNotify:
+			if !drainAndSteer() {
+				return
+			}
+		case <-pollCh:
+			if !drainAndSteer() {
+				return
+			}
+		}
+	}
 }
 
 func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*acpSessionProc, bool, error) {
@@ -969,6 +1168,11 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 			Title   string `json:"title"`
 			Version string `json:"version"`
 		} `json:"agentInfo"`
+		Meta *struct {
+			Steering *struct {
+				Supported bool `json:"supported"`
+			} `json:"steering"`
+		} `json:"_meta"`
 	}
 	if err := client.call(initCtx, "initialize", map[string]any{
 		"protocolVersion":    acpProtocolVersion,
@@ -982,6 +1186,7 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 		return nil, fmt.Errorf("%s ACP initialize 失败: %w", b.Info.Name, err)
 	}
 	proc.canLoadSession = initRes.AgentCapabilities.LoadSession
+	proc.supportsSteering = initRes.Meta != nil && initRes.Meta.Steering != nil && initRes.Meta.Steering.Supported
 	proc.agentName = initRes.AgentInfo.Title
 	if proc.agentName == "" {
 		proc.agentName = initRes.AgentInfo.Name
@@ -1556,6 +1761,7 @@ type acpSessionProc struct {
 	agentName        string
 	agentVersion     string
 	canLoadSession   bool
+	supportsSteering bool
 	resumedViaLoad   bool
 	mcpCaps          ACPMCPCapabilities
 	mcpTransport     string // actual transport attached to this session
@@ -2444,11 +2650,20 @@ func (c *acpStdioClient) closeStdin() {
 }
 
 func (c *acpStdioClient) call(ctx context.Context, method string, params any, out any) error {
-	_, err := c.callWithCancel(ctx, method, params, out, nil, 0)
+	_, err := c.callWithCancelAndSent(ctx, method, params, out, nil, nil, 0)
+	return err
+}
+
+func (c *acpStdioClient) callWithOnSent(ctx context.Context, method string, params any, out any, onSent func()) error {
+	_, err := c.callWithCancelAndSent(ctx, method, params, out, onSent, nil, 0)
 	return err
 }
 
 func (c *acpStdioClient) callWithCancel(ctx context.Context, method string, params any, out any, onCancel func() error, cancelGrace time.Duration) (cancelAcked bool, err error) {
+	return c.callWithCancelAndSent(ctx, method, params, out, nil, onCancel, cancelGrace)
+}
+
+func (c *acpStdioClient) callWithCancelAndSent(ctx context.Context, method string, params any, out any, onSent func(), onCancel func() error, cancelGrace time.Duration) (cancelAcked bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2483,6 +2698,9 @@ func (c *acpStdioClient) callWithCancel(ctx context.Context, method string, para
 	}
 	if err := c.writeJSONCtx(ctx, req); err != nil {
 		return false, err
+	}
+	if onSent != nil {
+		onSent()
 	}
 
 	select {

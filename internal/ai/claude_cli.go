@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -90,12 +91,13 @@ func resolveClaudeBinary(customPath string) string {
 // multi-root MCP server injected via `--mcp-config`.
 type ClaudeCLIBackend struct {
 	Broker           *ApprovalBroker
-	BinaryPath       string // optional override; auto-detected when empty
-	GodeBinaryPath   string // optional override for `gode --mcp`; defaults to os.Executable()
-	GatewayURL       string // live local HTTP MCP gateway URL (e.g. "http://127.0.0.1:64345/mcp")
-	InternalToken    string // in-memory shared secret authenticating built-in sidebar callers
-	DefaultModel     string // optional model alias/ID override
-	PersistentStream bool   // force persistent bidirectional stream-json sessions (useful in tests)
+	BinaryPath       string        // optional override; auto-detected when empty
+	GodeBinaryPath   string        // optional override for `gode --mcp`; defaults to os.Executable()
+	GatewayURL       string        // live local HTTP MCP gateway URL (e.g. "http://127.0.0.1:64345/mcp")
+	InternalToken    string        // in-memory shared secret authenticating built-in sidebar callers
+	DefaultModel     string        // optional model alias/ID override
+	PersistentStream bool          // force persistent bidirectional stream-json sessions (useful in tests)
+	steerGrace       time.Duration // optional override for held steer result timeout in tests
 
 	promptProbe         sync.Once
 	refreshPrompt       bool
@@ -166,10 +168,11 @@ type claudeSessionProc struct {
 	pendingCtrl   map[string]chan claudeControlResp
 	ctrlClosed    bool
 
-	mu        sync.Mutex
-	cliSessID string
-	scanErr   error
-	waitErr   error
+	mu            sync.Mutex
+	cliSessID     string
+	replaySupport bool
+	scanErr       error
+	waitErr       error
 }
 
 func (p *claudeSessionProc) setTurnActive(active bool) {
@@ -368,6 +371,21 @@ func (p *claudeSessionProc) getCLISessionID() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.cliSessID
+}
+
+func (p *claudeSessionProc) setSupportsReplay(ok bool) {
+	if !ok {
+		return
+	}
+	p.mu.Lock()
+	p.replaySupport = true
+	p.mu.Unlock()
+}
+
+func (p *claudeSessionProc) supportsReplay() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.replaySupport
 }
 
 func (p *claudeSessionProc) writeLine(line string) error {
@@ -658,14 +676,20 @@ func (b *ClaudeCLIBackend) usePersistentStream(req TurnRequest) bool {
 func buildClaudePersistentArgs(req TurnRequest, mcpConfigPath, defaultModel string) []string {
 	args := BuildClaudeArgs(req, mcpConfigPath, defaultModel)
 	hasInputFormat := false
-	for i := 0; i+1 < len(args); i++ {
-		if args[i] == "--input-format" && args[i+1] == "stream-json" {
+	hasReplay := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--input-format" && i+1 < len(args) && args[i+1] == "stream-json" {
 			hasInputFormat = true
-			break
+		}
+		if args[i] == "--replay-user-messages" {
+			hasReplay = true
 		}
 	}
 	if !hasInputFormat {
 		args = append(args, "--input-format", "stream-json")
+	}
+	if !hasReplay {
+		args = append(args, "--replay-user-messages")
 	}
 	return args
 }
@@ -1210,9 +1234,49 @@ func hasImageAttachments(atts []ContextAttachment) bool {
 	return false
 }
 
+const claudeSteerGrace = 10 * time.Second
+
+func newClaudeUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40 // UUID version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
 func buildClaudeStreamJSONUserInput(req TurnRequest) string {
+	return buildClaudeStreamJSONUserInputWithUUID(req, "")
+}
+
+func buildClaudeStreamJSONUserInputWithUUID(req TurnRequest, uuid string) string {
+	blocks := buildClaudeImageBlocks(req.Attachments)
+	textReq := req
+	textReq.Attachments = nonImageAttachments(req.Attachments)
+	blocks = append(blocks, map[string]any{
+		"type": "text",
+		"text": claudeChatPrompt(textReq),
+	})
+	return claudeStreamUserLineWithUUID(req.CLISessionID, uuid, blocks)
+}
+
+func buildClaudeStreamJSONSteerInput(sessionID, uuid, prompt string, attachments []ContextAttachment) string {
+	blocks := buildClaudeImageBlocks(attachments)
+	textReq := TurnRequest{
+		Prompt:       prompt,
+		Attachments:  nonImageAttachments(attachments),
+		CLISessionID: "omit", // avoid duplicate <prior_conversation> or <ide_instructions>
+	}
+	blocks = append(blocks, map[string]any{
+		"type": "text",
+		"text": buildPromptWithAttachments(textReq),
+	})
+	return claudeStreamUserLineWithUUID(sessionID, uuid, blocks)
+}
+
+func buildClaudeImageBlocks(atts []ContextAttachment) []map[string]any {
 	var blocks []map[string]any
-	for _, att := range req.Attachments {
+	for _, att := range atts {
 		if att.Kind != "image" {
 			continue
 		}
@@ -1229,22 +1293,25 @@ func buildClaudeStreamJSONUserInput(req TurnRequest) string {
 			},
 		})
 	}
-	textReq := req
-	textReq.Attachments = nil
-	for _, att := range req.Attachments {
+	return blocks
+}
+
+func nonImageAttachments(atts []ContextAttachment) []ContextAttachment {
+	var out []ContextAttachment
+	for _, att := range atts {
 		if att.Kind != "image" {
-			textReq.Attachments = append(textReq.Attachments, att)
+			out = append(out, att)
 		}
 	}
-	blocks = append(blocks, map[string]any{
-		"type": "text",
-		"text": claudeChatPrompt(textReq),
-	})
-	return claudeStreamUserLine(req.CLISessionID, blocks)
+	return out
 }
 
 func claudeStreamUserLine(sessionID string, blocks []map[string]any) string {
-	raw, _ := json.Marshal(map[string]any{
+	return claudeStreamUserLineWithUUID(sessionID, "", blocks)
+}
+
+func claudeStreamUserLineWithUUID(sessionID, uuid string, blocks []map[string]any) string {
+	payload := map[string]any{
 		"type":               "user",
 		"parent_tool_use_id": nil,
 		"session_id":         strings.TrimSpace(sessionID),
@@ -1252,7 +1319,11 @@ func claudeStreamUserLine(sessionID string, blocks []map[string]any) string {
 			"role":    "user",
 			"content": blocks,
 		},
-	})
+	}
+	if u := strings.TrimSpace(uuid); u != "" {
+		payload["uuid"] = u
+	}
+	raw, _ := json.Marshal(payload)
 	return string(raw) + "\n"
 }
 
@@ -1595,6 +1666,10 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 		return err
 	}
 
+	var initialUserUUID string
+	if !recovery {
+		initialUserUUID = newClaudeUUID()
+	}
 	sendUser := func(p *claudeSessionProc, isReused bool) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1625,7 +1700,7 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 				turnReq.CLISessionID = "reused"
 			}
 		}
-		if err := p.writeLineCtx(ctx, buildClaudeStreamJSONUserInput(turnReq)); err != nil {
+		if err := p.writeLineCtx(ctx, buildClaudeStreamJSONUserInputWithUUID(turnReq, initialUserUUID)); err != nil {
 			p.setTurnActive(false)
 			return err
 		}
@@ -1663,6 +1738,10 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 	defer permissions.cancelAll()
 	parser.procID = proc.procID
 	parser.permissions = permissions
+	parser.initialUserUUID = initialUserUUID
+	if reused && proc.supportsReplay() {
+		parser.replayConfirmed = true
+	}
 	if !req.interactiveAt.IsZero() {
 		parser.background = &claudeBackground{}
 	}
@@ -1675,11 +1754,130 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 		parser.background.paused = true
 		resumeDeadline = time.After(claudeResumeGrace)
 	}
+
+	requeuePendingSteers := func() {
+		if len(parser.pendingSteers) == 0 {
+			return
+		}
+		var items []QueuedPrompt
+		for _, st := range parser.pendingSteers {
+			items = append(items, st.items...)
+		}
+		parser.pendingSteers = nil
+		parser.steerHolding = false
+		if ctx.Err() == nil && req.requeueSteer != nil && len(items) > 0 {
+			req.requeueSteer(items)
+		}
+	}
+
+	trySteer := func() error {
+		if recovery || req.DrainSteer == nil || !parser.replayConfirmed || parser.sawDone || ctx.Err() != nil {
+			return nil
+		}
+		steered := req.DrainSteer()
+		if len(steered) == 0 {
+			return nil
+		}
+		text, atts := MergeQueuedPrompts(steered)
+		if text == "" {
+			return nil
+		}
+		steerUUID := newClaudeUUID()
+		sid := proc.getCLISessionID()
+		if sid == "" {
+			sid = strings.TrimSpace(req.CLISessionID)
+		}
+		line := buildClaudeStreamJSONSteerInput(sid, steerUUID, text, atts)
+		if err := proc.writeLineCtx(ctx, line); err != nil {
+			b.dropSessionProc(req.SessionID, proc)
+			if ctx.Err() == nil && req.requeueSteer != nil {
+				req.requeueSteer(steered)
+			}
+			return err
+		}
+		parser.pendingSteers = append(parser.pendingSteers, claudePendingSteer{
+			uuid:        steerUUID,
+			items:       steered,
+			text:        text,
+			attachments: atts,
+		})
+		return nil
+	}
+
+	var steerPollTicker *time.Ticker
+	if !recovery && req.DrainSteer != nil && req.steerNotify == nil {
+		steerPollTicker = time.NewTicker(25 * time.Millisecond)
+		defer steerPollTicker.Stop()
+	}
+
+	var steerTimer *time.Timer
+	var steerDeadline <-chan time.Time
+	stopSteerTimer := func() {
+		if steerTimer != nil {
+			if !steerTimer.Stop() {
+				select {
+				case <-steerTimer.C:
+				default:
+				}
+			}
+			steerTimer = nil
+			steerDeadline = nil
+		}
+	}
+	defer stopSteerTimer()
+
+	syncSteerTimer := func() {
+		if parser.steerHolding && len(parser.pendingSteers) > 0 {
+			if steerTimer == nil {
+				grace := b.steerGrace
+				if grace <= 0 {
+					grace = claudeSteerGrace
+				}
+				steerTimer = time.NewTimer(grace)
+				steerDeadline = steerTimer.C
+			}
+		} else {
+			stopSteerTimer()
+		}
+	}
+
+	if parser.replayConfirmed {
+		if err := trySteer(); err != nil {
+			if ctx.Err() != nil {
+				emit(Event{Kind: EventDone, StopReason: "cancelled"})
+				return ctx.Err()
+			}
+			emit(Event{Kind: EventError, Err: err.Error()})
+			return err
+		}
+	}
+
 	for {
+		var steerCh <-chan struct{}
+		var steerPollCh <-chan time.Time
+		if !recovery && req.DrainSteer != nil && parser.replayConfirmed && !parser.sawDone {
+			if req.steerNotify != nil {
+				steerCh = req.steerNotify
+			} else if steerPollTicker != nil {
+				steerPollCh = steerPollTicker.C
+			}
+		}
 		select {
+		case <-steerDeadline:
+			// An interim result arrived while pending steers awaited replay, and
+			// Claude did not acknowledge them within the grace window. Drop the
+			// subprocess so buffered stdin cannot leak, and requeue cleanly.
+			stopSteerTimer()
+			b.dropSessionProc(req.SessionID, proc)
+			requeuePendingSteers()
+			if !parser.sawDone {
+				emit(Event{Kind: EventDone, StopReason: "end_turn"})
+			}
+			return nil
 		case <-resumeDeadline:
 			// A late answer must not be mistaken for the next user prompt.
 			b.dropSessionProc(req.SessionID, proc)
+			requeuePendingSteers()
 			return errClaudeNoSummary
 		case <-ctx.Done():
 			// Try bounded graceful stream-json interrupt before terminating the process group.
@@ -1692,12 +1890,36 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 			_ = proc.writeLineCtx(intCtx, string(intLine)+"\n")
 			intCancel()
 			b.dropSessionProc(req.SessionID, proc)
+			parser.pendingSteers = nil
 			emit(Event{Kind: EventDone, StopReason: "cancelled"})
 			return ctx.Err()
+
+		case <-steerCh:
+			if err := trySteer(); err != nil {
+				if ctx.Err() != nil {
+					emit(Event{Kind: EventDone, StopReason: "cancelled"})
+					return ctx.Err()
+				}
+				emit(Event{Kind: EventError, Err: err.Error()})
+				return err
+			}
+			syncSteerTimer()
+
+		case <-steerPollCh:
+			if err := trySteer(); err != nil {
+				if ctx.Err() != nil {
+					emit(Event{Kind: EventDone, StopReason: "cancelled"})
+					return ctx.Err()
+				}
+				emit(Event{Kind: EventError, Err: err.Error()})
+				return err
+			}
+			syncSteerTimer()
 
 		case answer := <-permissions.answers:
 			if err := permissions.reply(proc, answer); err != nil {
 				b.dropSessionProc(req.SessionID, proc)
+				requeuePendingSteers()
 				if ctx.Err() != nil {
 					emit(Event{Kind: EventDone, StopReason: "cancelled"})
 					return ctx.Err()
@@ -1715,11 +1937,13 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 				select {
 				case <-proc.stopCh:
 					// The owner deliberately closed this session or workspace.
+					parser.pendingSteers = nil
 					emit(Event{Kind: EventDone, StopReason: "cancelled"})
 					return context.Canceled
 				default:
 				}
 				b.dropSessionProc(req.SessionID, proc)
+				requeuePendingSteers()
 
 				if ctx.Err() != nil {
 					emit(Event{Kind: EventDone, StopReason: "cancelled"})
@@ -1750,7 +1974,22 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 				}
 				return nil
 			}
+			prevReplayConfirmed := parser.replayConfirmed
 			parser.FeedLine(line)
+			if parser.replayConfirmed {
+				proc.setSupportsReplay(true)
+			}
+			if !prevReplayConfirmed && parser.replayConfirmed {
+				if err := trySteer(); err != nil {
+					if ctx.Err() != nil {
+						emit(Event{Kind: EventDone, StopReason: "cancelled"})
+						return ctx.Err()
+					}
+					emit(Event{Kind: EventError, Err: err.Error()})
+					return err
+				}
+			}
+			syncSteerTimer()
 			if bg := parser.background; bg != nil && bg.paused && !bg.running() {
 				if resumeDeadline == nil {
 					resumeDeadline = time.After(claudeResumeGrace)
@@ -1762,6 +2001,10 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 				proc.setCLISessionID(parser.lastSessionID)
 			}
 			if parser.sawDone {
+				if len(parser.pendingSteers) > 0 {
+					b.dropSessionProc(req.SessionID, proc)
+					requeuePendingSteers()
+				}
 				if parser.sawError {
 					return errors.New("Claude Code reported a failed turn")
 				}
@@ -1873,6 +2116,13 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 
 // --- Claude Code stream-json NDJSON parser ---
 
+type claudePendingSteer struct {
+	uuid        string
+	items       []QueuedPrompt
+	text        string
+	attachments []ContextAttachment
+}
+
 type claudeStreamParser struct {
 	procID      string
 	permissions *claudePermissions
@@ -1882,6 +2132,12 @@ type claudeStreamParser struct {
 	progress    claudeProgress
 	planIntro   string
 	answer      claudeAnswer
+
+	initialUserUUID   string
+	initialReplaySeen bool
+	replayConfirmed   bool
+	pendingSteers     []claudePendingSteer
+	steerHolding      bool
 
 	streamedThinkingThisMsg bool
 
@@ -1976,6 +2232,7 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		Subtype           string            `json:"subtype"`
 		Status            string            `json:"status"`
 		UUID              string            `json:"uuid"`
+		IsReplay          bool              `json:"isReplay"`
 		Supersedes        []string          `json:"supersedes"`
 		ParentID          string            `json:"parent_tool_use_id"`
 		AgentID           string            `json:"agent_id"`
@@ -2086,6 +2343,9 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		}
 
 	case "user":
+		if p.handleUserReplay(env.UUID, env.IsReplay, env.Message) {
+			return
+		}
 		p.handleUserToolResults(env.Message, env.ToolUseResult)
 
 	case "result":
@@ -2149,6 +2409,9 @@ func (p *claudeStreamParser) FeedLine(line string) {
 			p.emit(Event{Kind: EventError, Err: msg})
 		} else {
 			p.finalAnswer(env.Result)
+			if p.holdSteerResult(env.StopReason) {
+				return
+			}
 			if p.holdBackgroundResult(env.StopReason) {
 				return
 			}
@@ -2338,6 +2601,89 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 			p.emit(Event{Kind: EventPlanProposal, PlanProposal: prop})
 		}
 	}
+}
+
+func (p *claudeStreamParser) holdSteerResult(reason string) bool {
+	if len(p.pendingSteers) == 0 {
+		return false
+	}
+	switch reason {
+	case "cancelled", "canceled", "stopped", "aborted", "user_interrupt":
+		return false
+	}
+	p.steerHolding = true
+	p.answer = claudeAnswer{sequence: p.answer.sequence, byUUID: p.answer.byUUID}
+	return true
+}
+
+func (p *claudeStreamParser) handleUserReplay(uuid string, isReplay bool, raw json.RawMessage) bool {
+	if uuid != "" && uuid == p.initialUserUUID {
+		p.initialReplaySeen = true
+		p.replayConfirmed = true
+		return true
+	}
+	if uuid != "" {
+		for i, st := range p.pendingSteers {
+			if st.uuid == uuid {
+				p.ackPendingSteer(i)
+				return true
+			}
+		}
+	}
+	if isReplay && !isClaudeToolResultMessage(raw) {
+		if !p.initialReplaySeen {
+			p.initialReplaySeen = true
+			p.replayConfirmed = true
+			return true
+		}
+		if len(p.pendingSteers) > 0 {
+			p.ackPendingSteer(0)
+			return true
+		}
+	}
+	return false
+}
+
+func (p *claudeStreamParser) ackPendingSteer(idx int) {
+	st := p.pendingSteers[idx]
+	p.pendingSteers = slices.Delete(p.pendingSteers, idx, idx+1)
+	p.replayConfirmed = true
+	p.steerHolding = false
+	p.background.resume()
+	p.answer = claudeAnswer{sequence: p.answer.sequence, byUUID: p.answer.byUUID}
+	p.streamedThinkingThisMsg = false
+	ids := make([]string, 0, len(st.items))
+	for _, it := range st.items {
+		if it.ID != "" {
+			ids = append(ids, it.ID)
+		}
+	}
+	p.emit(Event{
+		Kind:              EventUserInjected,
+		Text:              st.text,
+		Attachments:       slices.Clone(st.attachments),
+		injectedPromptIDs: ids,
+	})
+}
+
+func isClaudeToolResultMessage(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var msg struct {
+		Content []struct {
+			Type string `json:"type"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(raw, &msg) != nil || len(msg.Content) == 0 {
+		return false
+	}
+	for _, blk := range msg.Content {
+		if blk.Type == "tool_result" {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *claudeStreamParser) handleUserToolResults(raw, result json.RawMessage) {
