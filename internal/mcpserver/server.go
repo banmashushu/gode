@@ -104,6 +104,22 @@ func NewWithOptions(svc engine.Service, opts ServerOptions) *mcp.Server {
 	return srv
 }
 
+// ensureToolDeferredMeta defaults MCP tools to deferred loading behind Claude's
+// ToolSearch (`_meta["anthropic/alwaysLoad"] = false`) unless a tool explicitly
+// opts in (such as `update_plan`), so enabling server-level `alwaysLoad: true`
+// keeps only lightweight core tools in the Turn-1 prompt without token bloat.
+func ensureToolDeferredMeta(tool *mcp.Tool) {
+	if tool == nil {
+		return
+	}
+	if tool.Meta == nil {
+		tool.Meta = mcp.Meta{}
+	}
+	if _, ok := tool.Meta["anthropic/alwaysLoad"]; !ok {
+		tool.Meta["anthropic/alwaysLoad"] = false
+	}
+}
+
 // addGuardedTool registers an MCP tool wrapped with Passenger permission brokering
 // (when risk != "" and caller is external) and live MCP Activity Log recording.
 func addGuardedTool[In any](
@@ -113,6 +129,7 @@ func addGuardedTool[In any](
 	risk string, // "", "write", "debug", "exec"
 	fn func(ctx context.Context, args In) (*mcp.CallToolResult, error),
 ) {
+	ensureToolDeferredMeta(tool)
 	source, skipExternalPerm := serviceCallPolicy(svc)
 	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
 		start := time.Now()
@@ -1391,8 +1408,14 @@ func registerPlanTools(srv *mcp.Server, svc engine.Service) {
 		Fail        int           `json:"fail,omitempty" jsonschema:"1-based item number to mark failed"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
-		Name:        "update_plan",
-		Description: "Create or update the turn's lightweight task checklist card shown right below the user's message. Call once at the start of any multi-step task (2+ steps) with a concise 1-sentence intro (in the user's language) and concrete items (marking the first active item in_progress), then advance with {\"advance\": true} or {\"done\": [1], \"start\": 2} as you progress.",
+		Name: "update_plan",
+		Meta: mcp.Meta{"anthropic/alwaysLoad": true},
+		Description: "Keep the task list card Gode shows right under the user's message while you work. Every request that edits files or runs more than one tool/command gets one (investigate-then-fix, deploy/check logs, compare docs, implement-and-test, anything multi-step); only a single-command answer or pure conversation does not.\n\n" +
+			"Never spend a message on this tool alone: send it IN PARALLEL in the same message as another tool call, so it costs zero extra round trips.\n" +
+			"- First call: with the VERY FIRST tool call of the turn (even one that only reads or searches): {\"intro\": \"...\", \"items\": [...]} — a concise 1-sentence intro in the user's language and 2-5 short imperative items (no numbering), marking the step you are starting \"in_progress\" and the rest \"pending\".\n" +
+			"- Next step: {\"advance\": true} alongside the tool call that begins the next step (marks the current in_progress item done and starts the next pending item).\n" +
+			"- Out of order: {\"done\": [1, 2], \"start\": 3} or {\"fail\": 2} (1-based).\n" +
+			"- Plan changed: send {\"items\": [...]} again with the updated whole list.",
 	}, "", func(_ context.Context, args updatePlanArgs) (*mcp.CallToolResult, error) {
 		count := len(args.Items)
 		if count == 0 {

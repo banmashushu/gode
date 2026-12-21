@@ -14,7 +14,7 @@ import (
 // reservedBuiltinTools lists built-in Gode IDE MCP tool names that plugins are
 // never permitted to shadow or override.
 var reservedBuiltinTools = map[string]bool{
-	"workspace_roots": true, "workspace_files": true, "workspace_search": true,
+	"workspace_roots": true, "workspace_files": true, "workspace_search": true, "update_plan": true,
 	"workspace_create_file": true, "workspace_rename_path": true, "workspace_delete_path": true,
 	"workspace_windows": true, "workspace_select": true,
 	"editor_context": true, "editor_open": true, "editor_read": true, "editor_edit": true, "editor_save": true,
@@ -62,6 +62,7 @@ func registerPluginTools(srv *mcp.Server, svc engine.Service, provider PluginToo
 		}
 		mcpTool := &mcp.Tool{
 			Name:        toolDef.Name,
+			Meta:        mcp.Meta{"anthropic/alwaysLoad": false},
 			Description: toolDef.Description,
 			InputSchema: schemaObj,
 		}

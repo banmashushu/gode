@@ -5552,3 +5552,71 @@ func TestClaudeAIConnectorDeferredBrowserPolling(t *testing.T) {
 		}
 	})
 }
+
+func TestRunMCPLoginCLIAllocatesPTYOnUnix(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("PTY allocation test applies to macOS and Linux")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	code, out, err := RunMCPLoginCLI(ctx, []string{"/bin/sh", "-c", `test -t 0 && test -t 1 && printf '\033[32mpty-ready\033[0m\n'`}, t.TempDir(), nil)
+	if err != nil || code != 0 {
+		t.Fatalf("RunMCPLoginCLI expected PTY (isatty 0 & 1), got code=%d out=%q err=%v", code, out, err)
+	}
+	if out != "pty-ready" {
+		t.Fatalf("expected sanitized PTY output %q, got %q", "pty-ready", out)
+	}
+
+	// Verify context cancellation terminates a hanging PTY child promptly.
+	cancelCtx, cancelChild := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, _, runErr := RunMCPLoginCLI(cancelCtx, []string{"/bin/sh", "-c", "sleep 30"}, t.TempDir(), nil)
+		done <- runErr
+	}()
+	time.Sleep(120 * time.Millisecond)
+	cancelChild()
+	select {
+	case runErr := <-done:
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("expected context.Canceled on PTY cancel, got %v", runErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RunMCPLoginCLI hung after context cancel")
+	}
+}
+
+func TestCompleteMCPAuthWithOutputSurfacesSanitizedCLIError(t *testing.T) {
+	proj := t.TempDir()
+	mgr := NewManager(nil, NewSessionStore(t.TempDir()), nil)
+	mgr.mcpHomeDir = t.TempDir()
+	t.Cleanup(mgr.Close)
+
+	cb := &ClaudeCLIBackend{BinaryPath: "/bin/false"}
+	mgr.RegisterBackend(cb)
+	sess := &Session{ID: "s-err-out", WorkspaceRoot: proj, BackendID: cb.ID(), BackendKind: BackendClaudeCLI, Mode: ModeAgent}
+	mgr.PutSession(sess)
+	mgr.RecordMCPAuthIncident(sess.ID, "devops", MCPErrorOAuthExpired, "OAuth token expired", nil)
+
+	binding, _, _, err := mgr.BeginMCPAuth(sess.ID, "devops", false)
+	if err != nil {
+		t.Fatalf("BeginMCPAuth: %v", err)
+	}
+
+	rawOut := "\x1b[31mCouldn't complete authentication for \"devops\": SDK auth failed with Bearer secret_token_123456\x1b[0m\r\n"
+	snap, note, compErr := mgr.CompleteMCPAuthWithOutput(context.Background(), binding, 1, rawOut, errors.New("exit status 1"))
+	if compErr == nil {
+		t.Fatal("expected error from failed CompleteMCPAuthWithOutput")
+	}
+	if strings.Contains(note, "secret_token_123456") || strings.Contains(note, "\x1b[") {
+		t.Fatalf("note leaked secret or ANSI escapes: %q", note)
+	}
+	if !strings.Contains(note, "SDK auth failed") || strings.Contains(note, "exit status 1") {
+		t.Fatalf("expected sanitized CLI output in note instead of bare exit status 1, got %q", note)
+	}
+	srv, ok := findMCPServer(snap.Servers, "devops", false)
+	if !ok || srv.Status != MCPStatusAuthFailed || !strings.Contains(srv.ErrorDetail, "SDK auth failed") {
+		t.Fatalf("expected AuthFailed with sanitized CLI ErrorDetail, got %+v", srv)
+	}
+}

@@ -490,3 +490,52 @@ func TestInternalMCPGatewayConfigAndDirectToolAudit(t *testing.T) {
 		t.Fatalf("expected builtin-direct audit entry in MCPActivity, got %+v", logs)
 	}
 }
+
+func TestWriteTempMCPConfigAlwaysLoadPolicy(t *testing.T) {
+	// Interactive sessions set alwaysLoad=true so update_plan is eagerly present at Turn 1.
+	interactivePath, err := writeTempMCPConfig("/bin/gode", TurnRequest{
+		PrimaryRoot:   "/ws/alpha",
+		interactiveAt: time.Now(),
+	}, "http://127.0.0.1:64345/mcp", "tok-1")
+	if err != nil {
+		t.Fatalf("writeTempMCPConfig(interactive): %v", err)
+	}
+	defer os.Remove(interactivePath)
+	rawInt, err := os.ReadFile(interactivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsedInt struct {
+		MCPServers map[string]map[string]any `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(rawInt, &parsedInt); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := parsedInt.MCPServers["gode"]["alwaysLoad"].(bool); !ok || !v {
+		t.Fatalf("interactive gode MCP entry must set alwaysLoad=true, got %#v", parsedInt.MCPServers["gode"])
+	}
+
+	// Scheduled / non-interactive sessions omit alwaysLoad.
+	schedPath, err := writeTempMCPConfig("/bin/gode", TurnRequest{
+		PrimaryRoot:        "/ws/alpha",
+		interactiveAt:      time.Now(),
+		schedulePermission: ScheduleReadOnly,
+	}, "http://127.0.0.1:64345/mcp", "tok-2")
+	if err != nil {
+		t.Fatalf("writeTempMCPConfig(scheduled): %v", err)
+	}
+	defer os.Remove(schedPath)
+	rawSched, err := os.ReadFile(schedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsedSched struct {
+		MCPServers map[string]map[string]any `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(rawSched, &parsedSched); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := parsedSched.MCPServers["gode"]["alwaysLoad"]; exists {
+		t.Fatalf("scheduled gode MCP entry must not set alwaysLoad, got %#v", parsedSched.MCPServers["gode"])
+	}
+}

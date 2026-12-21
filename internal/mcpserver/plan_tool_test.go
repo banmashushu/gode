@@ -53,14 +53,26 @@ func TestMCPUpdatePlanTool(t *testing.T) {
 		t.Fatalf("ListTools: %v", err)
 	}
 	found := false
+	sawDeferredOther := false
 	for _, tool := range listed.Tools {
-		if tool.Name == "update_plan" {
+		switch tool.Name {
+		case "update_plan":
 			found = true
-			break
+			if v, ok := tool.Meta["anthropic/alwaysLoad"].(bool); !ok || !v {
+				t.Fatalf("update_plan must opt in to _meta[\"anthropic/alwaysLoad\"]=true, got %#v", tool.Meta)
+			}
+		case "workspace_roots", "editor_read":
+			sawDeferredOther = true
+			if v, ok := tool.Meta["anthropic/alwaysLoad"].(bool); !ok || v {
+				t.Fatalf("%s must remain deferred (_meta[\"anthropic/alwaysLoad\"]=false), got %#v", tool.Name, tool.Meta)
+			}
 		}
 	}
 	if !found {
 		t.Fatalf("update_plan tool not registered in ListTools")
+	}
+	if !sawDeferredOther {
+		t.Fatalf("expected standard Gode tools alongside update_plan")
 	}
 
 	res, err := cliSession.CallTool(ctx, &mcp.CallToolParams{

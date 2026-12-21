@@ -452,6 +452,10 @@ func RunMCPLoginCLI(ctx context.Context, argv []string, workDir string, env []st
 		return -1, "", err
 	}
 
+	if code, out, err, usedPTY := runMCPCommandWithPTY(ctx, argv, workDir, env); usedPTY {
+		return code, out, err
+	}
+
 	cmd := exec.Command(argv[0], argv[1:]...)
 	if strings.TrimSpace(workDir) != "" {
 		cmd.Dir = workDir
@@ -733,6 +737,8 @@ var (
 
 func sanitizeMCPOutput(raw string) string {
 	s := reANSI.ReplaceAllString(raw, "")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "")
 	s = reAuthHeader.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reSecretKV.ReplaceAllString(s, "${1}${2}[REDACTED]")

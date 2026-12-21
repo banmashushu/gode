@@ -3216,10 +3216,19 @@ func (m *Manager) CompleteMCPAuthWithOutput(ctx context.Context, binding MCPOpBi
 			if srv.ErrorKind == "" {
 				srv.ErrorKind = MCPErrorOAuthExpired
 			}
-			if cliErr != nil {
+			detail := sanitizeMCPOutput(cliOutput)
+			switch {
+			case detail != "":
+				srv.ErrorDetail = detail
+				if exitCode > 0 {
+					retErr = fmt.Errorf("MCP 登录失败 (exit %d): %s", exitCode, detail)
+				} else {
+					retErr = errors.New(detail)
+				}
+			case cliErr != nil:
 				srv.ErrorDetail = sanitizeMCPOutput(cliErr.Error())
 				retErr = cliErr
-			} else {
+			default:
 				srv.ErrorDetail = fmt.Sprintf("MCP 登录命令退出码 %d", exitCode)
 				retErr = errors.New(srv.ErrorDetail)
 			}

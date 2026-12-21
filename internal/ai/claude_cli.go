@@ -1367,6 +1367,13 @@ func writeTempMCPConfig(godeBin string, req TurnRequest, gatewayURL, internalTok
 			godeEntry["env"] = map[string]string{engine.ReviewSourceEnv: req.reviewSource}
 		}
 	}
+	if !req.DisableTools && !req.interactiveAt.IsZero() && req.schedulePermission == "" {
+		// Opt the local Gode MCP server into eager Turn-1 connection & loading
+		// so `mcp__gode__update_plan` (marked `_meta["anthropic/alwaysLoad"]=true`)
+		// is immediately present without ToolSearch while all other Gode tools
+		// remain deferred via `_meta["anthropic/alwaysLoad"]=false`.
+		godeEntry["alwaysLoad"] = true
+	}
 	payload := map[string]any{
 		"mcpServers": map[string]any{
 			"gode": godeEntry,
