@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.7.30 (2026-12-21)
+
+### 中文
+
+- **支持插件侧栏、关联文档与排期视图直连原生工作台（`ClickAction` 与 `action/1`）**：
+  - 协议层的 `ViewItem`、`LinkedItem`、`ScheduleTask` 新增可选 `ClickAction` 字段（保留 `DocumentURI` 对旧版 100% 兼容）；点击侧栏工单、Confluence 关联工单或排期任务条时优先执行动作直达对应插件面板，并在侧栏同步高亮当前选中项。
+  - 新增 `action/1` 宿主能力与原生按钮专用 `plugin.action` Surface Effect（`RunEffectsWithHandlers`），使 `panel/1` 原生工作台按钮可复用现有权限体系安全触发 AI 对话、一键工作流、文档跳转与外部链接。
+  - 宿主侧对插件动作返回及右键菜单触发的外部链接（`OpenURL` / `open_browser`）统一强制校验 `http`/`https` 协议与非空 Host，拦截不安全的自定义 scheme。
+- **修复插件启动阶段因短超时/钥匙串等待引发的连锁误熔断**：
+  - `Instance.EnsureStarted` 在获取生命周期锁后若调用方 `ctx` 已过期直接返回，不再拉起子进程或计入 60 秒 3 次崩溃熔断；`plugin/initialize` 握手改用独立 15 秒超时预算，同时支持 `Stop()` / `retire()` 立即中断挂死握手。
+
+### English
+
+- **Enable direct three-way plugin linkage (`ClickAction`) and native surface actions (`action/1`)**:
+  - Added optional `ClickAction` to `ViewItem`, `LinkedItem`, and `ScheduleTask` (keeping `DocumentURI` intact for full backwards compatibility) so clicking sidebar items, linked document references, or schedule task bars can route directly into a plugin's native panel with active sidebar selection highlighting.
+  - Added the `action/1` host capability and native-button-gated `plugin.action` surface effect (`RunEffectsWithHandlers`), allowing `panel/1` native workspace buttons to trigger AI prompts, workflows, virtual documents, and browser links through the existing permission-checked action pipeline.
+  - Enforced strict `http`/`https` URL validation across plugin action `OpenURL` results and sidebar `open_browser` context menu actions.
+- **Prevent false plugin startup circuit-breaker trips from short caller deadlines**:
+  - `Instance.EnsureStarted` now rejects already-expired caller contexts after acquiring the lifecycle lock without spawning subprocesses or counting against the crash circuit breaker, while `plugin/initialize` uses a dedicated 15s budget that can still be cancelled immediately by `Stop()` or `retire()`.
+
+
 ## v0.7.29 (2026-12-21)
 
 ### 中文
