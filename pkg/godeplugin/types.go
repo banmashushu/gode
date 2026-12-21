@@ -190,6 +190,7 @@ type ViewItem struct {
 	Card        *ViewCard     `json:"card,omitempty"`
 	Section     *ViewSection  `json:"section,omitempty"`
 	QuickAction *ActionButton `json:"quickAction,omitempty"`
+	ClickAction *ActionButton `json:"clickAction,omitempty"`
 	// OpenFilter switches to a different filter in the same view.
 	OpenFilter string `json:"openFilter,omitempty"`
 	// Rank groups items across pages. Equal ranks retain server order.
@@ -262,16 +263,17 @@ type ScheduleDay struct {
 }
 
 type ScheduleTask struct {
-	Detail      string  `json:"detail,omitempty"`
-	ID          string  `json:"id"`
-	Title       string  `json:"title"`
-	Status      string  `json:"status"`
-	Tone        string  `json:"tone,omitempty"`
-	DocumentURI string  `json:"documentUri,omitempty"`
-	StartDate   string  `json:"startDate"`
-	EndDate     string  `json:"endDate"`
-	Hours       float64 `json:"hours"`
-	Incomplete  bool    `json:"incomplete,omitempty"`
+	Detail      string        `json:"detail,omitempty"`
+	ID          string        `json:"id"`
+	Title       string        `json:"title"`
+	Status      string        `json:"status"`
+	Tone        string        `json:"tone,omitempty"`
+	DocumentURI string        `json:"documentUri,omitempty"`
+	ClickAction *ActionButton `json:"clickAction,omitempty"`
+	StartDate   string        `json:"startDate"`
+	EndDate     string        `json:"endDate"`
+	Hours       float64       `json:"hours"`
+	Incomplete  bool          `json:"incomplete,omitempty"`
 }
 
 // MetaItem is a key-value pill shown in the virtual document header.
@@ -292,13 +294,14 @@ type ActionButton struct {
 
 // LinkedItem is a related document/issue displayed alongside the main body.
 type LinkedItem struct {
-	SidebarTab      string `json:"sidebarTab,omitempty"`
-	ID              string `json:"id,omitempty"`
-	Title           string `json:"title"`
-	Subtitle        string `json:"subtitle,omitempty"`
-	DocumentURI     string `json:"documentUri"`
-	ExternalURL     string `json:"externalUrl,omitempty"`
-	AutoAttachForAI bool   `json:"autoAttachForAI,omitempty"`
+	SidebarTab      string        `json:"sidebarTab,omitempty"`
+	ID              string        `json:"id,omitempty"`
+	Title           string        `json:"title"`
+	Subtitle        string        `json:"subtitle,omitempty"`
+	DocumentURI     string        `json:"documentUri"`
+	ClickAction     *ActionButton `json:"clickAction,omitempty"`
+	ExternalURL     string        `json:"externalUrl,omitempty"`
+	AutoAttachForAI bool          `json:"autoAttachForAI,omitempty"`
 }
 
 // CommentItem is a rendered comment entry at the bottom of a document view.

@@ -99,11 +99,24 @@ type Instance struct {
 	initParamsFn  func() godeplugin.InitParams
 	shutdownDone  chan struct{}
 	stoppingClean bool
+	initCancel    context.CancelFunc
+}
+
+func (p *Instance) cancelInit() {
+	p.mu.Lock()
+	cancel := p.initCancel
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // retire invalidates outstanding references during a catalog swap. The
 // manager stops the process separately, after releasing its catalog lock.
-func (p *Instance) retire() { p.retired.Store(true) }
+func (p *Instance) retire() {
+	p.retired.Store(true)
+	p.cancelInit()
+}
 
 // Capabilities returns the exact versions agreed for the current process.
 func (p *Instance) Capabilities() []string {
@@ -295,6 +308,10 @@ func (p *Instance) EnsureStarted(ctx context.Context) error {
 		p.mu.Unlock()
 		return fmt.Errorf("插件 %s 连续崩溃已熔断，请在设置中查看日志并手动重启: %s", p.Manifest.ID, errMsg)
 	}
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
 	p.state = StateStarting
 	p.exitCategory = ""
 	p.capabilities = nil
@@ -306,7 +323,11 @@ func (p *Instance) EnsureStarted(ctx context.Context) error {
 	if err := p.startLocked(ctx); err != nil {
 		p.mu.Lock()
 		p.exitCategory = "initialization-" + outcome(err)
-		if p.state != StateFaulted {
+		if errors.Is(err, errInstanceRetired) {
+			if p.state == StateStarting {
+				p.state = StateStopped
+			}
+		} else if p.state != StateFaulted {
 			p.recordCrashLocked(err.Error())
 		} else {
 			p.lastErr = err.Error()
@@ -427,13 +448,30 @@ func (p *Instance) startLocked(ctx context.Context) error {
 	}()
 	go p.readLoop(stdout, stdin, cmd, stderrDone, doneCh)
 
-	// Perform plugin/initialize handshake.
+	// Perform plugin/initialize handshake with a dedicated budget so a short
+	// caller timeout (or slow Keychain lookup in initParamsFn) cannot abort
+	// initialization and falsely trip the crash circuit breaker, while Stop()
+	// and retire() can still cancel a hanging handshake immediately.
 	initParams := godeplugin.InitParams{ProtocolVersion: godeplugin.ProtocolVersion}
 	if p.initParamsFn != nil {
 		initParams = p.initParamsFn()
 	}
-	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	initCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	p.mu.Lock()
+	if p.retired.Load() {
+		p.mu.Unlock()
+		cancel()
+		p.abortStartLocked(cmd, stdin, doneCh)
+		return errInstanceRetired
+	}
+	p.initCancel = cancel
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.initCancel = nil
+		p.mu.Unlock()
+		cancel()
+	}()
 	var initRes godeplugin.InitResult
 	if err := p.callRaw(initCtx, godeplugin.MethodInitialize, initParams, &initRes, nil); err != nil {
 		p.abortStartLocked(cmd, stdin, doneCh)
@@ -858,6 +896,7 @@ func (p *Instance) removePending(id int64) {
 // Stop gracefully shuts down the plugin subprocess with a bounded timeout,
 // falling back to killing the process group so no orphan processes remain.
 func (p *Instance) Stop() error {
+	p.cancelInit()
 	p.lifecycleMu.Lock()
 	defer p.lifecycleMu.Unlock()
 

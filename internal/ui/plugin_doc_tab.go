@@ -173,7 +173,7 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 									}
 									ui.Text(c, a.tr("打开 →", "Open →")).FontSize(11).TextColor(p.Accent).Shrink(0)
 								})
-								if row.Clicked() && item.DocumentURI != "" {
+								if row.Clicked() && ((item.ClickAction != nil && strings.TrimSpace(item.ClickAction.ID) != "") || item.DocumentURI != "") {
 									a.openLinkedPluginItem(pt.PluginID, item)
 								}
 							}

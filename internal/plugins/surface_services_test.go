@@ -251,3 +251,32 @@ func TestSurfaceScopeAdditionalRootKeepsDocumentsOnly(t *testing.T) {
 		t.Fatal("stale panel handle")
 	}
 }
+
+func TestPluginActionEffectDispatch(t *testing.T) {
+	m, p, _ := surfaceHost(t, true, []string{t.TempDir()}, nil)
+	s := openSurfacePanel(t, m, p)
+	r, err := s.Event(t.Context(), gp.EventRequest{ViewID: "main", ViewVersion: 1, NodeID: "dispatch", Type: "activate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got gp.ActionExecuteParams
+	_, err = s.RunEffectsWithHandlers(t.Context(), r.OpID, EffectHandlers{
+		Action: func(_ context.Context, params gp.ActionExecuteParams) error {
+			got = params
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ActionID != "run_task" || got.Payload != "YAAS-25083" || got.DocumentURI != "gode-plugin://test/jira/YAAS-25083" {
+		t.Fatalf("unexpected dispatched action: %+v", got)
+	}
+	v, err := s.View(t.Context(), "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply := v.Root.Children[1].Props.Text; !strings.HasPrefix(reply, "ok:") {
+		t.Fatalf("expected ok effect receipt, got %q", reply)
+	}
+}

@@ -24,6 +24,7 @@ const (
 	CapabilityWorkspaceList = "workspace.list/1"
 	CapabilityWorkspacePick = "workspace.pick/1"
 	CapabilityStorage       = "storage/1"
+	CapabilityAction        = "action/1"
 
 	PermissionDocumentRead  = "document:read"
 	PermissionDocumentWrite = "document:write"

@@ -126,7 +126,7 @@ func (a *App) pluginScheduleView(c *ui.Context, p theme.Palette, pt *pluginDocTa
 				})
 			}
 			if len(s.Days) > 0 {
-				a.scheduleChart(c, p, s)
+				a.scheduleChart(c, p, pt.PluginID, s)
 				scheduleLegend(c, p)
 			} else {
 				ui.Text(c, tr("当前时段没有工作日", "No working days in this period")).FontSize(12).TextColor(p.TextMuted)
@@ -144,8 +144,8 @@ func (a *App) pluginScheduleView(c *ui.Context, p theme.Palette, pt *pluginDocTa
 							ui.Text(c, item.Title).FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(item.Title)
 							ui.Text(c, item.Subtitle).FontSize(11).TextColor(p.Warning).MaxWidthPercent(44).SingleLine().Ellipsis("…").Tooltip(item.Subtitle)
 						})
-						if row.Clicked() && item.DocumentURI != "" {
-							a.openPluginDocument(item.DocumentURI, false)
+						if row.Clicked() && ((item.ClickAction != nil && strings.TrimSpace(item.ClickAction.ID) != "") || item.DocumentURI != "") {
+							a.openLinkedPluginItem(pt.PluginID, item)
 						}
 					}
 				}).FillWidth()
@@ -213,7 +213,7 @@ const (
 	scheduleLabelW = 92
 )
 
-func (a *App) scheduleChart(c *ui.Context, p theme.Palette, s *godeplugin.ScheduleView) {
+func (a *App) scheduleChart(c *ui.Context, p theme.Palette, pluginID string, s *godeplugin.ScheduleView) {
 	bars, lanes := scheduleBars(s)
 	cols := []ui.Track{ui.Fixed(scheduleLabelW)}
 	for range s.Days {
@@ -278,7 +278,7 @@ func (a *App) scheduleChart(c *ui.Context, p theme.Palette, s *godeplugin.Schedu
 			for _, bar := range bars {
 				ui.Box(c.Key(bar.task)).ColumnStart(2+bar.first).ColumnSpan(bar.last-bar.first+1).
 					RowStart(3+bar.lane).Padding(7, 5).Children(func() {
-					a.scheduleTask(c, p, s.Tasks[bar.task], viewW)
+					a.scheduleTask(c, p, pluginID, s.Tasks[bar.task], viewW)
 				})
 			}
 		})
@@ -361,7 +361,7 @@ func scheduleStatus(c *ui.Context, p theme.Palette, tone string) {
 	}
 }
 
-func (a *App) scheduleTask(c *ui.Context, p theme.Palette, task godeplugin.ScheduleTask, viewW float32) {
+func (a *App) scheduleTask(c *ui.Context, p theme.Palette, pluginID string, task godeplugin.ScheduleTask, viewW float32) {
 	hours := scheduleHours(task.Hours)
 	if task.Incomplete {
 		hours = tr("待估", "TBD")
@@ -381,7 +381,8 @@ func (a *App) scheduleTask(c *ui.Context, p theme.Palette, task godeplugin.Sched
 	}
 	bar := ui.ButtonBase(c).Fill().Justify(ui.Start).Padding(0, 7, 0, 0).Gap(6).Radius(5).Clip().BorderWidth(1).
 		BorderColor(tint.Alpha(0.45)).Background(bg).Tooltip(tip).Label(tip)
-	if task.DocumentURI != "" {
+	clickable := (task.ClickAction != nil && strings.TrimSpace(task.ClickAction.ID) != "") || task.DocumentURI != ""
+	if clickable {
 		bar.Cursor(ui.CursorPointer)
 		if bar.Hovered() {
 			bar.BorderColor(tint).Background(tint.Alpha(0.32))
@@ -397,8 +398,17 @@ func (a *App) scheduleTask(c *ui.Context, p theme.Palette, task godeplugin.Sched
 			ui.Text(c, hours).FontSize(11.5).Bold().TextColor(p.Text).FontFeatures("tnum").Shrink(0)
 		})
 	})
-	if bar.Clicked() && task.DocumentURI != "" {
-		a.openPluginDocument(task.DocumentURI, false)
+	if bar.Clicked() {
+		switch {
+		case task.ClickAction != nil && strings.TrimSpace(task.ClickAction.ID) != "":
+			a.executePluginAction(pluginID, godeplugin.ActionExecuteParams{
+				ActionID:    task.ClickAction.ID,
+				DocumentURI: task.DocumentURI,
+				Payload:     task.ClickAction.Payload,
+			})
+		case task.DocumentURI != "":
+			a.openPluginDocument(task.DocumentURI, false)
+		}
 	}
 }
 

@@ -21,7 +21,17 @@ func (a *App) openLinkedPluginItem(pluginID string, item godeplugin.LinkedItem) 
 			}
 		}
 	}
-	a.openPluginDocument(item.DocumentURI, false)
+	if item.ClickAction != nil && strings.TrimSpace(item.ClickAction.ID) != "" {
+		a.executePluginAction(pluginID, godeplugin.ActionExecuteParams{
+			ActionID:    item.ClickAction.ID,
+			DocumentURI: item.DocumentURI,
+			Payload:     item.ClickAction.Payload,
+		})
+		return
+	}
+	if item.DocumentURI != "" {
+		a.openPluginDocument(item.DocumentURI, false)
+	}
 }
 
 func (a *App) pluginDetailsHeader(c *ui.Context, p theme.Palette, pt *pluginDocTab) {

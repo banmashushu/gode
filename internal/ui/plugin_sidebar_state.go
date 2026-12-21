@@ -17,6 +17,7 @@ import (
 type pluginSidebarViewState struct {
 	PluginID, ViewID, Tab string
 	FilterID, Query       string
+	SelectedItemID        string
 	Options               godeplugin.ViewOptions
 	Result                *godeplugin.ViewQueryResult
 	Expanded              map[string]bool

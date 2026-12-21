@@ -25,6 +25,16 @@ type effectBatch struct {
 // The return value stays in the host and is never put into an RPC frame.
 type FilePicker func(context.Context, []string) (string, error)
 
+// ActionExecutor dispatches a plugin-owned action requested by a native
+// surface button through the host's standard permission-checked action flow.
+type ActionExecutor func(context.Context, gp.ActionExecuteParams) error
+
+// EffectHandlers provides host-owned callbacks for surface effects.
+type EffectHandlers struct {
+	Pick   FilePicker
+	Action ActionExecutor
+}
+
 type PickedFile struct {
 	owner    *EditorSession
 	ref      ExtensionRef
@@ -54,6 +64,13 @@ func (s *EditorSession) allowed(capability, permission string) bool {
 // one-shot ticket before any I/O prevents a duplicate reply from repeating
 // a dialog or storage write. No gate is held during a user prompt.
 func (s *EditorSession) RunEffects(ctx context.Context, op string, pick FilePicker) (*PickedFile, error) {
+	return s.RunEffectsWithHandlers(ctx, op, EffectHandlers{Pick: pick})
+}
+
+// RunEffectsWithHandlers executes all queued host effects for op using the
+// provided host callbacks.
+func (s *EditorSession) RunEffectsWithHandlers(ctx context.Context, op string, handlers EffectHandlers) (*PickedFile, error) {
+	pick := handlers.Pick
 	s.mu.Lock()
 	ticket := s.batch
 	if ticket == nil || ticket.op != op || !s.ticketLive(ticket) || time.Since(ticket.at) > 10*time.Second {
@@ -96,6 +113,19 @@ func (s *EditorSession) RunEffects(ctx context.Context, op string, pick FilePick
 			}
 		case "storage.get", "storage.set", "storage.delete":
 			value, err = s.storage(e)
+		case "plugin.action":
+			if !s.Alive() || !slices.Contains(s.caps, gp.CapabilityAction) || !s.workspaceCurrent() || handlers.Action == nil {
+				err = os.ErrPermission
+				break
+			}
+			err = handlers.Action(ctx, gp.ActionExecuteParams{
+				ActionID:    e.ActionID,
+				DocumentURI: e.DocumentURI,
+				Payload:     e.Payload,
+			})
+			if err == nil {
+				value = gp.OKResult{OK: true}
+			}
 		default:
 			err = os.ErrPermission
 		}

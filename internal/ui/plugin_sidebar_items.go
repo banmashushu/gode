@@ -45,7 +45,11 @@ func (a *App) pluginItemMenu(row ui.Element, st *pluginSidebarViewState, item go
 		for _, act := range item.ContextActions {
 			if m.Item(act.Label).Chosen() {
 				if act.ID == "open_browser" && strings.TrimSpace(act.Payload) != "" {
-					c.Services().OpenURL(act.Payload)
+					if safeURL, ok := validatePluginMarkdownURL(act.Payload); ok {
+						c.Services().OpenURL(safeURL)
+					} else {
+						a.notifyToast(st.PluginID, a.tr("已拦截不安全的外部链接协议", "Blocked unsafe external URL scheme"), "warn")
+					}
 				} else {
 					a.executePluginAction(st.PluginID, godeplugin.ActionExecuteParams{ActionID: act.ID, DocumentURI: item.DocumentURI, ItemID: item.ID, Payload: act.Payload})
 				}
@@ -106,8 +110,20 @@ func (a *App) pluginIssueCard(c *ui.Context, p theme.Palette, st *pluginSidebarV
 		})
 	})
 	a.pluginItemMenu(row, st, item, c)
-	if row.Clicked() && item.DocumentURI != "" {
-		a.openPluginDocument(item.DocumentURI, false)
+	if row.Clicked() {
+		switch {
+		case item.ClickAction != nil && strings.TrimSpace(item.ClickAction.ID) != "":
+			st.SelectedItemID = item.ID
+			a.executePluginAction(st.PluginID, godeplugin.ActionExecuteParams{
+				ActionID:    item.ClickAction.ID,
+				DocumentURI: item.DocumentURI,
+				ItemID:      item.ID,
+				Payload:     item.ClickAction.Payload,
+			})
+		case item.DocumentURI != "":
+			st.SelectedItemID = ""
+			a.openPluginDocument(item.DocumentURI, false)
+		}
 	}
 }
 
@@ -181,7 +197,8 @@ func (a *App) renderPluginTreeItem(c *ui.Context, p theme.Palette, st *pluginSid
 		return
 	}
 	key := parent + "/psb:" + st.PluginID + ":" + st.Tab + ":" + item.ID
-	active := item.DocumentURI != "" && a.plugins.activeTabKey == "pdoc:"+item.DocumentURI
+	active := (item.DocumentURI != "" && a.plugins.activeTabKey == "pdoc:"+item.DocumentURI) ||
+		(item.ClickAction != nil && strings.TrimSpace(item.ClickAction.ID) != "" && st.SelectedItemID == item.ID && strings.HasPrefix(a.plugins.activeTabKey, "surface:"+st.PluginID+"/"))
 	pad := min(float32(6+depth*11), a.sidebarWidth*.34)
 	switch {
 	case item.Section != nil:
@@ -242,7 +259,16 @@ func (a *App) renderPluginTreeItem(c *ui.Context, p theme.Palette, st *pluginSid
 			a.pluginItemMenu(row, st, item, c)
 			if row.Clicked() {
 				switch {
+				case item.ClickAction != nil && strings.TrimSpace(item.ClickAction.ID) != "":
+					st.SelectedItemID = item.ID
+					a.executePluginAction(st.PluginID, godeplugin.ActionExecuteParams{
+						ActionID:    item.ClickAction.ID,
+						DocumentURI: item.DocumentURI,
+						ItemID:      item.ID,
+						Payload:     item.ClickAction.Payload,
+					})
 				case item.DocumentURI != "":
+					st.SelectedItemID = ""
 					a.openPluginDocument(item.DocumentURI, false)
 				case item.HasChildren:
 					a.togglePluginTreeNode(st, item)
