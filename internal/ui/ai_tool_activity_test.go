@@ -136,8 +136,8 @@ func TestChatLiveActivityAndFailure(t *testing.T) {
 	tt.Frame()
 	step, ok := tt.Find("计划 0/1")
 	hdr, found := tt.Find("正在执行命令")
-	if !ok || !found || step.Y >= hdr.Y {
-		t.Fatalf("live command should follow plan: %v", tt.Texts())
+	if !ok || !found || step.Y <= hdr.Y {
+		t.Fatalf("pinned live plan should sit at the bottom below live command: step=%+v(%v) hdr=%+v(%v)", step, ok, hdr, found)
 	}
 	chatClick(t, tt, "正在执行命令")
 	if tt.HasText("查看实时输出") {

@@ -112,7 +112,6 @@ type aiUIState struct {
 	reviewConfirm        *workspaceReviewDecision
 	progressExpanded     map[string]bool
 	planExpanded         map[string]bool
-	stickyPlanExpanded   bool
 	questionCustomInput  string // custom free-text reply for AskUserQuestion card
 	projectRulesCache    []string
 	projectRulesRoot     string
@@ -282,7 +281,6 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.ai.progressExpanded = nil
 	clear(a.ai.expandedActivities)
 	a.ai.planExpanded = nil
-	a.ai.stickyPlanExpanded = false
 	a.ai.questionCustomInput = ""
 	a.ai.projectRulesCache = nil
 	a.ai.projectRulesRoot = ""
@@ -716,7 +714,6 @@ func (a *App) selectAIConversation(id string) {
 	a.ai.progressExpanded = nil
 	clear(a.ai.expandedActivities)
 	a.ai.planExpanded = nil
-	a.ai.stickyPlanExpanded = false
 	if old != "" && id != "" && (a.ai.input != "" || len(a.ai.attachments) > 0) {
 		if a.ai.drafts == nil {
 			a.ai.drafts = make(map[string]chatDraft)
@@ -2175,8 +2172,10 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			a.aiHeaderBar(c, p, sess, backendName, running)
 			a.aiScheduleRunningBar(c, p)
 
+			pinnedPlanMsg, _, hasPinnedPlan := pinnedProgressMessage(sess, running)
+
 			// 2. Scrollable Message Stream (or Empty State Launchpad)
-			a.aiConversationStream(c, p, sess, running)
+			a.aiConversationStreamOpts(c, p, sess, running, hasPinnedPlan)
 
 			// 3. Sticky Pending Approval Card (pinned above Review Tray & Composer!)
 			if pending != nil {
@@ -2190,20 +2189,20 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 				a.aiPendingQuestionCard(c, p, pendingQ)
 			}
 
+			// 5. Pinned Task Checklist Card (Claude Desktop style: fixed right
+			//    above the composer for the active/latest turn so long outputs
+			//    never scroll it out of view; older turns stay inline in history).
+			if hasPinnedPlan {
+				a.aiPinnedProgressCard(c, p, pinnedPlanMsg, running)
+			}
 			// Live activity stays visible even when the transcript is scrolled up.
 			if running {
-				liveSteps := sess.PlanSteps
 				var last ai.Message
 				if n := len(sess.Messages); n > 0 && sess.Messages[n-1].Role == "assistant" {
 					last = sess.Messages[n-1]
-					if len(liveSteps) == 0 {
-						liveSteps = last.PlanSteps
-					}
 				}
-				if len(liveSteps) > 0 {
-					a.aiStickyLivePlanBar(c, p, liveSteps)
-				}
-				if len(last.BackgroundTasks) > 0 || (last.RecoveryReason != "" || len(liveSteps) == 0) && pending == nil && pendingQ == nil {
+				hasLivePlan := hasPinnedPlan && len(pinnedPlanMsg.PlanSteps) > 0
+				if len(last.BackgroundTasks) > 0 || (last.RecoveryReason != "" || !hasLivePlan) && pending == nil && pendingQ == nil {
 					a.aiTurnActivity(c, p, last)
 				}
 			}
@@ -2485,6 +2484,10 @@ func shortModelDisplay(models []ai.ModelOption, modelID string) string {
 }
 
 func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Session, running bool) {
+	a.aiConversationStreamOpts(c, p, sess, running, false)
+}
+
+func (a *App) aiConversationStreamOpts(c *ui.Context, p theme.Palette, sess ai.Session, running, pinLatestPlan bool) {
 	mdOpts := a.ensureAIMarkdownOptions(c, p)
 	state := a.activeAIStreamScroll()
 	key := "ai-chat-scroll"
@@ -2549,7 +2552,8 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 								msg.PlanIntro = sess.PlanIntro
 							}
 						}
-						a.aiAssistantMessageCard(c, p, sess, msg, i, running, running && i == len(sess.Messages)-1, mdOpts)
+						suppressProgress := pinLatestPlan && i == len(sess.Messages)-1
+						a.aiAssistantMessageCard(c, p, sess, msg, i, running, running && i == len(sess.Messages)-1, suppressProgress, mdOpts)
 						if msg.Done && msg.Error == "" && msg.ScheduleProposal != nil && a.ai.popover != "schedules" {
 							a.aiScheduleProposalCard(c, p, sess, msg)
 						}
@@ -2723,9 +2727,10 @@ func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 	})
 }
 
-func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Session, msg ai.Message, msgIdx int, sessRunning, isStreaming bool, mdOpts *markdown.Options) {
+func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Session, msg ai.Message, msgIdx int, sessRunning, isStreaming, suppressProgress bool, mdOpts *markdown.Options) {
 	ui.Column(c.Key(fmt.Sprintf("ai-asst-%s-%d", msg.ID, msgIdx))).FillWidth().Gap(14).Children(func() {
-		progress := len(msg.PlanSteps) > 0 || len(msg.Subagents) > 0
+		hasProgress := len(msg.PlanSteps) > 0 || len(msg.Subagents) > 0
+		progress := hasProgress && !suppressProgress
 		hasPlanCard := msg.PlanProposal != nil && strings.TrimSpace(msg.PlanProposal.Content) != ""
 		suppressPromotedText := hasPlanCard && msg.PlanProposal.Source == ai.PlanSourceModePlan
 		blocks := msg.Blocks
@@ -2736,9 +2741,6 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 			blocks = visibleProgressBlocks(blocks, len(msg.PlanSteps) > 0, hasPlanCard)
 		}
 		segs := groupAssistantBlocks(blocks)
-		// Anchor the checklist card consistently at the top of the assistant
-		// reply (directly beneath the user bubble, matching Claude Desktop) so
-		// it never jumps from bottom to top when a turn completes.
 		const planAt = 0
 		for i, seg := range segs {
 			if progress && i == planAt {
@@ -2773,7 +2775,7 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 		if progress && planAt == len(segs) {
 			a.agentProgressCard(c, p, msg, isStreaming)
 		}
-		if isStreaming && !progress && !hasPlanCard && len(segs) == 0 && msg.Error == "" {
+		if isStreaming && !hasProgress && !hasPlanCard && len(segs) == 0 && msg.Error == "" {
 			ui.Row(c.Key("ai-thinking-init")).Gap(6).AlignItems(ui.Center).Padding(2, 2).Unselectable().Children(func() {
 				activityDots(c, p)
 				ui.Text(c, a.tr("正在思考并连接工具…", "Thinking…")).FontSize(a.aiChatFontSize()).TextColor(p.TextMuted)

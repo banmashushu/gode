@@ -35,7 +35,7 @@ func TestChatBackgroundActivity(t *testing.T) {
 	}
 	s.PlanSteps = []ai.PlanStep{{Title: "Check implementation", Status: "in_progress"}}
 	tt.Frame()
-	if !tt.HasText("任务进度 0/1") || !tt.HasText("后台运行中 · 4 项") {
+	if !tt.HasText("计划 0/1") || !tt.HasText("Check implementation") || !tt.HasText("后台运行中 · 4 项") {
 		t.Fatal("the background activity strip must not hide the active plan")
 	}
 	s.PlanSteps = nil
@@ -73,7 +73,7 @@ func TestChatBackgroundActivity(t *testing.T) {
 	msg.RecoveryReason = "Claude Code 报告子代理中断"
 	s.PlanSteps = []ai.PlanStep{{Title: "Check implementation", Status: "in_progress"}}
 	tt.Frame()
-	if !tt.HasText("主 Agent 正在恢复 · 1/1") || !tt.HasText("任务进度 0/1") {
+	if !tt.HasText("主 Agent 正在恢复 · 1/1") || !tt.HasText("计划 0/1") {
 		t.Fatal("no visible recovery during a planned turn")
 	}
 	rt.Running = false

@@ -100,11 +100,11 @@ func TestAgentProgressCardClaudeDesktopStyle(t *testing.T) {
 	}
 	introRect, ok1 := tt.Find(intro)
 	proseRect, ok2 := tt.Find("正在读取 Slack 消息和日志明细。")
-	if !ok1 || !ok2 || introRect.Y >= proseRect.Y {
-		t.Fatalf("expected checklist card anchored at top above prose while streaming: intro=%+v(%v) prose=%+v(%v)", introRect, ok1, proseRect, ok2)
+	if !ok1 || !ok2 || introRect.Y <= proseRect.Y {
+		t.Fatalf("expected checklist card pinned at bottom below prose while streaming: intro=%+v(%v) prose=%+v(%v)", introRect, ok1, proseRect, ok2)
 	}
 
-	// Mark turn done: card must remain expanded by default and stay at the top.
+	// Mark turn done: card stays pinned at the bottom and remains expanded by default.
 	rt.Running = false
 	s.Messages[1].Done = true
 	s.Messages[1].PlanSteps[0].Status = "done"
@@ -116,6 +116,11 @@ func TestAgentProgressCardClaudeDesktopStyle(t *testing.T) {
 		if !tt.HasText(txt) {
 			t.Fatalf("completed card should remain expanded by default; missing %q in %v", txt, tt.Texts())
 		}
+	}
+	doneIntroRect, ok3 := tt.Find(intro)
+	doneProseRect, ok4 := tt.Find("正在读取 Slack 消息和日志明细。")
+	if !ok3 || !ok4 || doneIntroRect.Y <= doneProseRect.Y {
+		t.Fatalf("expected completed latest checklist card pinned at bottom below prose: intro=%+v(%v) prose=%+v(%v)", doneIntroRect, ok3, doneProseRect, ok4)
 	}
 	// Manual click collapses cleanly, second click re-expands with intro restored.
 	chatClick(t, tt, "计划 3/3")
