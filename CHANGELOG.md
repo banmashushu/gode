@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.7.25 (2026-12-21)
+
+### 中文
+
+- **AI 任务清单卡片固定至对话框底部并移除重复进度条（对齐 Claude Desktop）**：
+  - 将当前/最新一轮对话的完整任务清单卡片固定停靠在输入区正上方（消息滚动区之外），无论流式输出多长或向上翻阅历史记录都不会被顶走；默认展开显示自然语言引导句与全部步骤状态，点击卡片头部可一键折叠为紧凑单行（不打断消息滚动位置），超长任务清单在卡片内部独立限高滚动，避免挤占聊天区。
+  - 移除底部原有的紫色 `任务进度 X/Y` 细条（`aiStickyLivePlanBar`），同时避免在最新一轮消息流中重复渲染同一张卡片；发起新一轮对话后，上一轮卡片自动回归对应历史消息内联展示，定时任务日志预览保持原内联行为不受影响。
+
+### English
+
+- **Pin the latest AI task checklist card above the composer & remove duplicate progress strip**:
+  - Pinned the active/latest turn's full Claude Desktop-style task checklist card cleanly above the AI composer (outside the scrollable transcript) so long outputs and scrolling never push it out of view; keeps cards expanded by default with one-click collapse to a compact single-line summary (without disturbing transcript scroll position) and caps expanded body height with internal scrolling for long checklists.
+  - Removed the redundant purple `Tasks X/Y` bottom strip (`aiStickyLivePlanBar`) and suppressed inline duplication for the pinned turn; starting a follow-up turn settles the previous card inline in history while scheduled-task transcript previews continue rendering inline.
+
 ## v0.7.24 (2026-12-21)
 
 ### 中文
