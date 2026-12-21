@@ -548,3 +548,70 @@ func TestPluginMarketplaceAndAtlassianEndToEndUI(t *testing.T) {
 		t.Fatalf("expected Cmd+W to close active plugin tab (%d -> %d), got %d", tabsBefore, tabsBefore-1, len(app.plugins.tabs))
 	}
 }
+
+func TestPluginPromptFormModalSkipsRootPointerTrackingAndCachesDocHeadings(t *testing.T) {
+	ws := t.TempDir()
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+
+	pt := &pluginDocTab{
+		Key:      "pdoc:gode-plugin://gode.atlassian/jira/YAAS-24870",
+		URI:      "gode-plugin://gode.atlassian/jira/YAAS-24870",
+		PluginID: "gode.atlassian",
+		Title:    "YAAS-24870",
+		TOCOpen:  true,
+		View: &godeplugin.DocumentView{
+			URI:          "gode-plugin://gode.atlassian/jira/YAAS-24870",
+			TabTitle:     "YAAS-24870",
+			Title:        "YAAS-24870 Demo Issue",
+			MarkdownBody: "# Overview\n\nSome text.\n\n## Details\n\nMore text.\n",
+		},
+	}
+	app.plugins.tabs = []*pluginDocTab{pt}
+	app.plugins.activeTabKey = pt.Key
+
+	tt := ui.NewTester(app.view, 1280, 820)
+	tt.Frame()
+	if len(pt.headings) != 2 || pt.headingsBody != pt.View.MarkdownBody {
+		t.Fatalf("expected 2 cached headings, got %d", len(pt.headings))
+	}
+	firstHeadingsPtr := &pt.headings[0]
+
+	// Open the transition prompt modal and move the pointer across it.
+	app.lastPointerX, app.lastPointerY, app.hasLastPointer = 100, 100, true
+	app.plugins.promptForm = pluginPromptFormState{
+		Open:     true,
+		PluginID: "gode.atlassian",
+		Spec: &godeplugin.PromptFormSpec{
+			Title:       "变更 YAAS-24870 状态",
+			Description: "确认后变更状态。",
+			SubmitLabel: "确认变更",
+			Fields: []godeplugin.PromptFormField{
+				{Key: "transition", Label: "目标状态", Type: "enum", Options: []string{"4:重新打开 (待办)"}, Default: "4:重新打开 (待办)", Required: true},
+			},
+		},
+		Values: map[string]string{"transition": "4:重新打开 (待办)"},
+	}
+	tt.Frame()
+	tt.Move(640, 410)
+	tt.Frame()
+	if app.lastPointerX != 100 || app.lastPointerY != 100 {
+		t.Fatalf("expected gode-root to skip PointerPosition while modal is open, got (%.0f, %.0f)", app.lastPointerX, app.lastPointerY)
+	}
+	if &pt.headings[0] != firstHeadingsPtr {
+		t.Fatal("expected plugin doc headings slice to stay cached across frames")
+	}
+
+	// Dismissing via 取消 works cleanly.
+	tt.Click("取消")
+	tt.Frame()
+	if app.plugins.promptForm.Open {
+		t.Fatal("expected promptForm modal to close after clicking 取消")
+	}
+}

@@ -220,9 +220,10 @@ func wincSep(c *ui.Context, p theme.Palette) {
 	ui.Box(c).Width(1).Height(14).Background(p.Border)
 }
 
-// wincDialog wraps MyGo's ui.DialogBase with Winc's exact single-frame Liquid
-// Glass card chrome (no double-boxed padding around dialogs!), crisp 1px border,
-// soft shadow, and optional light dim scrim.
+// wincDialog wraps MyGo's ui.DialogBase with a crisp elevated card chrome
+// (solid PopupBg so Metal keeps partial dirty-rect redraw instead of forcing
+// full-window backdrop blur passes on every hover/input frame inside a modal),
+// crisp 1px border, soft elevation shadow, and optional light dim scrim.
 func wincDialog(c *ui.Context, p theme.Palette, open *bool, width, height float32, dimBackdrop bool, body func()) {
 	ui.DialogBase(c, open, func(backdrop, panel ui.Element) {
 		if dimBackdrop {
@@ -231,15 +232,13 @@ func wincDialog(c *ui.Context, p theme.Palette, open *bool, width, height float3
 			backdrop.Background(ui.Transparent)
 		}
 		shadowAlpha := float32(0.44)
-		tintAlpha := float32(0.88)
 		if !p.Dark {
 			shadowAlpha = 0.16
-			tintAlpha = 0.90
 		}
 		panel.Padding(0).Radius(theme.RadiusIsland).
-			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.35}).
+			Background(p.PopupBg).
 			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
-			Shadow(0, 14, 38, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+			Shadow(0, 10, 26, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
 			Transition(theme.DialogTransition())
 		if width > 0 {
 			panel.Width(width)

@@ -5247,10 +5247,12 @@ func (a *App) view(c *ui.Context) {
 
 	// Root window container on recessed Winc FrameBg with Finder Drag & Drop support
 	root := ui.Box(c.Key("gode-root")).Bind(&a.rootHandle).Fill().Background(p.FrameBg)
-	if px, py, ok := root.PointerPosition(); ok {
-		a.lastPointerX = px
-		a.lastPointerY = py
-		a.hasLastPointer = true
+	if !a.hasBlockingModal() {
+		if px, py, ok := root.PointerPosition(); ok {
+			a.lastPointerX = px
+			a.lastPointerY = py
+			a.hasLastPointer = true
+		}
 	}
 	if dropped := root.DroppedFiles(); len(dropped) > 0 {
 		a.handleDroppedFiles(dropped)

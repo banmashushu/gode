@@ -117,7 +117,14 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 		}
 		// Body + Optional right TOC Outline
 		opts, cmOpts := a.ensurePluginMarkdownOptions(c.Services(), p, pt)
-		headings := extractMarkdownHeadings(doc.MarkdownBody)
+		if pt.headings == nil || pt.headingsBody != doc.MarkdownBody {
+			pt.headings = extractMarkdownHeadings(doc.MarkdownBody)
+			if pt.headings == nil {
+				pt.headings = []mdHeading{}
+			}
+			pt.headingsBody = doc.MarkdownBody
+		}
+		headings := pt.headings
 
 		renderMain := func(inRow bool) {
 			sc := ui.Scroll(c.Key("pdoc-scroll:" + pt.Key)).Grow(1).MinWidth(0).MinHeight(0).Clip()

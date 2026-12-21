@@ -24,23 +24,25 @@ import (
 )
 
 type pluginDocTab struct {
-	panel      string
-	stale      bool
-	Key        string
-	URI        string
-	PluginID   string
-	Title      string
-	View       *godeplugin.DocumentView
-	Loading    bool
-	Err        string
-	TOCOpen    bool
-	loadSeq    uint64
-	mdOpts     *markdown.Options
-	mdLinks    markdownLinkCache
-	cmOpts     *markdown.Options
-	mdPalette  string
-	mdDark     bool
-	mdFontSize float32
+	panel        string
+	stale        bool
+	Key          string
+	URI          string
+	PluginID     string
+	Title        string
+	View         *godeplugin.DocumentView
+	Loading      bool
+	Err          string
+	TOCOpen      bool
+	loadSeq      uint64
+	mdOpts       *markdown.Options
+	mdLinks      markdownLinkCache
+	cmOpts       *markdown.Options
+	mdPalette    string
+	mdDark       bool
+	mdFontSize   float32
+	headings     []mdHeading
+	headingsBody string
 }
 
 type pluginPromptFormState struct {
