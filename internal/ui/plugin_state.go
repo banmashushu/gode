@@ -187,6 +187,7 @@ type pluginUIState struct {
 	wfRun           pluginWorkflowRunState
 	permConfirm     pluginPermConfirmState
 	market          pluginMarketplaceUIState
+	pendingActions  map[string]int
 	pendingCopyText string
 	pendingOpenURL  string
 }
@@ -545,6 +546,11 @@ func (a *App) clearPluginUIOnDisableOrUninstall(pluginID string, closeTabs bool)
 		a.sidebarTab = sidebarPlugins
 		a.centerPage("")
 	}
+	for key := range a.plugins.pendingActions {
+		if strings.HasPrefix(key, pluginID+"|") {
+			delete(a.plugins.pendingActions, key)
+		}
+	}
 	if a.plugins.market.ShowLogsPluginID == pluginID {
 		a.plugins.market.ShowLogsPluginID = ""
 	}
@@ -575,10 +581,23 @@ func shortPluginDocTitle(uri string) string {
 	return "Document"
 }
 
+func pluginActionKey(pluginID, docURI, actionID string) string {
+	return pluginID + "|" + docURI + "|" + actionID
+}
+
+func (a *App) isPluginActionPending(pluginID, docURI, actionID string) bool {
+	return a.plugins.pendingActions[pluginActionKey(pluginID, docURI, actionID)] > 0
+}
+
 func (a *App) executePluginAction(pluginID string, params godeplugin.ActionExecuteParams) {
 	if a.plugins.mgr == nil {
 		return
 	}
+	actKey := pluginActionKey(pluginID, params.DocumentURI, params.ActionID)
+	if a.plugins.pendingActions == nil {
+		a.plugins.pendingActions = map[string]int{}
+	}
+	a.plugins.pendingActions[actKey]++
 	mgr := a.plugins.mgr
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -586,6 +605,11 @@ func (a *App) executePluginAction(pluginID string, params godeplugin.ActionExecu
 		params.DeferContext = params.FormValues == nil
 		res, err := mgr.ExecuteAction(ctx, pluginID, params)
 		a.postUI(func() {
+			if n := a.plugins.pendingActions[actKey]; n <= 1 {
+				delete(a.plugins.pendingActions, actKey)
+			} else {
+				a.plugins.pendingActions[actKey] = n - 1
+			}
 			a.plugins.promptForm.Submitting = false
 			if err != nil {
 				if a.plugins.promptForm.Open {

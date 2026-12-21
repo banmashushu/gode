@@ -57,3 +57,63 @@ func TestPluginTimeActionIsOptIn(t *testing.T) {
 		})
 	}
 }
+
+func TestPluginDocActionButtonBusyBlocksDuplicateClicks(t *testing.T) {
+	app := &App{}
+	p := theme.Resolve(theme.Dark, true)
+	pt := &pluginDocTab{
+		Key:      "pdoc:gode-plugin://gode.atlassian/jira/YAAS-21699",
+		URI:      "gode-plugin://gode.atlassian/jira/YAAS-21699",
+		PluginID: "gode.atlassian",
+		Title:    "YAAS-21699",
+		View: &godeplugin.DocumentView{
+			URI:       "gode-plugin://gode.atlassian/jira/YAAS-21699",
+			TabTitle:  "YAAS-21699",
+			Title:     "YAAS-21699 Demo",
+			KindBadge: "Jira · 子任务",
+			Details:   &godeplugin.DocumentDetails{Heading: "详情"},
+			Actions: []godeplugin.ActionButton{
+				{ID: "transition", Label: "变更状态", Payload: "YAAS-21699"},
+				{ID: "refresh", Label: "刷新", Payload: "YAAS-21699"},
+			},
+		},
+	}
+
+	var busyClicks int
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			app.pluginDetailsHeader(c, p, pt)
+			if wincPillBtnBusy(c, p, "probe-btn", "测试按钮", true, app.isPluginActionPending(pt.PluginID, pt.URI, "transition")) {
+				busyClicks++
+			}
+		})
+	}, 900, 260)
+	tt.Frame()
+
+	// Not busy: clicking probe-btn fires.
+	tt.Click("测试按钮")
+	tt.Frame()
+	if busyClicks != 1 {
+		t.Fatalf("expected 1 click when idle, got %d", busyClicks)
+	}
+
+	// Mark transition pending: spinner renders cleanly and clicks are ignored.
+	app.plugins.pendingActions = map[string]int{
+		pluginActionKey(pt.PluginID, pt.URI, "transition"): 1,
+	}
+	pt.Loading = true
+	tt.Frame()
+	tt.Click("测试按钮")
+	tt.Click("变更状态")
+	tt.Click("刷新")
+	tt.Frame()
+	if busyClicks != 1 {
+		t.Fatalf("expected clicks to be ignored while busy, got %d", busyClicks)
+	}
+
+	// Unloading plugin clears pending action entries.
+	app.clearPluginUIOnDisableOrUninstall(pt.PluginID, false)
+	if app.isPluginActionPending(pt.PluginID, pt.URI, "transition") {
+		t.Fatal("expected pendingActions to be cleared when plugin is disabled")
+	}
+}

@@ -153,28 +153,50 @@ func wincColoredIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.Ico
 
 // wincPillBtn renders a compact Winc/IDEA-style rounded action button.
 func wincPillBtn(c *ui.Context, p theme.Palette, key, label string, primary bool) bool {
+	return wincPillBtnBusy(c, p, key, label, primary, false)
+}
+
+// wincPillBtnBusy renders a Winc pill button with tactile press feedback and an
+// optional inline spinner while an asynchronous action is in flight.
+func wincPillBtnBusy(c *ui.Context, p theme.Palette, key, label string, primary, busy bool) bool {
 	btn := ui.Row(c.Key(key)).Height(24).Padding(0, 10).Gap(5).Center().Shrink(0).Radius(theme.RadiusRow).
-		Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(label).Transition(theme.HoverTransition())
+		Role(ui.RoleButton).Label(label).Transition(theme.HoverTransition())
+	if busy {
+		btn.Cursor(ui.CursorDefault).Opacity(0.84)
+	} else {
+		btn.Cursor(ui.CursorPointer)
+	}
 	fg := p.Text
 	if primary {
 		btn.Background(p.AccentFill)
-		if btn.Hovered() {
-			btn.Background(p.Accent)
+		if !busy {
+			if btn.Pressed() {
+				btn.Background(p.AccentFill.Mix(ui.RGB(0, 0, 0), 0.16))
+			} else if btn.Hovered() {
+				btn.Background(p.Accent)
+			}
 		}
 		fg = p.OnAccent
 	} else {
 		btn.Background(p.Hover).BorderWidth(1).BorderColor(p.Border)
-		if btn.Hovered() {
-			btn.Background(p.CurrentFile)
+		if !busy {
+			if btn.Pressed() {
+				btn.Background(p.Selected).BorderColor(p.Accent.Alpha(0.55))
+			} else if btn.Hovered() {
+				btn.Background(p.CurrentFile)
+			}
 		}
 	}
 	btn.Children(func() {
+		if busy {
+			wincSpinner(c, 11, fg)
+		}
 		txt := ui.Text(c, label).FontSize(11.5).TextColor(fg).SingleLine()
 		if primary {
 			txt.Bold()
 		}
 	})
-	return btn.Clicked()
+	return !busy && btn.Clicked()
 }
 
 // wincModeSeg renders Winc's compact 2-option segmented toggle (e.g. 代码 | 差异)

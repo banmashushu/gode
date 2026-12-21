@@ -103,7 +103,8 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 					ui.Box(c).Grow(1)
 					for _, act := range doc.Actions {
 						actCopy := act
-						if wincPillBtn(c, p, "pdoc-act-"+actCopy.ID, actCopy.Label, actCopy.Primary) {
+						busy := a.isPluginActionPending(pt.PluginID, doc.URI, actCopy.ID) || (pt.Loading && actCopy.ID == "refresh")
+						if wincPillBtnBusy(c, p, "pdoc-act-"+actCopy.ID, actCopy.Label, actCopy.Primary, busy) {
 							a.executePluginAction(pt.PluginID, godeplugin.ActionExecuteParams{
 								ActionID:    actCopy.ID,
 								DocumentURI: doc.URI,
