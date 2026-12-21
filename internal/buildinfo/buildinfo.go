@@ -11,7 +11,7 @@ import (
 )
 
 // DefaultVersion matches mygo.json and is updated by scripts/release.sh.
-const DefaultVersion = "0.7.26"
+const DefaultVersion = "0.7.27"
 
 // Info describes the running Gode build.
 type Info struct {

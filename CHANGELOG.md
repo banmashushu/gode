@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.7.27 (2026-12-21)
+
+### 中文
+
+- **修复发版 CI 在无 `claude` CLI 的 Runner 上误报单测失败的问题**：
+  - 将 `TestCompleteMCPAuthWithOutputSurfacesSanitizedCLIError` 中的桩二进制路径从硬编码 `/bin/false` 改为跨平台必存在的 `os.Executable()`，确保在干净的 macOS / Linux / Windows CI 环境下稳定通过预发测试并完成全平台出包。
+- **本版本完整包含此前合并的更新**：
+  - **AI 任务清单卡片固定于底部并首轮即加载**：为本地 `gode` MCP 配置启用 `"alwaysLoad": true` 且仅预加载 `mcp__gode__update_plan`（其余工具继续延迟加载），将最新一轮任务清单卡片固定停靠在输入区正上方并移除底部重复的紫色进度细条。
+  - **HTTP/SSE 外部 MCP 一键登录与报错透出**：macOS / Linux 后台执行 `claude mcp login` 自动分配纯 Go 伪终端（PTY），并透出清洗 ANSI 及脱敏凭据后的真实 CLI 报错信息。
+  - **模态弹窗流畅度优化**：移除弹窗实时毛玻璃离屏模糊与弹窗期间的根节点指针追踪，并缓存插件 Markdown 文档目录大纲。
+
+### English
+
+- **Fix release CI pre-flight test failure on runners without `claude` CLI installed**:
+  - Replaced the hardcoded `/bin/false` stub path in `TestCompleteMCPAuthWithOutputSurfacesSanitizedCLIError` with `os.Executable()` so pre-release tests pass reliably on clean macOS, Linux, and Windows CI runners.
+- **Includes all accumulated improvements since `v0.7.23`**:
+  - **Eager-loaded, bottom-pinned AI task checklist card**: Enabled `"alwaysLoad": true` on the local `gode` MCP config with only `mcp__gode__update_plan` eagerly loaded (keeping all other tools deferred), pinned the latest turn's checklist card above the composer, and removed the duplicate purple bottom progress bar.
+  - **One-click HTTP/SSE MCP OAuth login & error reporting**: Allocated a pure-Go background PTY on macOS/Linux for `RunMCPLoginCLI` and surfaced sanitized, ANSI-stripped CLI output on non-zero exit.
+  - **Modal dialog frame-rate optimization**: Replaced live `glass.Glass` backdrop blur on `wincDialog` with opaque `PopupBg`, skipped root pointer tracking while modals are open, and cached plugin virtual document Markdown outlines.
+
 ## v0.7.26 (2026-12-21)
 
 ### 中文
