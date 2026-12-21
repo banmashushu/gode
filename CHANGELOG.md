@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.7.24 (2026-12-21)
+
+### 中文
+
+- **修复 Claude CLI 下 `mcp__gode__update_plan` 被延迟加载导致任务卡片未触发的问题**：
+  - 在交互式 Claude 会话的临时 `--mcp-config` 中为本地 `gode` MCP 服务启用 `"alwaysLoad": true`，同时仅为 `update_plan` 标注 `_meta["anthropic/alwaysLoad"] = true`（并将 `update_plan` 加入内置保留工具名防插件覆盖），其余 40+ 个内置及插件 MCP 工具统一标注 `_meta["anthropic/alwaysLoad"] = false` 继续保持 `ToolSearch` 延迟加载，在不增加上下文负担的前提下确保首轮即完整暴露 `mcp__gode__update_plan` schema。
+  - 将 `update_plan` 工具描述与 Claude 指令对齐 Claude Desktop 的并行首调约定——要求模型在改文件或执行多步工具/命令时与首个工具并行发送 `update_plan`（零额外轮次），推进步骤时同步并行发送 `{"advance": true}`。
+- **修复普通 HTTP/SSE 外部 MCP 一键登录报 `exit status 1` 及吞掉真实报错的问题**：
+  - 在 macOS / Linux 下为 `RunMCPLoginCLI` 分配纯 Go 后台伪终端（PTY，无需 CGo，并在上下文取消时干净回收进程组与主设备，失败时自动降级管道），满足 Claude CLI 对 HTTP/SSE MCP 服务 `claude mcp login <name>` 的交互式 TTY 校验，点击「登录」即可直接拉起浏览器完成 OAuth 并自动热重连。
+  - 修复 `CompleteMCPAuthWithOutput` 在登录命令非 0 退出时丢弃 `cliOutput` 的问题，统一清洗 ANSI 转义与回车并脱敏凭据后展示真实失败原因，不再仅显示 `exit status 1`。
+
+### English
+
+- **Fix `mcp__gode__update_plan` being deferred behind Claude CLI's `ToolSearch`**:
+  - Enabled `"alwaysLoad": true` on the local `gode` MCP server entry for interactive Claude turns while opting in only `update_plan` (`_meta["anthropic/alwaysLoad"] = true`, also reserved against plugin shadowing) and marking all other 40+ built-in and plugin MCP tools with `_meta["anthropic/alwaysLoad"] = false` so `mcp__gode__update_plan` is eagerly loaded on Turn 1 with zero extra prompt bloat.
+  - Updated `update_plan`'s tool description and Claude instructions to match Claude Desktop's zero-extra-round-trip convention: emit `update_plan` in parallel with the very first tool call for multi-step/editing turns and send `{"advance": true}` alongside each next step.
+- **Fix one-click HTTP/SSE MCP login failing with `exit status 1` and hiding CLI errors**:
+  - Allocated a pure-Go background PTY (macOS & Linux, zero CGo, with clean process-group cancellation and pipe fallback) inside `RunMCPLoginCLI` so `claude mcp login <name>` passes Claude CLI's interactive TTY check for standard HTTP/SSE OAuth servers and opens the browser cleanly in one click.
+  - Updated `CompleteMCPAuthWithOutput` to surface sanitized, ANSI-stripped, secret-redacted `cliOutput` on non-zero exit instead of discarding it for a bare `exit status 1`.
+
 ## v0.7.23 (2026-12-19)
 
 ### 中文
