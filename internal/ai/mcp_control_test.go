@@ -5593,7 +5593,11 @@ func TestCompleteMCPAuthWithOutputSurfacesSanitizedCLIError(t *testing.T) {
 	mgr.mcpHomeDir = t.TempDir()
 	t.Cleanup(mgr.Close)
 
-	cb := &ClaudeCLIBackend{BinaryPath: "/bin/false"}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cb := &ClaudeCLIBackend{BinaryPath: exe}
 	mgr.RegisterBackend(cb)
 	sess := &Session{ID: "s-err-out", WorkspaceRoot: proj, BackendID: cb.ID(), BackendKind: BackendClaudeCLI, Mode: ModeAgent}
 	mgr.PutSession(sess)
