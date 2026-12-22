@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.9.0 (2026-12-22)
+
+### 中文
+
+- **多 Agent / 多项目并行编排工作台（Plan A 架构）**：
+  - 全新左侧 **并行任务（Agents）** 侧栏与 **中央审阅（Agent Review Tab）** 工作区，与文件树独立切换而不挤占右侧常驻 AI 对话；支持在同一窗口内并行管理多个跨项目 / Live 工作区 / 独立 Git Worktree 的 Agent 任务。
+  - 引入跨窗口轻量化 **`ai.Hub` 与 `TargetSpec` 三维状态模型**（执行态 × 可用态 × 合入/清理态），支持实时 FIFO Live 写锁调度、同仓文件改动重叠提醒、跨窗口待审批角标通知与只读预览访问控制，彻底杜绝跨窗口并发误写或跨任务误合入/误清理。
+  - 新增 **原生异步子代理委派（`DelegationService`）**：可在当前对话中一键派发不同模型或项目的并行子任务，并支持任务完成后将结果安全回传/合并回原会话继续协作，带持久化不可逆交付确认终态与父会话代次校验。
+- **端到端执行目标隔离与事务性安全加固**：
+  - **冻结准入作用域（`TurnGuard` & `ScopeBinding`）**：每个回合准入时冻结可见工作区根目录集合与路由代次（后端实例、模型、上下文代次、审批与模式策略），对读/写/聚合枚举/子代理/命令授权/Git 暂存及传输层统一执行写前与出队校验，彻底阻断晚挂载第三方项目越权访问、切后端/切模型残留发送与悬空 HTTP 重定向重放。
+  - **物理目录与文档来源绑定（`DocumentOrigin` & `fsMutMu`）**：所有打开的文档缓冲绑定物理根身份与打开代次，同路径换仓时自动驱逐重载干净文档并将脏缓冲隔离至恢复存储，防止旧缓存内容泄露或覆盖新仓库；新增文件创建/删除/重命名前置条件与 `os.SameFile` 校验，在弹出审批卡前即拦截缺失源或已占用目标，并防止审批等待期间被同名替换目标误删或误改名。
+  - **不可变 `GitStagePlan` 与 Reftable 监听防护**：`git_stage` 支持跨多仓统一规划、类型化 `index.lock` 重试、`DryRunStage` 后置重验与启动前纯内存无阻塞最终门禁；新增 `internal/gitidentity` 原生解析 Git `files` 与 `reftable` 布局并配合目录事件监听与进程组生命周期管理，防范验证期间切分支、换仓或残留子进程污染工作区。
+- **可逆草稿恢复与待重新确认交互升级**：
+  - 引入基于不可变来源键（`ReconfirmOriginKey`）与渲染期版本化句柄（`PendingReconfirmRef`）的 `ComposerDocument` 草稿恢复机制，支持跨窗口计划冲突连续刷新迁移、非活跃草稿独立解歧、原位恢复文本/附件不重复填充，并严格隔离删除重建后的旧草稿与过时按钮点击。
+
+### English
+
+- **Multi-Agent & Multi-Project Parallel Orchestration Workspace (Plan A)**:
+  - Introduced a dedicated **Agents** drawer and central **Agent Review Tab** alongside the file tree while keeping the right-hand AI chat continuously pinned, enabling concurrent orchestration of Live workspace and isolated Git Worktree agent tasks across multiple repositories.
+  - Added the cross-window **`ai.Hub` and 3-axis `TargetSpec` state model** (execution × availability × land/cleanup) with FIFO Live write-slot scheduling, overlapping-file warnings across tasks in the same repo, cross-window pending-approval badges, and read-only preview enforcement to prevent cross-window write races or accidental cross-task merge/cleanup.
+  - Added **native asynchronous subagent delegation (`DelegationService`)**, letting users spawn parallel worker agents on different models or projects and reliably deliver results back into the parent conversation with persistent irreversible delivery confirmation and parent-epoch validation.
+- **End-to-End Execution Target Isolation & Transactional Safeguards**:
+  - **Frozen Admission Scope (`TurnGuard` & `ScopeBinding`)**: Freezes admitted workspace roots and route epochs (backend instance, model, context epoch, mode/approval policy) at turn admission across read/write/aggregate/subagent/command/stage tools and HTTP/CLI/ACP transports, blocking late-attached root access, mid-flight backend/model bleed, and unsafe redirects.
+  - **Physical Root & Document Origin Binding (`DocumentOrigin` & `fsMutMu`)**: Binds open editor buffers to their physical root identity and open generation—reloading clean buffers and quarantining dirty buffers on same-path repo swaps so stale content never leaks or overwrites a replacement repo. Enforces pre-approval existence and `os.SameFile` preconditions (`CreateFileVerified`, `DeletePathVerified`, `RenamePathVerified`) across direct tools, isolated worktrees, and MCP server calls.
+  - **Immutable `GitStagePlan` & Reftable Drift Guards**: Upgraded multi-repo `git_stage` with split command construction, post-`DryRunStage` re-verification, non-blocking pre-launch finalization, typed `index.lock` retry gating across all repos before first mutation, server-side handle ownership/TTL/IPC epoch checks, native Git `files`/`reftable` parsing (`internal/gitidentity`), directory-event drift watches, and process-group cleanup.
+- **Reversible Composer Recovery & Pending Re-Confirmation**:
+  - Unified `ComposerDocument` recovery around immutable `ReconfirmOriginKey` identities and render-bound `PendingReconfirmRef` tokens, supporting continuous cross-window refresh migration, true inactive-draft resolution without text duplication, atomic CAS removal rejecting stale clicks, and strict isolation across delete-and-recreate boundaries.
+
+
 ## v0.7.32 (2026-12-22)
 
 ### 中文
@@ -17,7 +46,6 @@
   - Updated Gode's native `drawTabs` renderer to style closable tabs as bordered pills with an inline borderless `×` close button inside each pill (hover-highlighted and isolated from tab selection) at a uniform `32px` height aligned with sibling buttons and badges.
 - **AI checklist & cross-platform test fixes**:
   - Finalize checklists before AI replies, support cross-turn plan updates, fix plan tool labeling, and normalize Windows `canonicalSchedulePath` test expectations.
-
 
 ## v0.7.31 (2026-12-22)
 
