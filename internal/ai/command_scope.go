@@ -25,6 +25,9 @@ type CommandGrant struct {
 	Kind, Command                            string
 	Files                                    []string
 	backend, root, gitDir, scope             string
+	launchIdentity                           os.FileInfo // physical launch directory identity
+	dirIdentity                              os.FileInfo // physical target directory identity
+	rootIdentity                             os.FileInfo // physical workspace root directory identity
 	gitIdentity                              os.FileInfo // a newly cloned repository can reuse the path and branch
 }
 
@@ -36,13 +39,26 @@ const (
 
 func (g CommandGrant) IsGitWrite() bool { return g.Kind == GrantGitAdd || g.Kind == GrantGitCommit }
 
+func sameCommandFileInfo(a, b os.FileInfo) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return os.SameFile(a, b)
+}
+
 func (g CommandGrant) clone() CommandGrant { g.Files = slices.Clone(g.Files); return g }
 func (g CommandGrant) same(other CommandGrant) bool {
 	return g.argv == other.argv && g.backend == other.backend && g.Provider == other.Provider && g.Tool == other.Tool &&
 		g.root == other.root && g.scope == other.scope && g.Project == other.Project &&
 		g.Directory == other.Directory && g.TargetDir == other.TargetDir &&
+		sameCommandFileInfo(g.launchIdentity, other.launchIdentity) &&
+		sameCommandFileInfo(g.dirIdentity, other.dirIdentity) &&
+		sameCommandFileInfo(g.rootIdentity, other.rootIdentity) &&
 		g.Repository == other.Repository && g.gitDir == other.gitDir && g.Branch == other.Branch &&
-		(g.gitDir == "" || os.SameFile(g.gitIdentity, other.gitIdentity)) &&
+		(g.gitDir == "" || sameCommandFileInfo(g.gitIdentity, other.gitIdentity)) &&
 		g.Kind == other.Kind && g.Command == other.Command && slices.Equal(g.Files, other.Files)
 }
 
@@ -299,12 +315,26 @@ func verifiedCommandGrant(ctx context.Context, p PendingApproval) *CommandGrant 
 	if err != nil || launch != c.launchPath {
 		return nil
 	}
+	launchInfo, err := os.Stat(launch)
+	if err != nil || !launchInfo.IsDir() {
+		return nil
+	}
 	dir, err := filepath.EvalSymlinks(c.TargetDir)
 	if err != nil || !localTo(c.workspaceRoot, dir) {
 		return nil
 	}
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+	dirInfo, err := os.Stat(dir)
+	if err != nil || !dirInfo.IsDir() {
 		return nil
+	}
+	rootInfo, err := os.Stat(c.workspaceRoot)
+	if err != nil || !rootInfo.IsDir() {
+		return nil
+	}
+	for _, tr := range p.TargetRoots {
+		if (*engine.Engine)(nil).VerifyRootIdentity(tr) != nil {
+			return nil
+		}
 	}
 	if len(words) > 2 && words[0] == "git" && words[1] == "-C" {
 		if target := gitCwd(c.Directory, words); target == "" || target != c.TargetDir {
@@ -313,7 +343,8 @@ func verifiedCommandGrant(ctx context.Context, p PendingApproval) *CommandGrant 
 		words = append([]string{"git"}, words[3:]...)
 	}
 	g := CommandGrant{argv: len(c.args) > 0, Provider: p.Provider, Tool: p.ToolName, backend: p.backendID, root: c.workspaceRoot, scope: c.ScopeRoot,
-		Project: c.Project, Directory: launch, TargetDir: dir, Kind: GrantExact, Command: c.Text}
+		Project: c.Project, Directory: launch, TargetDir: dir, Kind: GrantExact, Command: c.Text,
+		launchIdentity: launchInfo, dirIdentity: dirInfo, rootIdentity: rootInfo}
 	isGit := len(words) >= 2 && words[0] == "git"
 	if isGit && len(p.directWords) > 0 {
 		g.Tool = "Gode Git"
@@ -370,47 +401,236 @@ func verifiedCommandGrant(ctx context.Context, p PendingApproval) *CommandGrant 
 	return &g
 }
 
+// bindCommandTargetRoots captures the physical RootIdentity for every target
+// directory associated with a command approval card (including Command.TargetDir,
+// Command.Directory, Command.workspaceRoot, and explicit dirs), merges them into
+// p.TargetRoots, and attaches/composes a live physical verifier on p.VerifyTargets.
+func bindCommandTargetRoots(e *engine.Engine, p *PendingApproval, dirs ...string) {
+	bindCommandTargetRootsWithGuard(e, nil, p, dirs...)
+}
+
+func bindCommandTargetRootsWithGuard(e *engine.Engine, guard *TurnGuard, p *PendingApproval, dirs ...string) {
+	if p == nil {
+		return
+	}
+	seenCanon := make(map[string]bool, len(p.TargetRoots)+len(dirs)+2)
+	merged := make([]engine.RootIdentity, 0, len(p.TargetRoots)+len(dirs)+2)
+	addRootID := func(id engine.RootIdentity, err error) {
+		if err != nil || !id.Active || id.CanonDir == "" {
+			return
+		}
+		if seenCanon[id.CanonDir] {
+			return
+		}
+		seenCanon[id.CanonDir] = true
+		merged = append(merged, id)
+	}
+	for _, existing := range p.TargetRoots {
+		addRootID(existing, nil)
+	}
+
+	type cmdDirCheck struct {
+		rawDir   string
+		canonDir string
+		info     os.FileInfo
+		root     engine.RootIdentity
+	}
+	var dirChecks []cmdDirCheck
+	seenChecks := make(map[string]bool)
+
+	addDir := func(d string) {
+		if isEmptyFSPath(d) {
+			return
+		}
+		var id engine.RootIdentity
+		var err error
+		if e != nil {
+			id, err = e.CaptureRootIdentityForPath(d)
+			if err != nil {
+				id, err = e.CaptureRootIdentity(d)
+			}
+		} else {
+			id, err = (*engine.Engine)(nil).CaptureRootIdentity(d)
+		}
+		if err != nil || !id.Active {
+			return
+		}
+		addRootID(id, nil)
+		if !seenChecks[d] {
+			seenChecks[d] = true
+			if resolved, rErr := filepath.EvalSymlinks(d); rErr == nil {
+				resolved = filepath.Clean(resolved)
+				if info, sErr := os.Stat(resolved); sErr == nil && info.IsDir() {
+					dirChecks = append(dirChecks, cmdDirCheck{
+						rawDir:   d,
+						canonDir: resolved,
+						info:     info,
+						root:     id,
+					})
+				}
+			}
+		}
+	}
+
+	for _, d := range dirs {
+		addDir(d)
+	}
+	if p.Command != nil {
+		addDir(p.Command.TargetDir)
+		addDir(p.Command.Directory)
+		if p.Command.workspaceRoot != "" {
+			addDir(p.Command.workspaceRoot)
+		}
+	}
+	if len(merged) == 0 {
+		return
+	}
+	p.TargetRoots = merged
+	boundRoots := slices.Clone(merged)
+	prevVerify := p.VerifyTargets
+	p.VerifyTargets = func(vctx context.Context) bool {
+		if vctx != nil && vctx.Err() != nil {
+			return false
+		}
+		if prevVerify != nil && !prevVerify(vctx) {
+			return false
+		}
+		for _, r := range boundRoots {
+			if guard != nil {
+				if err := guard.AuthorizeTargetRoot(e, r, true); err != nil {
+					return false
+				}
+			} else if err := e.VerifyRootIdentity(r); err != nil {
+				return false
+			}
+		}
+		for _, dc := range dirChecks {
+			curResolved, err := filepath.EvalSymlinks(dc.rawDir)
+			if err != nil || filepath.Clean(curResolved) != dc.canonDir {
+				return false
+			}
+			curInfo, err := os.Stat(curResolved)
+			if err != nil || !curInfo.IsDir() || !os.SameFile(dc.info, curInfo) {
+				return false
+			}
+			if dc.canonDir != dc.root.CanonDir {
+				if err := e.VerifyPathInRootIdentity(dc.rawDir, dc.root); err != nil {
+					return false
+				}
+			}
+		}
+		return true
+	}
+}
+
+func commandRootAuthorizedForGuard(e *engine.Engine, guard *TurnGuard, dir string) bool {
+	if guard == nil || !guard.ScopeBinding().Captured || e == nil || isEmptyFSPath(dir) {
+		return true
+	}
+	id, err := e.CaptureRootIdentityForPath(dir)
+	if err != nil {
+		id, err = e.CaptureRootIdentity(dir)
+		if err != nil {
+			return false
+		}
+	}
+	return guard.AuthorizeTargetRoot(e, id, true) == nil
+}
+
+// scopeDirectGitStagePlan derives optional single-repo CommandGrant scope
+// directly from an immutable GitStagePlan (never re-parsing raw path strings).
+// Multi-repo plans, whole-repo staging, deleted entries, and paths traversing
+// in-repo symlinks remain plan-bound one-shot approvals (p.Grant == nil).
+func (r TurnRequest) scopeDirectGitStagePlan(e *engine.Engine, p *PendingApproval, plan *engine.GitStagePlan) {
+	if e == nil || p == nil || plan == nil {
+		return
+	}
+	for _, rp := range plan.Repos() {
+		if !commandRootAuthorizedForGuard(e, r.guard, rp.RootDir) {
+			return
+		}
+		bindCommandTargetRootsWithGuard(e, r.guard, p, rp.RootDir)
+	}
+	_, rootDir, _, files, ok := plan.SingleRepoLiteralFiles()
+	if !ok || len(files) == 0 {
+		return
+	}
+	if !commandRootAuthorizedForGuard(e, r.guard, rootDir) {
+		return
+	}
+	words := append([]string{"git", "add", "--"}, files...)
+	input, _ := json.Marshal(map[string]string{"cwd": rootDir, "command": p.ToolName + " " + p.InputJSON})
+	p.Command = r.commandContext(string(input))
+	p.directWords = words
+	p.Provider = "Gode"
+	p.backendID = r.approvalBackendID
+	p.canRemember = r.schedulePermission == "" && !r.DisableTools && r.Mode != ModeAsk && r.Mode != ModePlan && r.Approval != ApprovalReadOnly
+	bindCommandTargetRootsWithGuard(e, r.guard, p, rootDir)
+}
+
 // Match structured in-process tools against the same scopes as shell
 // requests. Keep the original tool name and JSON visible. Only a verified
 // single repository is eligible, and a Gode tool never matches a shell rule.
 func (r TurnRequest) scopeDirectCommand(e *engine.Engine, p *PendingApproval, raw map[string]any) {
+	if p == nil {
+		return
+	}
 	root, _ := raw["root"].(string)
 	var dir string
+	var extraDirs []string
 	var words []string
 	switch p.ToolName {
 	case "git_stage":
-		paths, ok := raw["paths"].([]any)
-		if !ok || len(paths) == 0 {
+		if e == nil {
 			return
 		}
-		words = []string{"git", "add", "--"}
-		for _, v := range paths {
-			path, ok := v.(string)
-			if !ok {
-				return
-			}
-			target, rel, err := e.ResolveGitTarget(root, path)
-			if err != nil || rel == "" || dir != "" && target.Dir != dir {
-				return
-			}
-			dir = target.Dir
-			words = append(words, rel)
-		}
-	case "git_commit":
-		target, err := e.ResolveWorkspaceRoot(root)
+		strPaths, stageRoot, err := parseStrictGitStageArgs(raw)
 		if err != nil {
+			return
+		}
+		if r.guard != nil {
+			if err := authorizeGitStageInputs(e, r.guard, stageRoot, strPaths); err != nil {
+				return
+			}
+		}
+		plan, err := e.PrepareGitStage(context.Background(), stageRoot, strPaths)
+		if err != nil {
+			return
+		}
+		r.scopeDirectGitStagePlan(e, p, plan)
+		return
+	case "git_commit":
+		if e == nil {
+			return
+		}
+		target, err := e.ResolveWorkspaceRoot(root)
+		if err != nil || !commandRootAuthorizedForGuard(e, r.guard, target.Dir) {
 			return
 		}
 		dir = target.Dir
 		msg, _ := raw["message"].(string)
 		words = []string{"git", "commit", "-m", msg}
 	case "go_test_run", "go_build", "go_vet":
+		if e == nil {
+			return
+		}
 		pkg, _ := raw["package"].(string)
 		target, pkg, err := e.ResolveRootAndPackage(root, pkg)
-		if err != nil {
+		if err != nil || !commandRootAuthorizedForGuard(e, r.guard, target.Dir) {
 			return
 		}
 		dir = target.Dir
+		if sub := splitGoPkgTargetSubdir(pkg); sub != "" {
+			cand := filepath.Join(target.Dir, sub)
+			if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
+				if r.guard != nil {
+					if _, gErr := r.guard.AuthorizePath(e, cand, false, true); gErr != nil {
+						return
+					}
+				}
+				extraDirs = append(extraDirs, cand)
+			}
+		}
 		if pkg == "" {
 			pkg = "./..."
 		}
@@ -420,7 +640,46 @@ func (r TurnRequest) scopeDirectCommand(e *engine.Engine, p *PendingApproval, ra
 		}
 		// The exact key includes every option in the original JSON below.
 		words = []string{"go", kind, pkg}
+	case "go_profile":
+		if e != nil {
+			pkg, _ := raw["package"].(string)
+			if target, localPkg, err := e.ResolveRootAndPackage(root, pkg); err == nil && commandRootAuthorizedForGuard(e, r.guard, target.Dir) {
+				dirs := []string{target.Dir}
+				if sub := splitGoPkgTargetSubdir(localPkg); sub != "" {
+					cand := filepath.Join(target.Dir, sub)
+					if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
+						dirs = append(dirs, cand)
+					}
+				}
+				bindCommandTargetRootsWithGuard(e, r.guard, p, dirs...)
+			}
+		}
+		return
+	case "debug_launch":
+		if e != nil {
+			prog, _ := raw["program"].(string)
+			if target, localProg, err := e.ResolveRootAndPackage(root, prog); err == nil && commandRootAuthorizedForGuard(e, r.guard, target.Dir) {
+				dirs := []string{target.Dir}
+				if sub := splitGoPkgTargetSubdir(localProg); sub != "" {
+					cand := filepath.Join(target.Dir, sub)
+					if info, statErr := os.Stat(cand); statErr == nil && info.IsDir() {
+						dirs = append(dirs, cand)
+					}
+				}
+				bindCommandTargetRootsWithGuard(e, r.guard, p, dirs...)
+			} else if target, err := e.ResolveWorkspaceRoot(root); err == nil && commandRootAuthorizedForGuard(e, r.guard, target.Dir) {
+				bindCommandTargetRootsWithGuard(e, r.guard, p, target.Dir)
+			}
+		}
+		return
 	default:
+		if p.Command != nil {
+			bindCommandTargetRootsWithGuard(e, r.guard, p)
+		} else if isCommandTool(p.ToolName, "") && strings.TrimSpace(p.InputJSON) != "" {
+			if cmd := r.commandContext(p.InputJSON); cmd != nil {
+				bindCommandTargetRootsWithGuard(e, r.guard, p, cmd.TargetDir, cmd.Directory, cmd.workspaceRoot)
+			}
+		}
 		return
 	}
 	input, _ := json.Marshal(map[string]string{"cwd": dir, "command": p.ToolName + " " + p.InputJSON})
@@ -429,4 +688,5 @@ func (r TurnRequest) scopeDirectCommand(e *engine.Engine, p *PendingApproval, ra
 	p.Provider = "Gode"
 	p.backendID = r.approvalBackendID
 	p.canRemember = r.schedulePermission == "" && !r.DisableTools && r.Mode != ModeAsk && r.Mode != ModePlan && r.Approval != ApprovalReadOnly
+	bindCommandTargetRootsWithGuard(e, r.guard, p, append([]string{dir}, extraDirs...)...)
 }

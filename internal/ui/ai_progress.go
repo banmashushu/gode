@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -43,11 +42,15 @@ func visibleProgressBlocks(blocks []ai.ContentBlock, hideChecklist, hidePlanTool
 	for i, b := range blocks {
 		if t := b.Tool; t != nil && !t.IsError {
 			skip := false
-			switch strings.ToLower(t.Name) {
-			case "taskcreate", "taskupdate", "tasklist", "taskget", "todowrite", "update_plan", "update_steps":
+			if ai.IsPlanToolName(t.Name) {
 				skip = hideChecklist
-			case "enterplanmode", "exitplanmode":
-				skip = hidePlanTools
+			} else {
+				switch strings.ToLower(t.Name) {
+				case "taskcreate", "taskupdate", "tasklist", "taskget":
+					skip = hideChecklist
+				case "enterplanmode", "exitplanmode":
+					skip = hidePlanTools
+				}
 			}
 			if skip {
 				if out == nil {
@@ -67,29 +70,6 @@ func visibleProgressBlocks(blocks []ai.ContentBlock, hideChecklist, hidePlanTool
 	return blocks
 }
 
-func agentProgressBar(c *ui.Context, p theme.Palette, done, total int, fillColor ui.Color) {
-	if total <= 0 {
-		return
-	}
-	ratio := float32(done) / float32(total)
-	if ratio < 0 {
-		ratio = 0
-	}
-	if ratio > 1 {
-		ratio = 1
-	}
-	ui.Box(c).FillWidth().Height(2.5).Draw(func(pt *ui.Painter, r ui.Rect) {
-		pt.Fill(r, p.Border.Alpha(0.55), 1.25)
-		if ratio > 0 {
-			w := r.W * ratio
-			if w < 4 {
-				w = min(4, r.W)
-			}
-			pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}, fillColor, 1.25)
-		}
-	})
-}
-
 func (a *App) progressIcon(c *ui.Context, p theme.Palette, status string, live bool) {
 	if !live && status == "in_progress" {
 		status = "interrupted"
@@ -97,18 +77,18 @@ func (a *App) progressIcon(c *ui.Context, p theme.Palette, status string, live b
 	ui.Box(c).Width(16).Height(16).Center().Shrink(0).Children(func() {
 		switch status {
 		case "in_progress":
-			loading.Ring(c, loading.Options{Size: 14, Color: p.Text}).Label(a.tr("进行中", "In progress"))
+			loading.Ring(c, loading.Options{Size: 14, Color: p.Text.Alpha(.8)}).Label(a.tr("进行中", "In progress"))
 		case "done":
-			ui.Box(c).Size(14, 14).Center().Radius(7).Background(p.TextMuted).Children(func() {
-				theme.DrawIcon(c, theme.IconCheck, 10.5, p.CardBg)
+			ui.Box(c).Size(14, 14).Center().Radius(7).Background(p.TextMuted.Alpha(.85)).Children(func() {
+				theme.DrawIcon(c, theme.IconCheck, 10, p.CardBg)
 			})
 		case "failed":
-			theme.DrawIcon(c, theme.IconErrorCircle, 13, p.Error)
+			theme.DrawIcon(c, theme.IconErrorCircle, 14, p.Error)
 		case "cancelled", "interrupted":
-			theme.DrawIcon(c, theme.IconStop, 12, p.TextDim)
+			theme.DrawIcon(c, theme.IconStop, 12.5, p.TextDim)
 		default:
-			ui.Box(c).Width(12).Height(12).Draw(func(pt *ui.Painter, r ui.Rect) {
-				pt.StrokeDashed(r, p.TextMuted.Alpha(.85), 6, 1.25)
+			ui.Box(c).Width(13.5).Height(13.5).Draw(func(pt *ui.Painter, r ui.Rect) {
+				pt.StrokeDashed(r, p.TextMuted.Alpha(.78), 6.75, 1.3)
 			})
 		}
 	})
@@ -135,32 +115,70 @@ func (a *App) progressStatus(status string, live bool) string {
 }
 
 // The checklist hides raw plan updates, but the provider may have supplied
-// a short explanation of the steps in its latest update.
+// a short overview (`intro` or `explanation`) in an update call.
 func planIntroduction(blocks []ai.ContentBlock) string {
 	for i := len(blocks) - 1; i >= 0; i-- {
 		t := blocks[i].Tool
 		if t == nil || t.IsError || !ai.IsPlanToolName(t.Name) {
 			continue
 		}
-		var input struct {
-			Explanation string `json:"explanation"`
+		if intro := ai.ParsePlanIntroFromJSON([]byte(t.InputJSON)); intro != "" {
+			return intro
 		}
-		if json.Unmarshal([]byte(t.InputJSON), &input) == nil {
-			return strings.TrimSpace(input.Explanation)
-		}
-		break
 	}
 	return ""
 }
 
+// pinnedProgressMessage returns the latest assistant turn's progress card
+// message (when it has plan steps or subagents) so the sidebar can pin it
+// cleanly at the bottom above the composer like Claude Desktop.
+func pinnedProgressMessage(sess ai.Session, running bool) (ai.Message, int, bool) {
+	if n := len(sess.Messages); n > 0 && sess.Messages[n-1].Role == "assistant" {
+		msg := sess.Messages[n-1]
+		if len(msg.PlanSteps) == 0 && len(sess.PlanSteps) > 0 {
+			msg.PlanSteps = sess.PlanSteps
+			if msg.PlanIntro == "" {
+				msg.PlanIntro = sess.PlanIntro
+			}
+		}
+		if len(msg.PlanSteps) > 0 || len(msg.Subagents) > 0 {
+			return msg, n - 1, true
+		}
+		return ai.Message{}, -1, false
+	}
+	if running && len(sess.PlanSteps) > 0 {
+		return ai.Message{
+			ID:        sess.ID + "-live-plan",
+			Role:      "assistant",
+			PlanSteps: sess.PlanSteps,
+			PlanIntro: sess.PlanIntro,
+		}, -1, true
+	}
+	return ai.Message{}, -1, false
+}
+
+// aiPinnedProgressCard renders the active/latest turn's checklist card pinned
+// at the bottom above the composer (outside the transcript scroll area) so long
+// outputs and tool calls never scroll the checklist out of view.
+func (a *App) aiPinnedProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, live bool) {
+	ui.Box(c.Key("ai-pinned-plan-dock")).FillWidth().Padding(6, 12, 4, 12).
+		BorderWidth(1, 0, 0, 0).BorderColor(p.Border.Alpha(0.55)).Children(func() {
+		a.agentProgressCardOpts(c, p, msg, live, true)
+	})
+}
+
 func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, live bool) {
+	a.agentProgressCardOpts(c, p, msg, live, false)
+}
+
+func (a *App) agentProgressCardOpts(c *ui.Context, p theme.Palette, msg ai.Message, live, pinned bool) {
 	key := msg.ID
 	if a.ai.progressExpanded == nil {
 		a.ai.progressExpanded = make(map[string]bool)
 	}
 	expanded, custom := a.ai.progressExpanded[key]
 	if !custom {
-		expanded = live
+		expanded = true
 	}
 	steps := msg.PlanSteps
 	done := 0
@@ -222,22 +240,40 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 	if issue != "" {
 		labelColor = p.Warning
 	}
-	stepSize := max(float32(10.5), a.aiChatFontSize()-0.5)
-	ui.Column(c.Key("agent-progress-" + key)).FillWidth().Gap(8).Padding(12).
-		BorderWidth(1).BorderColor(p.Border).Radius(12).Children(func() {
-		intro := ""
-		if expanded && len(steps) > 0 {
+	intro := ""
+	if len(steps) > 0 {
+		intro = strings.TrimSpace(msg.PlanIntro)
+		if intro == "" {
 			intro = planIntroduction(msg.Blocks)
 		}
-		h := ui.Row(c.Key("toggle")).MinHeight(20).FillWidth().Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+	}
+	introSize := a.aiChatFontSize()
+	stepSize := max(float32(11), a.aiChatFontSize()-0.5)
+	padV, padH := float32(13), float32(15)
+	cardGap := float32(10)
+	if pinned {
+		padV, padH = 11, 14
+		cardGap = 8
+	}
+	ui.Column(c.Key("agent-progress-"+key)).FillWidth().Gap(cardGap).Padding(padV, padH).
+		Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Radius(12).Children(func() {
+		headerAlign := ui.Center
+		if expanded && intro != "" {
+			headerAlign = ui.Start
+		}
+		h := ui.Row(c.Key("toggle")).MinHeight(20).FillWidth().Gap(8).AlignItems(headerAlign).Cursor(ui.CursorPointer).
 			Role(ui.RoleButton).Label(label).Expanded(expanded).Focusable().Unselectable()
 		h.Children(func() {
-			if intro != "" {
-				ui.Text(c, intro).FontSize(stepSize).TextColor(p.Text).Grow(1).MinWidth(0).LineHeight(1.5).Wrap()
+			if expanded && intro != "" {
+				ui.Text(c, intro).FontSize(introSize).TextColor(p.Text).Grow(1).MinWidth(0).LineHeight(1.5).Wrap()
 			} else {
 				ui.Text(c, label).FontSize(stepSize).TextColor(labelColor).SingleLine().Shrink(0)
-				if !expanded && current != "" {
-					ui.Text(c, current).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(current)
+				collapsedPreview := current
+				if collapsedPreview == "" {
+					collapsedPreview = intro
+				}
+				if !expanded && collapsedPreview != "" {
+					ui.Text(c, collapsedPreview).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(collapsedPreview)
 				} else {
 					ui.Box(c).Grow(1)
 				}
@@ -246,37 +282,66 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 				theme.DrawIcon(c, theme.IconSubagent, 12, p.TextMuted)
 				ui.Textf(c, a.tr("%d 个子代理", "%d agents"), len(msg.Subagents)).FontSize(10.5).TextColor(p.TextMuted).MinWidth(0).SingleLine().Ellipsis("…")
 			}
-			activityChevron(c, p, expanded)
+			if expanded && intro != "" {
+				ui.Box(c).Padding(4, 0, 0, 0).Shrink(0).Children(func() {
+					activityChevron(c, p, expanded)
+				})
+			} else {
+				activityChevron(c, p, expanded)
+			}
 		})
 		if h.Clicked() {
 			a.ai.progressExpanded[key] = !expanded
-			a.pauseAIStreamAutoScroll()
-			h.ScrollIntoView()
+			if !pinned {
+				a.pauseAIStreamAutoScroll()
+				h.ScrollIntoView()
+			}
 		}
 		if !expanded {
 			return
 		}
-		for i, s := range steps {
-			ui.Row(c.Key(fmt.Sprintf("step-%d", i))).FillWidth().Gap(8).AlignItems(ui.Center).Unselectable().Children(func() {
-				a.progressIcon(c, p, s.Status, live)
-				col := p.TextMuted
-				if s.Status == "in_progress" && live {
-					col = p.Text
-				} else if s.Status == "failed" {
-					col = p.Error
+		renderBody := func() {
+			if len(steps) > 0 {
+				topPad := float32(0)
+				if intro != "" {
+					topPad = 2
 				}
-				label := a.progressStatus(s.Status, live)
-				ui.Text(c, s.Title).Grow(1).MinWidth(0).FontSize(stepSize).LineHeight(1.45).TextColor(col).Wrap().Tooltip(label)
-				if s.Status == "failed" || s.Status == "cancelled" || s.Status == "interrupted" || s.Status == "in_progress" && !live {
-					ui.Text(c, label).FontSize(10.5).TextColor(col).SingleLine().Shrink(0)
-				}
+				ui.Column(c.Key("steps")).FillWidth().Padding(topPad, 0, 0, 0).Gap(8).Children(func() {
+					for i, s := range steps {
+						ui.Row(c.Key(fmt.Sprintf("step-%d", i))).FillWidth().Gap(9).AlignItems(ui.Start).Unselectable().Children(func() {
+							ui.Box(c).Padding(2, 0, 0, 0).Shrink(0).Children(func() {
+								a.progressIcon(c, p, s.Status, live)
+							})
+							col := p.TextMuted
+							if s.Status == "in_progress" && live {
+								col = p.Text
+							} else if s.Status == "failed" {
+								col = p.Error
+							}
+							statusLabel := a.progressStatus(s.Status, live)
+							ui.Text(c, s.Title).Grow(1).MinWidth(0).FontSize(stepSize).LineHeight(1.45).TextColor(col).Wrap().Tooltip(statusLabel)
+							if s.Status == "failed" || s.Status == "cancelled" || s.Status == "interrupted" || s.Status == "in_progress" && !live {
+								ui.Text(c, statusLabel).FontSize(10.5).TextColor(col).SingleLine().Shrink(0)
+							}
+						})
+					}
+				})
+			}
+			if len(steps) > 0 && len(msg.Subagents) > 0 {
+				ui.Box(c).Height(1).FillWidth().Background(p.Border)
+			}
+			for _, r := range msg.Subagents {
+				a.subagentRow(c, p, key, r, live)
+			}
+		}
+		if pinned {
+			_, vh := a.viewportSize(c)
+			maxH := min(float32(220), max(float32(96), vh*0.28))
+			ui.Scroll(c.Key("pinned-body-" + key)).FillWidth().MaxHeight(maxH).Children(func() {
+				ui.Column(c).FillWidth().Gap(cardGap).Children(renderBody)
 			})
-		}
-		if len(steps) > 0 && len(msg.Subagents) > 0 {
-			ui.Box(c).Height(1).FillWidth().Background(p.Border)
-		}
-		for _, r := range msg.Subagents {
-			a.subagentRow(c, p, key, r, live)
+		} else {
+			renderBody()
 		}
 	})
 }
@@ -339,86 +404,4 @@ func (a *App) subagentRow(c *ui.Context, p theme.Palette, key string, r ai.Subag
 			ui.Text(c, detail).FontSize(fontSize).TextColor(p.TextMuted).Wrap()
 		})
 	}
-}
-
-// aiStickyLivePlanBar renders a compact Claude-Code-style pinned task progress
-// strip above the composer while a turn is actively running with PlanSteps, so
-// multi-step progress remains visible even when long output scrolls past.
-func (a *App) aiStickyLivePlanBar(c *ui.Context, p theme.Palette, steps []ai.PlanStep) {
-	if len(steps) == 0 {
-		return
-	}
-	done := 0
-	current := ""
-	for _, s := range steps {
-		if s.Status == "done" {
-			done++
-		}
-		if s.Status == "in_progress" && current == "" {
-			current = s.Title
-		}
-	}
-	if current == "" {
-		for _, s := range steps {
-			if s.Status != "done" {
-				current = s.Title
-				break
-			}
-		}
-	}
-	if current == "" {
-		current = a.tr("已完成", "Completed")
-	}
-	total := len(steps)
-	barColor := p.AIViolet
-	if done == total {
-		barColor = p.Success
-	}
-	summaryLabel := fmt.Sprintf(a.tr("任务进度 %d/%d", "Tasks %d/%d"), done, total)
-
-	ui.Column(c.Key("ai-sticky-live-plan")).FillWidth().Background(p.GroupBg.Alpha(0.82)).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Unselectable().Children(func() {
-		hdr := ui.Row(c.Key("toggle")).FillWidth().Height(26).Padding(0, 10).Gap(6).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(summaryLabel)
-		if hdr.Hovered() {
-			hdr.Background(p.Hover.Alpha(0.55))
-		}
-		hdr.Children(func() {
-			if done < total {
-				loading.Arc(c, loading.Options{Size: 11, Color: p.AIViolet})
-			} else {
-				theme.DrawIcon(c, theme.IconCheck, 11, p.Success)
-			}
-			ui.Text(c, summaryLabel).FontSize(10.5).Bold().TextColor(barColor).SingleLine().Shrink(0)
-			ui.Text(c, current).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(current)
-			chev := theme.IconChevR
-			if a.ai.stickyPlanExpanded {
-				chev = theme.IconChevD
-			}
-			theme.DrawIcon(c, chev, 9.5, p.TextMuted)
-		})
-		if hdr.Clicked() {
-			a.ai.stickyPlanExpanded = !a.ai.stickyPlanExpanded
-		}
-		ui.Box(c).FillWidth().Padding(0, 10, 4, 10).Children(func() {
-			agentProgressBar(c, p, done, total, barColor)
-		})
-		if a.ai.stickyPlanExpanded {
-			stepSize := max(float32(10.5), a.aiChatFontSize()-1)
-			ui.Column(c.Key("drawer")).FillWidth().Padding(2, 10, 7, 10).Gap(4).Children(func() {
-				for i, s := range steps {
-					ui.Row(c.Key(fmt.Sprintf("sticky-step-%d", i))).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						a.progressIcon(c, p, s.Status, true)
-						col := p.TextMuted
-						if s.Status == "in_progress" {
-							col = p.Text
-						} else if s.Status == "failed" {
-							col = p.Error
-						}
-						ui.Text(c, s.Title).Grow(1).MinWidth(0).FontSize(stepSize).TextColor(col).SingleLine().Ellipsis("…").Tooltip(s.Title)
-					})
-				}
-			})
-		}
-	})
 }

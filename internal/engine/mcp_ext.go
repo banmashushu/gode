@@ -6,19 +6,42 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"gode/internal/git"
+	"gode/internal/gotools"
 	"gode/internal/lsp"
 )
 
 // CreateWorkspaceFile creates a new file inside the workspace with optional initial content.
 func (e *Engine) CreateWorkspaceFile(ctx context.Context, relPath, content string) (string, error) {
+	dest, err := e.CaptureFileDestPrecondition(relPath)
+	if err != nil {
+		return "", err
+	}
+	return e.CreateWorkspaceFileVerified(ctx, relPath, content, dest)
+}
+
+// CreateWorkspaceFileVerified creates a new file with initial content in a
+// single exclusive write under Engine's file mutation guard after proving dest
+// still satisfies its captured workspace root and non-existence preconditions
+// (treating dangling symlinks as occupied).
+func (e *Engine) CreateWorkspaceFileVerified(ctx context.Context, relPath, content string, dest FileDestPrecondition) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	targetAbs, _, err := e.ensureWithinRoot(relPath)
 	if err != nil {
 		return "", err
+	}
+	if err := e.verifyFileDestPrecondition(targetAbs, dest, true); err != nil {
+		return "", err
+	}
+	if e.EditorFileOwned(targetAbs) {
+		return "", ErrEditorFileOwned
 	}
 	release, err := e.reserveSourceWrite(targetAbs)
 	if err != nil {
@@ -29,17 +52,11 @@ func (e *Engine) CreateWorkspaceFile(ctx context.Context, relPath, content strin
 	if err != nil {
 		return "", err
 	}
-	abs, err := e.CreateFile(relPath)
+	abs, err := e.CreateFileVerified(ctx, targetAbs, content, dest)
 	if err != nil {
 		return "", err
 	}
-	data := []byte(content)
-	if len(data) != 0 {
-		if err := os.WriteFile(abs, data, 0o644); err != nil {
-			return "", err
-		}
-	}
-	e.recordCheckpointSave(cp, abs, data)
+	e.recordCheckpointSave(cp, abs, []byte(content))
 	e.markTurnEdit(abs, cp)
 	e.notifyChange()
 	return e.VirtualRelPath(abs), nil
@@ -55,13 +72,62 @@ func (e *Engine) RenameWorkspacePath(ctx context.Context, oldRel, newRel string)
 	if err != nil {
 		return "", err
 	}
+	src, err := e.CaptureFileSourcePrecondition(oldAbs)
+	if err != nil {
+		return "", err
+	}
+	var dest FileDestPrecondition
+	if oldAbs == newAbs {
+		dest = FileDestPrecondition{
+			Root:         src.Root,
+			MustNotExist: false,
+		}
+	} else {
+		dest, err = e.CaptureFileDestPrecondition(newAbs)
+		if err != nil {
+			return "", err
+		}
+	}
+	return e.RenameWorkspacePathVerified(ctx, oldAbs, newAbs, src, dest)
+}
+
+// RenameWorkspacePathVerified renames a file or directory inside the workspace
+// under Engine's file mutation guard after proving src still matches the exact
+// pre-approved source entry via os.Lstat + os.SameFile (+ Readlink for symlinks)
+// and dest does not exist (treating dangling symlinks as occupied).
+func (e *Engine) RenameWorkspacePathVerified(ctx context.Context, oldRel, newRel string, src FileSourcePrecondition, dest FileDestPrecondition) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	oldAbs, _, err := e.ensureWithinRoot(oldRel)
+	if err != nil {
+		return "", err
+	}
+	newAbs, _, err := e.ensureWithinRoot(newRel)
+	if err != nil {
+		return "", err
+	}
+	if _, err := e.verifyFileSourcePrecondition(oldAbs, src); err != nil {
+		return "", err
+	}
+	if oldAbs != newAbs {
+		if err := e.verifyFileDestPrecondition(newAbs, dest, true); err != nil {
+			return "", err
+		}
+	} else {
+		if err := e.verifyFileDestPrecondition(newAbs, dest, false); err != nil {
+			return "", err
+		}
+	}
 	if e.EditorFileOwned(oldAbs) || e.EditorFileOwned(newAbs) {
 		return "", ErrEditorFileOwned
 	}
 	if _, err := e.captureAgentEdits(ctx, oldAbs, newAbs); err != nil {
 		return "", err
 	}
-	abs, err := e.RenamePath(oldRel, newRel)
+	abs, err := e.RenamePathVerified(ctx, oldAbs, newAbs, src, dest)
 	if err != nil {
 		return "", err
 	}
@@ -75,12 +141,31 @@ func (e *Engine) DeleteWorkspacePath(ctx context.Context, relPath string) error 
 	if err != nil {
 		return err
 	}
-	// os.RemoveAll succeeds on missing paths; never tell an MCP agent something was
-	// deleted when nothing was there.
-	if _, err := os.Lstat(abs); err != nil {
+	src, err := e.CaptureFileSourcePrecondition(abs)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("路径不存在: %s", rel)
+			return fmt.Errorf("路径不存在: %s (%w)", rel, err)
 		}
+		return err
+	}
+	return e.DeleteWorkspacePathVerified(ctx, abs, src)
+}
+
+// DeleteWorkspacePathVerified deletes a file or directory inside the workspace
+// under Engine's file mutation guard after proving src still matches the exact
+// pre-approved source entry via os.Lstat + os.SameFile (+ Readlink for symlinks),
+// without following leaf symlinks.
+func (e *Engine) DeleteWorkspacePathVerified(ctx context.Context, relPath string, src FileSourcePrecondition) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	abs, _, err := e.ensureWithinRoot(relPath)
+	if err != nil {
+		return err
+	}
+	if _, err := e.verifyFileSourcePrecondition(abs, src); err != nil {
 		return err
 	}
 	if e.EditorFileOwned(abs) {
@@ -89,7 +174,7 @@ func (e *Engine) DeleteWorkspacePath(ctx context.Context, relPath string) error 
 	if _, err := e.captureAgentEdits(ctx, abs); err != nil {
 		return err
 	}
-	if err := e.DeletePath(relPath); err != nil {
+	if err := e.DeletePathVerified(ctx, abs, src); err != nil {
 		return err
 	}
 	e.notifyChange()
@@ -166,40 +251,18 @@ func (e *Engine) GitBlame(ctx context.Context, relPath, root string) ([]git.Blam
 
 // GitStage stages one or more workspace file paths into their owning Git index
 // (automatically grouping across attached repositories when root is omitted).
+// When called directly without an existing pre-approved plan, it runs
+// PrepareGitStage + ExecuteGitStagePlan once so all validation, pre-flight
+// checks, and identity locks share the exact same pipeline.
 func (e *Engine) GitStage(ctx context.Context, paths []string, root string) error {
-	if len(paths) == 0 {
-		return errors.New("paths must not be empty")
+	if err := VerifyGitStagePreExec(ctx); err != nil {
+		return err
 	}
-	type batch struct {
-		dir   string
-		files []string
+	plan, err := e.PrepareGitStage(ctx, root, paths)
+	if err != nil {
+		return err
 	}
-	var order []string
-	byDir := make(map[string]*batch)
-	for _, p := range paths {
-		target, localRel, err := e.ResolveGitTarget(root, p)
-		if err != nil {
-			return err
-		}
-		if localRel == "" {
-			localRel = "."
-		}
-		key := filepath.Clean(target.Dir)
-		b, ok := byDir[key]
-		if !ok {
-			b = &batch{dir: key}
-			byDir[key] = b
-			order = append(order, key)
-		}
-		b.files = append(b.files, localRel)
-	}
-	for _, dir := range order {
-		if err := git.NewRepo(dir).Stage(ctx, byDir[dir].files...); err != nil {
-			return err
-		}
-	}
-	e.notifyChange()
-	return nil
+	return e.ExecuteGitStagePlan(ctx, plan)
 }
 
 // GitCommit commits staged changes in the selected workspace repository.
@@ -275,8 +338,16 @@ func (e *Engine) GitStashSave(ctx context.Context, message string, includeUntrac
 }
 
 // RunGoCheck runs `go build` or `go vet` inside the selected workspace root
-// (automatically applying `-mod=readonly` when inconsistent vendor/ was detected).
+// (automatically applying `-mod=readonly` when inconsistent vendor/ was detected)
+// inside an isolated OS process group guarded by physical directory & Git
+// identity pins and OS kernel directory/HEAD event watching. Context
+// cancellation, timeout, directory/Git drift, and process-group cleanup
+// failures are returned as non-nil errors rather than being masked as ordinary
+// check failures.
 func (e *Engine) RunGoCheck(ctx context.Context, kind, pkg, root string) (*GoCheckResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	if kind != "vet" {
 		kind = "build"
@@ -291,27 +362,117 @@ func (e *Engine) RunGoCheck(ctx context.Context, kind, pkg, root string) (*GoChe
 	if strings.HasPrefix(localPkg, "-") {
 		return nil, fmt.Errorf("invalid go package pattern %q", localPkg)
 	}
+
+	resRoot := ""
+	if e.IsMultiRoot() || strings.TrimSpace(root) != "" {
+		resRoot = target.Name
+	}
+
+	normDir, resolvedDir, hasResolved := e.normalizeTargetDir(target.Dir)
+	execDir := normDir
+	if hasResolved && resolvedDir != "" {
+		execDir = resolvedDir
+	}
+
+	var dirPin engineDirIdentityPin
+	if ctxPin, hasPin := testDirPinFromContext(ctx); hasPin {
+		if err := ctxPin.verifyTarget(target.Dir, execDir); err != nil {
+			return &GoCheckResult{
+				Root:    resRoot,
+				Kind:    kind,
+				Package: localPkg,
+				OK:      false,
+				Output:  err.Error(),
+			}, fmt.Errorf("verify check root %q: %w", target.Dir, err)
+		}
+		dirPin = ctxPin
+		if isEmptyEnginePath(dirPin.rawDir) && !isEmptyEnginePath(target.Dir) {
+			if reqInfo, statErr := os.Stat(target.Dir); statErr == nil && reqInfo.IsDir() && os.SameFile(dirPin.startCanonInfo, reqInfo) {
+				dirPin.rawDir = target.Dir
+				dirPin.startRawInfo = reqInfo
+			}
+		}
+		if !dirPin.checkGitIdentity && hasEngineGitRepoMetadata(dirPin.startCanonPath) {
+			if gitPin, gitErr := dirPin.withGitIdentity("", "", false, "", false); gitErr == nil {
+				dirPin = gitPin
+			}
+		}
+	} else {
+		var pinErr error
+		dirPin, pinErr = captureEngineExecutionPin(target.Dir, execDir)
+		if pinErr != nil {
+			return nil, fmt.Errorf("verify check root %q: %w", target.Dir, pinErr)
+		}
+	}
+	if preErr := dirPin.verify(); preErr != nil {
+		return &GoCheckResult{
+			Root:    resRoot,
+			Kind:    kind,
+			Package: localPkg,
+			OK:      false,
+			Output:  preErr.Error(),
+		}, preErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return &GoCheckResult{
+			Root:    resRoot,
+			Kind:    kind,
+			Package: localPkg,
+			OK:      false,
+			Output:  ctxErr.Error(),
+		}, ctxErr
+	}
+
 	args := []string{kind}
-	if e.usesModReadonlyInDir(target.Dir) {
+	if e.usesModReadonlyInDir(execDir) {
 		args = append(args, "-mod=readonly")
 	}
 	args = append(args, localPkg)
 
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = target.Dir
-	cmd.Env = os.Environ()
-	out, err := cmd.CombinedOutput()
-	resRoot := ""
-	if e.IsMultiRoot() || strings.TrimSpace(root) != "" {
-		resRoot = target.Name
-	}
-	return &GoCheckResult{
+	runCtx := gotools.WithTestDirIdentityGuard(ctx, dirPin.verify)
+	runCtx = dirPin.attachWatchTargets(runCtx)
+
+	out, runErr := gotools.RunCommandInDirWithGuard(runCtx, execDir, "go", args...)
+	postDirErr := dirPin.verify()
+
+	res := &GoCheckResult{
 		Root:       resRoot,
 		Kind:       kind,
 		Package:    localPkg,
-		OK:         err == nil,
+		OK:         runErr == nil && postDirErr == nil && ctx.Err() == nil,
 		Output:     strings.TrimSpace(string(out)),
 		DurationMs: time.Since(start).Milliseconds(),
-	}, nil
+	}
+
+	if errors.Is(runErr, gotools.ErrDirIdentityDrifted) {
+		res.OK = false
+		return res, runErr
+	}
+	if postDirErr != nil {
+		res.OK = false
+		return res, postDirErr
+	}
+	if errors.Is(runErr, gotools.ErrProcessGroupCleanupFailed) {
+		res.OK = false
+		return res, runErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		res.OK = false
+		return res, ctxErr
+	}
+	if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+		res.OK = false
+		return res, runErr
+	}
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			res.OK = false
+			return res, nil
+		}
+		res.OK = false
+		return res, runErr
+	}
+	return res, nil
 }

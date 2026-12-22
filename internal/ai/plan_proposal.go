@@ -62,6 +62,27 @@ func (p *PlanProposal) normalize() {
 	}
 }
 
+func isShortContinuationPrompt(text string) bool {
+	low := strings.ToLower(strings.TrimSpace(text))
+	if low == "" || len([]rune(low)) > 24 {
+		return false
+	}
+	cleaned := strings.Trim(low, " \t\r\n.,!?;:。，！？；：")
+	if cleaned == "" {
+		return false
+	}
+	for _, exact := range []string{
+		"继续", "继续吧", "继续查", "继续写", "继续做", "继续分析", "继续完成", "继续执行", "继续推进",
+		"接着", "接着来", "接着查", "接着写", "接着做", "往下继续",
+		"continue", "go on", "keep going", "resume", "carry on", "proceed", "please continue",
+	} {
+		if cleaned == exact {
+			return true
+		}
+	}
+	return false
+}
+
 func (req TurnRequest) wantsPlanProposal() bool {
 	if req.DisableTools || req.interactiveAt.IsZero() || req.schedulePermission != "" {
 		return false
@@ -81,8 +102,10 @@ func (req TurnRequest) wantsPlanProposal() bool {
 			"技术方案", "实现方案", "设计方案", "实施方案", "改造方案", "重构方案", "开发方案",
 			"出个方案", "出一个方案", "给个方案", "先给方案", "先出方案", "先做规划", "先规划",
 			"架构设计", "规划一下", "制定计划", "实现计划", "实施计划", "先不要改", "先别改", "不要直接改",
-			"implementation plan", "technical design", "design doc", "propose a plan", "make a plan",
-			"draft a plan", "plan before", "before coding", "without editing",
+			"spec文档", "spec 文档", "规格文档", "技术规格", "出一个spec", "出个spec", "先出spec", "先写spec", "写个spec", "写一份spec",
+			"出一个 spec", "出个 spec", "先出 spec", "先写 spec", "写个 spec", "写一份 spec",
+			"implementation plan", "technical design", "design doc", "design spec", "technical spec", "write a spec", "draft a spec",
+			"propose a plan", "make a plan", "draft a plan", "plan before", "before coding", "without editing",
 		} {
 			if strings.Contains(low, kw) {
 				return true
@@ -93,10 +116,23 @@ func (req TurnRequest) wantsPlanProposal() bool {
 	if matches(req.Prompt) {
 		return true
 	}
-	for i := len(req.History) - 1; i >= 0 && i >= len(req.History)-2; i-- {
+	continuation := isShortContinuationPrompt(req.Prompt)
+	checkedPriorUser := false
+	for i := len(req.History) - 1; i >= 0 && i >= len(req.History)-3; i-- {
 		m := req.History[i]
-		if m.PlanProposal != nil && m.PlanProposal.Status == PlanStatusPending {
-			return true
+		if m.PlanProposal != nil {
+			if m.PlanProposal.Status == PlanStatusPending {
+				return true
+			}
+			// An earlier plan was already approved or dismissed; do not re-trigger
+			// plan mode from the older user request on a "继续" follow-up.
+			return false
+		}
+		if continuation && !checkedPriorUser && m.Role == "user" {
+			checkedPriorUser = true
+			if matches(m.Text) {
+				return true
+			}
 		}
 	}
 	return false

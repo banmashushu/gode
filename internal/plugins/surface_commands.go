@@ -37,7 +37,7 @@ func (m *Manager) SurfaceActions(req SurfaceCommand) []SurfaceAction {
 		if req.Session != nil || req.ViewID != "" || req.Ref.Point != "editors" || !slices.ContainsFunc(r.MatchEditors(req.Filename), func(e Registration[gp.EditorContribution]) bool { return e.ExtensionRef == req.Ref }) {
 			return nil
 		}
-		if _, err := r.selectProvider(req.Ref, true, caps); err != nil {
+		if _, err := r.selectProviderWithPreference(req.Ref, true, caps, m.rendererPreferenceFor(req.Ref)); err != nil {
 			return nil
 		}
 	} else {

@@ -153,12 +153,18 @@ func TestMultiRootWorkspaceAttachSplitGitAndDetach(t *testing.T) {
 		if filepath.Clean(app.activeGitRootDir()) != filepath.Clean(projB) {
 			t.Fatalf("expected activeGitRoot to auto-follow proj-b, got %q", app.activeGitRootDir())
 		}
-		// Render Git sidebar in multi-root mode -> repo switcher pills appear.
+		// Render Git sidebar in multi-root mode -> active repo is shown and the
+		// status bar Git repository picker lists both proj-a and proj-b.
 		app.sidebarTab = 2
 		tt.Frame()
-		if !tt.HasText("proj-a") || !tt.HasText("proj-b") {
-			t.Fatalf("expected Git sidebar repo switcher pills for proj-a and proj-b, texts=%q", tt.Texts())
+		if !tt.HasText("proj-b") {
+			t.Fatalf("expected active Git repository proj-b in sidebar/status bar, texts=%q", tt.Texts())
 		}
+		chatClick(t, tt, "Git 操作仓库 proj-b")
+		if !tt.HasText("proj-a") || !tt.HasText("proj-b") {
+			t.Fatalf("expected Git repository picker to list proj-a and proj-b, texts=%q", tt.Texts())
+		}
+		app.gitRepoPickerOpen = false
 		app.sidebarTab = 0
 		tt.Frame()
 	}

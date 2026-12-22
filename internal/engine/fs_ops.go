@@ -158,6 +158,235 @@ func ensureParentResolvesWithinDir(rootDir, abs string) error {
 	return nil
 }
 
+// ErrFilePreconditionFailed is returned when a verified file create, rename,
+// or delete mutation detects that the source, destination, parent chain, or
+// workspace root drifted from the pre-approved precondition.
+var ErrFilePreconditionFailed = errors.New("file mutation precondition failed")
+
+// FileSourcePrecondition freezes the physical identity and entry kind of an
+// existing source entry for verified delete and rename operations.
+type FileSourcePrecondition struct {
+	Root           RootIdentity
+	MustExist      bool
+	ExpectedInfo   os.FileInfo // Lstat FileInfo for os.SameFile (catches swap-delete & rename-atomic)
+	ExpectedIsDir  bool
+	ExpectedLink   bool
+	ExpectedTarget string // os.Readlink when ExpectedLink is true
+}
+
+// FileDestPrecondition freezes the target workspace root and non-existence
+// requirement for verified create and rename destination paths.
+type FileDestPrecondition struct {
+	Root         RootIdentity
+	MustNotExist bool // dangling symlink counts as occupied
+}
+
+// CaptureFileSourcePrecondition captures an immutable source precondition for
+// path (requiring the entry to exist right now via os.Lstat inside its owning
+// registered workspace root).
+func (e *Engine) CaptureFileSourcePrecondition(path string) (FileSourcePrecondition, error) {
+	if e == nil {
+		return FileSourcePrecondition{}, errors.New("workspace engine unavailable")
+	}
+	abs, _, err := e.ensureWithinRoot(path)
+	if err != nil {
+		return FileSourcePrecondition{}, err
+	}
+	rootID, err := e.CaptureRootIdentityForPath(abs)
+	if err != nil {
+		return FileSourcePrecondition{}, err
+	}
+	if err := e.VerifyLeafPathInRootIdentity(abs, rootID); err != nil {
+		return FileSourcePrecondition{}, err
+	}
+	linfo, err := os.Lstat(abs)
+	if err != nil {
+		return FileSourcePrecondition{}, fmt.Errorf("%w: source path %s: %w", ErrFilePreconditionFailed, path, err)
+	}
+	isLink := linfo.Mode()&os.ModeSymlink != 0
+	var target string
+	if isLink {
+		target, err = os.Readlink(abs)
+		if err != nil {
+			return FileSourcePrecondition{}, fmt.Errorf("%w: readlink %s: %w", ErrFilePreconditionFailed, path, err)
+		}
+	}
+	return FileSourcePrecondition{
+		Root:           rootID,
+		MustExist:      true,
+		ExpectedInfo:   linfo,
+		ExpectedIsDir:  !isLink && linfo.IsDir(),
+		ExpectedLink:   isLink,
+		ExpectedTarget: target,
+	}, nil
+}
+
+// CaptureFileDestPrecondition captures an immutable destination precondition
+// for path (requiring the destination not to exist via os.Lstat, treating
+// dangling symlinks as occupied).
+func (e *Engine) CaptureFileDestPrecondition(path string) (FileDestPrecondition, error) {
+	if e == nil {
+		return FileDestPrecondition{}, errors.New("workspace engine unavailable")
+	}
+	abs, _, err := e.ensureWithinRoot(path)
+	if err != nil {
+		return FileDestPrecondition{}, err
+	}
+	rootID, err := e.CaptureRootIdentityForPath(abs)
+	if err != nil {
+		return FileDestPrecondition{}, err
+	}
+	if err := e.VerifyLeafPathInRootIdentity(abs, rootID); err != nil {
+		return FileDestPrecondition{}, err
+	}
+	if _, lerr := os.Lstat(abs); lerr == nil {
+		return FileDestPrecondition{}, fmt.Errorf("%w: destination already exists: %s (%w)", ErrFilePreconditionFailed, filepath.Base(abs), os.ErrExist)
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return FileDestPrecondition{}, fmt.Errorf("%w: stat destination %s: %w", ErrFilePreconditionFailed, path, lerr)
+	}
+	return FileDestPrecondition{
+		Root:         rootID,
+		MustNotExist: true,
+	}, nil
+}
+
+func (e *Engine) verifyFileSourcePrecondition(abs string, src FileSourcePrecondition) (os.FileInfo, error) {
+	if !src.Root.Active || src.Root.DirInfo == nil || isEmptyEnginePath(src.Root.CanonDir) {
+		return nil, fmt.Errorf("%w: missing active source root identity", ErrFilePreconditionFailed)
+	}
+	if err := e.VerifyRootIdentity(src.Root); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrFilePreconditionFailed, err)
+	}
+	if filepath.Clean(abs) == filepath.Clean(src.Root.RawDir) || filepath.Clean(abs) == filepath.Clean(src.Root.CanonDir) {
+		return nil, fmt.Errorf("%w: cannot mutate workspace root directory directly", ErrFilePreconditionFailed)
+	}
+	if err := e.VerifyLeafPathInRootIdentity(abs, src.Root); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrFilePreconditionFailed, err)
+	}
+	if err := ensureParentResolvesWithinDir(src.Root.RawDir, abs); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrFilePreconditionFailed, err)
+	}
+	curLstat, err := os.Lstat(abs)
+	if err != nil {
+		return nil, fmt.Errorf("%w: source unavailable: %w", ErrFilePreconditionFailed, err)
+	}
+	if src.ExpectedInfo == nil {
+		return nil, fmt.Errorf("%w: missing expected source FileInfo", ErrFilePreconditionFailed)
+	}
+	curIsLink := curLstat.Mode()&os.ModeSymlink != 0
+	curIsDir := !curIsLink && curLstat.IsDir()
+	if curIsLink != src.ExpectedLink {
+		return nil, fmt.Errorf("%w: source symlink kind changed for %s", ErrFilePreconditionFailed, filepath.Base(abs))
+	}
+	if curIsDir != src.ExpectedIsDir {
+		return nil, fmt.Errorf("%w: source entry kind changed for %s", ErrFilePreconditionFailed, filepath.Base(abs))
+	}
+	if src.ExpectedLink {
+		curTarget, rErr := os.Readlink(abs)
+		if rErr != nil {
+			return nil, fmt.Errorf("%w: readlink source %s: %w", ErrFilePreconditionFailed, filepath.Base(abs), rErr)
+		}
+		if curTarget != src.ExpectedTarget {
+			return nil, fmt.Errorf("%w: source symlink target changed for %s", ErrFilePreconditionFailed, filepath.Base(abs))
+		}
+	}
+	if !os.SameFile(src.ExpectedInfo, curLstat) {
+		return nil, fmt.Errorf("%w: source physical identity changed for %s", ErrFilePreconditionFailed, filepath.Base(abs))
+	}
+	return curLstat, nil
+}
+
+func (e *Engine) verifyFileDestPrecondition(abs string, dest FileDestPrecondition, requireAbsent bool) error {
+	if !dest.Root.Active || dest.Root.DirInfo == nil || isEmptyEnginePath(dest.Root.CanonDir) {
+		return fmt.Errorf("%w: missing active destination root identity", ErrFilePreconditionFailed)
+	}
+	if err := e.VerifyRootIdentity(dest.Root); err != nil {
+		return fmt.Errorf("%w: %w", ErrFilePreconditionFailed, err)
+	}
+	if filepath.Clean(abs) == filepath.Clean(dest.Root.RawDir) || filepath.Clean(abs) == filepath.Clean(dest.Root.CanonDir) {
+		return fmt.Errorf("%w: cannot target workspace root directory directly", ErrFilePreconditionFailed)
+	}
+	if err := e.VerifyLeafPathInRootIdentity(abs, dest.Root); err != nil {
+		return fmt.Errorf("%w: %w", ErrFilePreconditionFailed, err)
+	}
+	if err := ensureParentResolvesWithinDir(dest.Root.RawDir, abs); err != nil {
+		return fmt.Errorf("%w: %w", ErrFilePreconditionFailed, err)
+	}
+	if dest.MustNotExist || requireAbsent {
+		if _, lerr := os.Lstat(abs); lerr == nil {
+			return fmt.Errorf("%w: destination already exists: %s (%w)", ErrFilePreconditionFailed, filepath.Base(abs), os.ErrExist)
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("%w: stat destination %s: %w", ErrFilePreconditionFailed, filepath.Base(abs), lerr)
+		}
+	}
+	return nil
+}
+
+func openVerifiedParentRoot(root RootIdentity, absPath string, createParents bool) (rootHandle *os.Root, parentHandle *os.Root, relParent string, base string, err error) {
+	if !root.Active || root.DirInfo == nil || isEmptyEnginePath(root.CanonDir) {
+		return nil, nil, "", "", fmt.Errorf("%w: missing active root identity", ErrFilePreconditionFailed)
+	}
+	parentDir := filepath.Dir(absPath)
+	canonParent, ok := canonicalizePathWithAncestors(parentDir)
+	if !ok || isEmptyEnginePath(canonParent) {
+		return nil, nil, "", "", fmt.Errorf("%w: cannot resolve parent directory for %s", ErrFilePreconditionFailed, absPath)
+	}
+	relParent, within := pathWithinDir(root.CanonDir, canonParent)
+	if !within {
+		return nil, nil, "", "", fmt.Errorf("%w: parent directory escapes root %s", ErrFilePreconditionFailed, root.RootID)
+	}
+	rh, err := os.OpenRoot(root.CanonDir)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+	curRootInfo, statErr := rh.Stat(".")
+	if statErr != nil || !curRootInfo.IsDir() || !os.SameFile(curRootInfo, root.DirInfo) {
+		_ = rh.Close()
+		return nil, nil, "", "", fmt.Errorf("%w: workspace root %s directory identity changed", ErrFilePreconditionFailed, root.RootID)
+	}
+	base = filepath.Base(absPath)
+	if relParent == "" {
+		return rh, rh, "", base, nil
+	}
+	relFS := filepath.FromSlash(relParent)
+	if createParents {
+		if mkErr := rh.MkdirAll(relFS, 0o755); mkErr != nil {
+			_ = rh.Close()
+			return nil, nil, "", "", mkErr
+		}
+	}
+	ph, err := rh.OpenRoot(relFS)
+	if err != nil {
+		_ = rh.Close()
+		return nil, nil, "", "", err
+	}
+	if pInfo, pErr := os.Stat(parentDir); pErr == nil {
+		phInfo, phErr := ph.Stat(".")
+		if phErr != nil || !pInfo.IsDir() || !os.SameFile(pInfo, phInfo) {
+			_ = ph.Close()
+			_ = rh.Close()
+			return nil, nil, "", "", fmt.Errorf("%w: parent directory identity changed for %s", ErrFilePreconditionFailed, base)
+		}
+	}
+	return rh, ph, relParent, base, nil
+}
+
+func closeVerifiedHandles(rootHandle, parentHandle *os.Root) {
+	if parentHandle != nil && parentHandle != rootHandle {
+		_ = parentHandle.Close()
+	}
+	if rootHandle != nil {
+		_ = rootHandle.Close()
+	}
+}
+
+func joinRootRel(relParent, base string) string {
+	if relParent == "" {
+		return base
+	}
+	return filepath.Join(filepath.FromSlash(relParent), base)
+}
+
 // CheckWorkspaceFileWrite also checks the final symlink, because writing a file
 // follows the link (unlike renaming or deleting the directory entry).
 func (e *Engine) CheckWorkspaceFileWrite(path string) error {
@@ -168,10 +397,7 @@ func (e *Engine) CheckWorkspaceFileWrite(path string) error {
 	if e.EditorFileOwned(abs) {
 		return ErrEditorFileOwned
 	}
-	e.mu.RLock()
-	doc := e.docs[abs]
-	e.mu.RUnlock()
-	if doc != nil && doc.sourceStale.Load() {
+	if doc, ok := e.verifyCachedDocForPath(abs); ok && doc != nil && doc.sourceStale.Load() {
 		return fmt.Errorf("%w: reopen the file before editing", ErrEditorFileConflict)
 	}
 	info, err := os.Lstat(abs)
@@ -196,6 +422,86 @@ func (e *Engine) CheckWorkspaceFileWrite(path string) error {
 	return fmt.Errorf("file symlink points outside the workspace: %s", path)
 }
 
+// CreateFileVerified atomically creates a brand-new file with content under
+// Engine's exclusive file mutation guard, verifying dest.Root and parent chain
+// before and after creating missing parent directories and using O_CREATE|O_EXCL
+// on a verified directory handle so existing files and dangling symlinks are
+// never overwritten.
+func (e *Engine) CreateFileVerified(ctx context.Context, path, content string, dest FileDestPrecondition) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	abs, _, err := e.ensureWithinRoot(path)
+	if err != nil {
+		return "", err
+	}
+	if err := e.verifyFileDestPrecondition(abs, dest, true); err != nil {
+		return "", err
+	}
+	if e.EditorFileOwned(abs) {
+		return "", ErrEditorFileOwned
+	}
+	release, err := e.reserveSourceWrite(abs)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
+	unlockMut, err := e.lockFSMutation(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := e.verifyFileDestPrecondition(abs, dest, true); err != nil {
+		unlockMut()
+		return "", err
+	}
+	if e.EditorFileOwned(abs) {
+		unlockMut()
+		return "", ErrEditorFileOwned
+	}
+	rootH, parentH, _, base, err := openVerifiedParentRoot(dest.Root, abs, true)
+	if err != nil {
+		unlockMut()
+		return "", err
+	}
+	// Re-verify parent chain and destination non-existence after MkdirAll.
+	if err := e.verifyFileDestPrecondition(abs, dest, true); err != nil {
+		closeVerifiedHandles(rootH, parentH)
+		unlockMut()
+		return "", err
+	}
+	f, err := parentH.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		closeVerifiedHandles(rootH, parentH)
+		unlockMut()
+		if errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("%w: destination already exists: %s (%w)", ErrFilePreconditionFailed, base, err)
+		}
+		return "", err
+	}
+	var writeErr error
+	if len(content) > 0 {
+		_, writeErr = f.Write([]byte(content))
+	}
+	closeErr := f.Close()
+	if writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		_ = parentH.Remove(base)
+		closeVerifiedHandles(rootH, parentH)
+		unlockMut()
+		return "", writeErr
+	}
+	closeVerifiedHandles(rootH, parentH)
+	unlockMut()
+
+	e.notifyChange()
+	return abs, nil
+}
+
 // CreateFile creates a new empty file (and any missing parent dirs) in the workspace.
 func (e *Engine) CreateFile(relPath string) (string, error) {
 	abs, _, err := e.ensureWithinRoot(relPath)
@@ -204,20 +510,17 @@ func (e *Engine) CreateFile(relPath string) (string, error) {
 	}
 	if _, statErr := os.Lstat(abs); statErr == nil {
 		return "", fmt.Errorf("已存在同名文件或目录: %s", filepath.Base(abs))
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", statErr
 	}
-	release, err := e.reserveSourceWrite(abs)
+	rootID, err := e.CaptureRootIdentityForPath(abs)
 	if err != nil {
 		return "", err
 	}
-	defer release()
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(abs, nil, 0o644); err != nil {
-		return "", err
-	}
-	e.notifyChange()
-	return abs, nil
+	return e.CreateFileVerified(context.Background(), abs, "", FileDestPrecondition{
+		Root:         rootID,
+		MustNotExist: true,
+	})
 }
 
 // DuplicateFile copies an existing file to a sibling copy (e.g. foo.go -> foo_copy.go).
@@ -379,50 +682,224 @@ func copyDirRecursive(srcDir, dstDir string) error {
 	return nil
 }
 
-// RenamePath renames a file or directory within the workspace, closes old LSP
-// document URIs via CloseDocument, and updates open Document entries (including
-// files nested inside a renamed directory).
-func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
-	oldAbs, _, err := e.ensureWithinRoot(oldRel)
+func nonOverwritingRenameVerified(srcRoot, dstRoot RootIdentity, oldAbs, newAbs string, curOldLstat os.FileInfo, src FileSourcePrecondition) error {
+	isLink := curOldLstat.Mode()&os.ModeSymlink != 0
+	isDir := !isLink && curOldLstat.IsDir()
+
+	srcRootH, srcParentH, srcRelParent, srcBase, err := openVerifiedParentRoot(srcRoot, oldAbs, false)
+	if err != nil {
+		return err
+	}
+	defer closeVerifiedHandles(srcRootH, srcParentH)
+
+	dstRootH, dstParentH, dstRelParent, dstBase, err := openVerifiedParentRoot(dstRoot, newAbs, true)
+	if err != nil {
+		return err
+	}
+	defer closeVerifiedHandles(dstRootH, dstParentH)
+
+	curSrcInfo, err := srcParentH.Lstat(srcBase)
+	if err != nil {
+		return fmt.Errorf("%w: source vanished: %w", ErrFilePreconditionFailed, err)
+	}
+	if !os.SameFile(src.ExpectedInfo, curSrcInfo) {
+		return fmt.Errorf("%w: source physical identity changed for %s", ErrFilePreconditionFailed, srcBase)
+	}
+	if _, dstErr := dstParentH.Lstat(dstBase); dstErr == nil {
+		return fmt.Errorf("%w: destination already exists: %s (%w)", ErrFilePreconditionFailed, dstBase, os.ErrExist)
+	} else if !errors.Is(dstErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: stat destination %s: %w", ErrFilePreconditionFailed, dstBase, dstErr)
+	}
+
+	srcRelFromRoot := joinRootRel(srcRelParent, srcBase)
+	dstRelFromRoot := joinRootRel(dstRelParent, dstBase)
+	canonSrcPath := filepath.Join(srcRoot.CanonDir, srcRelFromRoot)
+	canonDstPath := filepath.Join(dstRoot.CanonDir, dstRelFromRoot)
+	sameCanonRoot := srcRoot.CanonDir == dstRoot.CanonDir
+
+	if isLink {
+		curTarget, rErr := os.Readlink(canonSrcPath)
+		if rErr != nil {
+			return fmt.Errorf("%w: readlink source %s: %w", ErrFilePreconditionFailed, srcBase, rErr)
+		}
+		if src.ExpectedLink && curTarget != src.ExpectedTarget {
+			return fmt.Errorf("%w: source symlink target changed for %s", ErrFilePreconditionFailed, srcBase)
+		}
+		// os.Symlink atomically fails with EEXIST if canonDstPath exists
+		// (including a regular file, directory, or dangling symlink).
+		if sErr := os.Symlink(curTarget, canonDstPath); sErr != nil {
+			if errors.Is(sErr, os.ErrExist) {
+				return fmt.Errorf("%w: destination already exists: %s (%w)", ErrFilePreconditionFailed, dstBase, sErr)
+			}
+			return sErr
+		}
+		if rmErr := srcParentH.Remove(srcBase); rmErr != nil {
+			_ = dstParentH.Remove(dstBase)
+			return rmErr
+		}
+		return nil
+	}
+
+	if isDir {
+		if _, inside := pathWithinDir(canonSrcPath, canonDstPath); inside {
+			return errors.New("不能将目录移动到其自身子目录中")
+		}
+		if _, dstErr := dstParentH.Lstat(dstBase); dstErr == nil {
+			return fmt.Errorf("%w: destination already exists: %s (%w)", ErrFilePreconditionFailed, dstBase, os.ErrExist)
+		} else if !errors.Is(dstErr, os.ErrNotExist) {
+			return fmt.Errorf("%w: stat destination %s: %w", ErrFilePreconditionFailed, dstBase, dstErr)
+		}
+		if sameCanonRoot {
+			return srcRootH.Rename(srcRelFromRoot, dstRelFromRoot)
+		}
+		return os.Rename(canonSrcPath, canonDstPath)
+	}
+
+	// Regular file: use atomic hard-link + remove so destination is never overwritten.
+	var linkErr error
+	if sameCanonRoot {
+		linkErr = srcRootH.Link(srcRelFromRoot, dstRelFromRoot)
+	} else {
+		linkErr = os.Link(canonSrcPath, canonDstPath)
+	}
+	if linkErr == nil {
+		if rmErr := srcParentH.Remove(srcBase); rmErr != nil {
+			_ = dstParentH.Remove(dstBase)
+			return rmErr
+		}
+		return nil
+	}
+	if errors.Is(linkErr, os.ErrExist) {
+		return fmt.Errorf("%w: destination already exists: %s (%w)", ErrFilePreconditionFailed, dstBase, linkErr)
+	}
+	// Fallback (e.g. EXDEV across filesystems or filesystems lacking hard links):
+	// re-verify source identity and destination absence under fsMutMu before rename.
+	if curSrc2, err2 := srcParentH.Lstat(srcBase); err2 != nil || !os.SameFile(src.ExpectedInfo, curSrc2) {
+		return fmt.Errorf("%w: source changed during rename of %s", ErrFilePreconditionFailed, srcBase)
+	}
+	if _, dstErr := dstParentH.Lstat(dstBase); dstErr == nil {
+		return fmt.Errorf("%w: destination already exists: %s (%w)", ErrFilePreconditionFailed, dstBase, os.ErrExist)
+	} else if !errors.Is(dstErr, os.ErrNotExist) {
+		return fmt.Errorf("%w: stat destination %s: %w", ErrFilePreconditionFailed, dstBase, dstErr)
+	}
+	if sameCanonRoot {
+		return srcRootH.Rename(srcRelFromRoot, dstRelFromRoot)
+	}
+	return os.Rename(canonSrcPath, canonDstPath)
+}
+
+func (e *Engine) docMatchesRootForMutation(doc *Document, root RootIdentity) bool {
+	if doc == nil || doc.IsDetached() {
+		return false
+	}
+	if !root.Active {
+		return true
+	}
+	orig := doc.Origin()
+	if !orig.HasRoot {
+		return false
+	}
+	if orig.Root.registered && root.registered {
+		return strictRegisteredRootMatch(e, orig.Root, root)
+	}
+	return orig.Root.SamePhysicalRoot(root)
+}
+
+// RenamePathVerified renames oldPath to newPath under Engine's exclusive file
+// mutation guard after proving src matches the exact source entry on disk via
+// os.Lstat + os.SameFile (+ Readlink for symlinks) and dest does not exist
+// (treating dangling symlinks as occupied), without overwriting an existing
+// destination.
+func (e *Engine) RenamePathVerified(ctx context.Context, oldPath, newPath string, src FileSourcePrecondition, dest FileDestPrecondition) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+	oldAbs, _, err := e.ensureWithinRoot(oldPath)
 	if err != nil {
 		return "", err
 	}
-	newAbs, newCleanRel, err := e.ensureWithinRoot(newRel)
+	newAbs, newCleanRel, err := e.ensureWithinRoot(newPath)
 	if err != nil {
 		return "", err
 	}
-	if oldAbs == newAbs {
-		return newAbs, nil
+	// Always validate source precondition BEFORE any same-path check so a no-op
+	// same-path rename cannot bypass source existence/identity verification.
+	if _, err := e.verifyFileSourcePrecondition(oldAbs, src); err != nil {
+		return "", err
 	}
+	if oldAbs != newAbs {
+		if err := e.verifyFileDestPrecondition(newAbs, dest, true); err != nil {
+			return "", err
+		}
+	}
+	if e.EditorFileOwned(oldAbs) || e.EditorFileOwned(newAbs) {
+		return "", ErrEditorFileOwned
+	}
+
 	release, err := e.reserveSourceWrite(oldAbs, newAbs)
 	if err != nil {
 		return "", err
 	}
 	defer release()
-	if _, statErr := os.Lstat(newAbs); statErr == nil {
-		return "", fmt.Errorf("目标已存在: %s", filepath.Base(newAbs))
-	}
-	if err := os.MkdirAll(filepath.Dir(newAbs), 0o755); err != nil {
+
+	unlockMut, err := e.lockFSMutation(ctx)
+	if err != nil {
 		return "", err
 	}
-	if err := os.Rename(oldAbs, newAbs); err != nil {
+
+	curOldLstat, err := e.verifyFileSourcePrecondition(oldAbs, src)
+	if err != nil {
+		unlockMut()
+		return "", err
+	}
+	if oldAbs == newAbs {
+		if err := e.verifyFileDestPrecondition(newAbs, dest, false); err != nil {
+			unlockMut()
+			return "", err
+		}
+		unlockMut()
+		return newAbs, nil
+	}
+	if err := e.verifyFileDestPrecondition(newAbs, dest, true); err != nil {
+		unlockMut()
+		return "", err
+	}
+	if e.EditorFileOwned(oldAbs) || e.EditorFileOwned(newAbs) {
+		unlockMut()
+		return "", ErrEditorFileOwned
+	}
+
+	if err := nonOverwritingRenameVerified(src.Root, dest.Root, oldAbs, newAbs, curOldLstat, src); err != nil {
+		unlockMut()
 		return "", err
 	}
 
 	oldPrefix := oldAbs + string(os.PathSeparator)
 	type movedDoc struct {
-		oldAbs    string
-		newAbs    string
-		newRel    string
-		doc       *Document
-		wasActive bool
-		line, col int
+		oldAbs     string
+		newAbs     string
+		newRel     string
+		oldURI     string
+		oldClient  *lsp.Client
+		doc        *Document
+		wasActive  bool
+		line, col  int
+		oldLangID  string
+		oldBuildTg string
+		oldRootDir string
 	}
 
-	e.mu.Lock()
 	var toMove []movedDoc
+	var aiRemap [][2]string
+
+	e.mu.Lock()
 	for k, doc := range e.docs {
 		if k != oldAbs && !strings.HasPrefix(k, oldPrefix) {
+			continue
+		}
+		if doc == nil || !e.docMatchesRootForMutation(doc, src.Root) {
 			continue
 		}
 		targetAbs := newAbs
@@ -433,18 +910,40 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 			targetRel = e.VirtualRelPath(targetAbs)
 		}
 		wasActive := e.activeFile == k
+		doc.mu.Lock()
+		oldClient := doc.lspClient
+		oldURI := doc.URI
+		oldLang := doc.LanguageID
+		oldRootDir := src.Root.RawDir
+		doc.lspClient = nil
+		doc.lspVersion = 0
+		doc.lastSyncedVer = 0
+		doc.lspOpenGen = 0
+		doc.mu.Unlock()
 		toMove = append(toMove, movedDoc{
-			oldAbs:    k,
-			newAbs:    targetAbs,
-			newRel:    targetRel,
-			doc:       doc,
-			wasActive: wasActive,
-			line:      e.cursorLine,
-			col:       e.cursorCol,
+			oldAbs:     k,
+			newAbs:     targetAbs,
+			newRel:     targetRel,
+			oldURI:     oldURI,
+			oldClient:  oldClient,
+			doc:        doc,
+			wasActive:  wasActive,
+			line:       e.cursorLine,
+			col:        e.cursorCol,
+			oldLangID:  oldLang,
+			oldRootDir: oldRootDir,
 		})
 	}
+	for _, m := range toMove {
+		delete(e.docs, m.oldAbs)
+		delete(e.compCache, m.oldAbs)
+		if e.activeFile == m.oldAbs {
+			e.activeFile = ""
+			e.cursorLine = 0
+			e.cursorCol = 0
+		}
+	}
 	// Remap aiEdited & drop stale diagnostics for old paths.
-	var aiRemap [][2]string
 	for k := range e.aiEdited {
 		if k == oldAbs {
 			aiRemap = append(aiRemap, [2]string{k, newAbs})
@@ -461,6 +960,8 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 			updated.AbsPath = pair[1]
 			updated.RelPath = e.VirtualRelPath(pair[1])
 			updated.claimPath = checkpointPath(pair[1])
+			updated.root = dest.Root
+			updated.hasRoot = dest.Root.Active
 			e.aiBaselines[pair[1]] = &updated
 		}
 	}
@@ -470,28 +971,62 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 		}
 	}
 	e.mu.Unlock()
+
+	for i := range toMove {
+		m := &toMove[i]
+		m.oldBuildTg = e.docLSPBuildTags(m.doc)
+		newOrigin, oErr := e.captureDocumentOrigin(m.newAbs)
+		if oErr != nil {
+			canonNew, _ := canonicalizePathWithAncestors(m.newAbs)
+			newOrigin = DocumentOrigin{
+				Kind:          DocOriginWorkspace,
+				Root:          dest.Root,
+				AbsPath:       m.newAbs,
+				CanonicalPath: canonNew,
+				HasRoot:       dest.Root.Active,
+			}
+		}
+		newGen := e.docOpenGen.Add(1)
+		newOrigin.OpenGeneration = newGen
+
+		e.mu.Lock()
+		// Never clobber a distinct live document already occupying m.newAbs.
+		if existing := e.docs[m.newAbs]; existing == nil || existing == m.doc || existing.IsDetached() {
+			m.doc.mu.Lock()
+			m.doc.AbsPath = m.newAbs
+			m.doc.RelPath = m.newRel
+			m.doc.URI = lsp.PathToURI(m.newAbs)
+			m.doc.LanguageID = e.detectLanguageIDForPath(m.newAbs)
+			m.doc.origin = newOrigin
+			m.doc.openGen = newGen
+			m.doc.mu.Unlock()
+			e.docs[m.newAbs] = m.doc
+			if m.wasActive {
+				e.activeFile = m.newAbs
+				e.cursorLine = m.line
+				e.cursorCol = m.col
+			}
+		}
+		e.mu.Unlock()
+	}
+
+	unlockMut()
+
 	if len(aiRemap) > 0 {
 		e.scheduleCheckpointSave()
 	}
-
 	for _, m := range toMove {
-		e.CloseDocument(m.oldAbs)
-		m.doc.mu.Lock()
-		m.doc.AbsPath = m.newAbs
-		m.doc.RelPath = m.newRel
-		m.doc.URI = lsp.PathToURI(m.newAbs)
-		m.doc.LanguageID = e.detectLanguageIDForPath(m.newAbs)
-		m.doc.mu.Unlock()
-
-		e.mu.Lock()
-		e.docs[m.newAbs] = m.doc
-		if m.wasActive {
-			e.activeFile = m.newAbs
-			e.cursorLine = m.line
-			e.cursorCol = m.col
+		e.clearPostfixCache(m.oldAbs)
+		e.clearGoIfaceCache(m.oldAbs)
+		e.ifaceGutter.clearPath(m.oldAbs)
+		e.releaseEditorFiles(m.doc, "")
+		client := m.oldClient
+		if client == nil && m.doc.smallText() {
+			client = e.getLSPForLangInRootWithTags(m.oldLangID, m.oldRootDir, m.oldBuildTg)
 		}
-		e.mu.Unlock()
-
+		if client != nil && m.oldURI != "" && !e.hasDifferentLiveDocOnClient(m.oldAbs, m.doc, client) {
+			_ = client.DidClose(m.oldURI)
+		}
 		e.syncDocToLSP(m.doc)
 	}
 
@@ -502,40 +1037,161 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 	return newAbs, nil
 }
 
-// DeletePath removes a file or directory from the workspace and closes any open
-// documents (including matching children for deleted directories) via CloseDocument.
-func (e *Engine) DeletePath(relPath string) error {
-	abs, _, err := e.ensureWithinRoot(relPath)
+// RenamePath renames a file or directory within the workspace, closes old LSP
+// document URIs, and updates open Document entries (including files nested
+// inside a renamed directory). Non-existent sources return os.ErrNotExist.
+func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
+	oldAbs, _, err := e.ensureWithinRoot(oldRel)
+	if err != nil {
+		return "", err
+	}
+	newAbs, _, err := e.ensureWithinRoot(newRel)
+	if err != nil {
+		return "", err
+	}
+	srcPre, err := e.CaptureFileSourcePrecondition(oldAbs)
+	if err != nil {
+		return "", err
+	}
+	dstRoot, err := e.CaptureRootIdentityForPath(newAbs)
+	if err != nil {
+		return "", err
+	}
+	destPre := FileDestPrecondition{
+		Root:         dstRoot,
+		MustNotExist: oldAbs != newAbs,
+	}
+	return e.RenamePathVerified(context.Background(), oldAbs, newAbs, srcPre, destPre)
+}
+
+// DeletePathVerified deletes path under Engine's exclusive file mutation guard
+// after proving src matches the exact source entry on disk via os.Lstat +
+// os.SameFile (+ Readlink for symlinks), without following leaf symlinks.
+func (e *Engine) DeletePathVerified(ctx context.Context, path string, src FileSourcePrecondition) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	abs, _, err := e.ensureWithinRoot(path)
 	if err != nil {
 		return err
 	}
+	if _, err := e.verifyFileSourcePrecondition(abs, src); err != nil {
+		return err
+	}
+	if e.EditorFileOwned(abs) {
+		return ErrEditorFileOwned
+	}
+
 	release, err := e.reserveSourceWrite(abs)
 	if err != nil {
 		return err
 	}
 	defer release()
-	// Missing paths are fine here: the GUI still needs to close stale tabs and refresh
-	// the tree when a file was removed outside Gode.
-	if err := os.RemoveAll(abs); err != nil {
+
+	unlockMut, err := e.lockFSMutation(ctx)
+	if err != nil {
 		return err
 	}
-	prefix := abs + string(os.PathSeparator)
 
-	e.mu.RLock()
-	var toClose []string
-	for k := range e.docs {
-		if k == abs || strings.HasPrefix(k, prefix) {
-			toClose = append(toClose, k)
+	curLstat, err := e.verifyFileSourcePrecondition(abs, src)
+	if err != nil {
+		unlockMut()
+		return err
+	}
+	if e.EditorFileOwned(abs) {
+		unlockMut()
+		return ErrEditorFileOwned
+	}
+
+	rootH, parentH, _, base, err := openVerifiedParentRoot(src.Root, abs, false)
+	if err != nil {
+		unlockMut()
+		return err
+	}
+	entInfo, lErr := parentH.Lstat(base)
+	if lErr != nil || !os.SameFile(src.ExpectedInfo, entInfo) {
+		closeVerifiedHandles(rootH, parentH)
+		unlockMut()
+		if lErr != nil {
+			return fmt.Errorf("%w: source vanished: %w", ErrFilePreconditionFailed, lErr)
 		}
+		return fmt.Errorf("%w: source physical identity changed for %s", ErrFilePreconditionFailed, base)
 	}
-	e.mu.RUnlock()
+	var rmErr error
+	if curLstat.Mode()&os.ModeSymlink != 0 || !curLstat.IsDir() {
+		rmErr = parentH.Remove(base)
+	} else {
+		rmErr = parentH.RemoveAll(base)
+	}
+	closeVerifiedHandles(rootH, parentH)
+	if rmErr != nil {
+		unlockMut()
+		return rmErr
+	}
 
-	for _, k := range toClose {
-		e.CloseDocument(k)
-	}
+	closedDocs, aiRemoved := e.cleanupDeletedPathStateLocked(abs, &src.Root)
+	unlockMut()
+
+	e.finishDeletedPathCleanup(abs, closedDocs, aiRemoved)
+	return nil
+}
+
+type deletedDocCleanup struct {
+	abs       string
+	doc       *Document
+	client    *lsp.Client
+	uri       string
+	langID    string
+	rootDir   string
+	buildTags string
+}
+
+func (e *Engine) cleanupDeletedPathStateLocked(abs string, expectedRoot *RootIdentity) ([]deletedDocCleanup, bool) {
+	prefix := abs + string(os.PathSeparator)
+	var closedDocs []deletedDocCleanup
+	var aiRemoved bool
 
 	e.mu.Lock()
-	aiRemoved := false
+	for k, doc := range e.docs {
+		if k != abs && !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		if expectedRoot != nil && doc != nil && !e.docMatchesRootForMutation(doc, *expectedRoot) {
+			continue
+		}
+		delete(e.docs, k)
+		delete(e.compCache, k)
+		if e.activeFile == k {
+			e.activeFile = ""
+			e.cursorLine = 0
+			e.cursorCol = 0
+		}
+		if doc != nil {
+			doc.mu.Lock()
+			client := doc.lspClient
+			uri := doc.URI
+			langID := doc.LanguageID
+			rootDir := ""
+			if doc.origin.HasRoot {
+				rootDir = doc.origin.Root.RawDir
+			}
+			doc.lspClient = nil
+			doc.lspVersion = 0
+			doc.lastSyncedVer = 0
+			doc.lspOpenGen = 0
+			doc.mu.Unlock()
+			closedDocs = append(closedDocs, deletedDocCleanup{
+				abs:     k,
+				doc:     doc,
+				client:  client,
+				uri:     uri,
+				langID:  langID,
+				rootDir: rootDir,
+			})
+		}
+	}
 	for k := range e.aiEdited {
 		if k == abs || strings.HasPrefix(k, prefix) {
 			delete(e.aiEdited, k)
@@ -554,6 +1210,30 @@ func (e *Engine) DeletePath(relPath string) error {
 		}
 	}
 	e.mu.Unlock()
+	return closedDocs, aiRemoved
+}
+
+func (e *Engine) finishDeletedPathCleanup(abs string, closedDocs []deletedDocCleanup, aiRemoved bool) {
+	for _, c := range closedDocs {
+		e.clearPostfixCache(c.abs)
+		e.clearGoIfaceCache(c.abs)
+		e.ifaceGutter.clearPath(c.abs)
+		e.releaseEditorFiles(c.doc, "")
+		if c.doc.VirtualURI == "" {
+			client := c.client
+			if client == nil && c.doc.smallText() {
+				client = e.getLSPForDoc(c.doc)
+			}
+			if client != nil && c.uri != "" && !e.hasDifferentLiveDocOnClient(c.abs, c.doc, client) {
+				_ = client.DidClose(c.uri)
+			}
+			rootDir := c.rootDir
+			if rootDir == "" {
+				rootDir = e.RootDirForPath(c.abs)
+			}
+			e.maybeScheduleIdleLSPReapInRootWithTags(c.langID, rootDir, e.docLSPBuildTags(c.doc))
+		}
+	}
 	if aiRemoved {
 		e.scheduleCheckpointSave()
 	}
@@ -561,7 +1241,55 @@ func (e *Engine) DeletePath(relPath string) error {
 		e.invalidateEditorConfigCache()
 	}
 	e.notifyChange()
-	return nil
+}
+
+// DeletePath removes a file or directory from the workspace and closes any open
+// documents (including matching children for deleted directories). If the path
+// is already absent on disk, GUI stale-tab cleanup still succeeds when matching
+// open documents exist, while deleting a genuinely non-existent path returns
+// os.ErrNotExist.
+func (e *Engine) DeletePath(relPath string) error {
+	abs, rel, err := e.ensureWithinRoot(relPath)
+	if err != nil {
+		return err
+	}
+	if _, lErr := os.Lstat(abs); lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			// Preserve GUI tab cleanup when a previously open file was removed outside Gode.
+			prefix := abs + string(os.PathSeparator)
+			e.mu.RLock()
+			hasStaleOpen := false
+			for k := range e.docs {
+				if k == abs || strings.HasPrefix(k, prefix) {
+					hasStaleOpen = true
+					break
+				}
+			}
+			e.mu.RUnlock()
+			if !hasStaleOpen {
+				return fmt.Errorf("路径不存在: %s (%w)", rel, os.ErrNotExist)
+			}
+			release, err := e.reserveSourceWrite(abs)
+			if err != nil {
+				return err
+			}
+			defer release()
+			unlockMut, err := e.lockFSMutation(context.Background())
+			if err != nil {
+				return err
+			}
+			closedDocs, aiRemoved := e.cleanupDeletedPathStateLocked(abs, nil)
+			unlockMut()
+			e.finishDeletedPathCleanup(abs, closedDocs, aiRemoved)
+			return nil
+		}
+		return lErr
+	}
+	srcPre, err := e.CaptureFileSourcePrecondition(abs)
+	if err != nil {
+		return err
+	}
+	return e.DeletePathVerified(context.Background(), abs, srcPre)
 }
 
 // MarkAgentEdited flags absPath as modified by an MCP AI Agent for Passenger's review banner.
@@ -610,7 +1338,6 @@ func (e *Engine) RevertAgentEdit(absPath string) error {
 	defer release()
 	e.mu.RLock()
 	snap := e.aiBaselines[clean]
-	doc, ok := e.docs[clean]
 	e.mu.RUnlock()
 	if snap != nil {
 		sc := *snap
@@ -620,7 +1347,8 @@ func (e *Engine) RevertAgentEdit(absPath string) error {
 		e.notifyChange()
 		return nil
 	}
-	if !ok {
+	doc, ok := e.verifyCachedDocForPath(clean)
+	if !ok || doc == nil {
 		return errors.New("document not open")
 	}
 	origText := doc.Original.String()

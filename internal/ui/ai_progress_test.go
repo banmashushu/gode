@@ -31,7 +31,7 @@ func TestAgentProgressCard(t *testing.T) {
 	tt.Frame()
 	tt.Advance(200 * time.Millisecond)
 	tt.Frame()
-	for _, txt := range []string{"计划 1/3", "读取缓存逻辑", "定位失效原因", "验证修复", "排查缓存写入", "核对并发测试"} {
+	for _, txt := range []string{"计划 1/1", "梳理调用链", "计划 1/3", "读取缓存逻辑", "定位失效原因", "验证修复", "排查缓存写入", "核对并发测试"} {
 		if !tt.HasText(txt) {
 			t.Fatalf("missing %s in %v", txt, tt.Texts())
 		}
@@ -44,8 +44,12 @@ func TestAgentProgressCard(t *testing.T) {
 		t.Fatal("missing child result")
 	}
 	chatClick(t, tt, "计划 1/3")
-	if tt.HasText("验证修复") || !tt.HasText("定位失效原因") {
-		t.Fatal("collapsing the active plan should keep its current step")
+	if tt.HasText("验证修复") || !tt.HasText("定位失效原因") || !tt.HasText("梳理调用链") {
+		t.Fatal("collapsing the active plan should keep its current step and not collapse earlier turns")
+	}
+	chatClick(t, tt, "计划 1/1")
+	if tt.HasText("梳理调用链") || tt.HasText("验证修复") {
+		t.Fatal("collapsing the first plan should hide its step without affecting the second turn")
 	}
 	chatClick(t, tt, "计划 1/1")
 	if tt.HasText("验证修复") || !tt.HasText("梳理调用链") {
@@ -55,6 +59,78 @@ func TestAgentProgressCard(t *testing.T) {
 		t.Fatal("missing accessible stop")
 	}
 	rt.Running = false
+}
+
+func TestAgentProgressCardClaudeDesktopStyle(t *testing.T) {
+	app := chatTestApp(t)
+	s := app.ensureActiveAISession()
+	const intro = "先读这条 Slack 消息里的列表，再用手头的写入日志和明细逐条核对。"
+	s.Messages = []ai.Message{
+		{ID: "u1", Role: "user", Text: "看一下这条消息里面的列表，帮忙核对一下是否需要改", Done: true},
+		{
+			ID:        "a1",
+			Role:      "assistant",
+			PlanIntro: intro,
+			PlanSteps: []ai.PlanStep{
+				{Title: "读取 Slack 消息中的列表", Status: "in_progress"},
+				{Title: "对照写入日志和班次明细逐条核对", Status: "pending"},
+				{Title: "整理每条是否需要改的结论", Status: "pending"},
+			},
+			Blocks: []ai.ContentBlock{
+				{Type: "tool", Tool: &ai.ToolCallBlock{ID: "t1", Name: "mcp__gode__update_plan", DisplayVerb: "更新任务计划", InputJSON: `{"intro":"` + intro + `"}`}},
+				{Type: "text", Text: "正在读取 Slack 消息和日志明细。"},
+			},
+		},
+	}
+	rt := app.ai.mgr.GetRuntime(s.WorkspaceRoot, s.ID)
+	rt.Running = true
+	app.ai.width = 360
+	tt := ui.NewTester(app.view, 1360, 920)
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	tt.Frame()
+
+	for _, txt := range []string{intro, "读取 Slack 消息中的列表", "对照写入日志和班次明细逐条核对", "整理每条是否需要改的结论"} {
+		if !tt.HasText(txt) {
+			t.Fatalf("missing %q while streaming; texts=%v", txt, tt.Texts())
+		}
+	}
+	if tt.HasText("mcp__gode__update_plan") || tt.HasText("更新任务计划") {
+		t.Fatalf("raw update_plan tool row should be hidden when checklist card is shown; texts=%v", tt.Texts())
+	}
+	introRect, ok1 := tt.Find(intro)
+	proseRect, ok2 := tt.Find("正在读取 Slack 消息和日志明细。")
+	if !ok1 || !ok2 || introRect.Y <= proseRect.Y {
+		t.Fatalf("expected checklist card pinned at bottom below prose while streaming: intro=%+v(%v) prose=%+v(%v)", introRect, ok1, proseRect, ok2)
+	}
+
+	// Mark turn done: card stays pinned at the bottom and remains expanded by default.
+	rt.Running = false
+	s.Messages[1].Done = true
+	s.Messages[1].PlanSteps[0].Status = "done"
+	s.Messages[1].PlanSteps[1].Status = "done"
+	s.Messages[1].PlanSteps[2].Status = "done"
+	tt.Frame()
+
+	for _, txt := range []string{intro, "读取 Slack 消息中的列表", "整理每条是否需要改的结论"} {
+		if !tt.HasText(txt) {
+			t.Fatalf("completed card should remain expanded by default; missing %q in %v", txt, tt.Texts())
+		}
+	}
+	doneIntroRect, ok3 := tt.Find(intro)
+	doneProseRect, ok4 := tt.Find("正在读取 Slack 消息和日志明细。")
+	if !ok3 || !ok4 || doneIntroRect.Y <= doneProseRect.Y {
+		t.Fatalf("expected completed latest checklist card pinned at bottom below prose: intro=%+v(%v) prose=%+v(%v)", doneIntroRect, ok3, doneProseRect, ok4)
+	}
+	// Manual click collapses cleanly, second click re-expands with intro restored.
+	chatClick(t, tt, "计划 3/3")
+	if tt.HasText("整理每条是否需要改的结论") || !tt.HasText("计划 3/3") {
+		t.Fatalf("expected manual collapse to hide steps and show compact summary; texts=%v", tt.Texts())
+	}
+	chatClick(t, tt, "计划 3/3")
+	if !tt.HasText(intro) || !tt.HasText("整理每条是否需要改的结论") {
+		t.Fatalf("expected manual re-expand to restore intro and steps; texts=%v", tt.Texts())
+	}
 }
 
 type delegatedUIBackend struct {

@@ -44,7 +44,13 @@ func newRailTestApp(t *testing.T) (*App, *ui.Tester) {
 	})
 	app.plugins.installer = plugins.NewInstaller(base, app.plugins.mgr)
 	app.syncPluginMCPBridge()
-	t.Cleanup(func() { app.stopAllTimers(); app.closePlugins(); app.ai.mgr.Close(); eng.Close() })
+	t.Cleanup(func() {
+		app.stopAllTimers()
+		app.closePlugins()
+		app.ai.mgr.Close()
+		app.cleanupPerAppCaches()
+		eng.Close()
+	})
 	app.cfg.Theme = theme.Dark
 	app.ai.show = false
 	app.sidebarWidth = 180

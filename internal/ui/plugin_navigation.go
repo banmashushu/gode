@@ -19,6 +19,7 @@ const (
 	sidebarGit
 	sidebarDependencies
 	sidebarPlugins
+	sidebarAgents
 )
 
 const maxRecentTools = 12

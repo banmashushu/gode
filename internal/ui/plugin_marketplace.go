@@ -321,6 +321,39 @@ func (a *App) settingsPluginsInstalledTab(c *ui.Context, p theme.Palette) {
 		})
 	}
 	snaps := registry.List()
+	pluginSettingsCard(c, p, a.tr("插件视图渲染偏好", "Plugin Surface Rendering"), func() {
+		curPref := plugins.NormalizeRendererPreference(a.cfg.Plugins.RendererPreference)
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+			opts := [][2]string{
+				{plugins.RendererPreferencePlugin, a.tr("按插件默认", "Plugin Default")},
+				{plugins.RendererPreferenceNative, a.tr("优先原生渲染", "Prefer Native")},
+				{plugins.RendererPreferenceWebView, a.tr("优先 WebView", "Prefer WebView")},
+			}
+			for _, opt := range opts {
+				val, lbl := opt[0], opt[1]
+				if wincPillBtn(c, p, "pmk-rpref-"+val, lbl, curPref == val) && curPref != val {
+					if val == plugins.RendererPreferencePlugin {
+						a.cfg.Plugins.RendererPreference = ""
+					} else {
+						a.cfg.Plugins.RendererPreference = val
+					}
+					a.persistSettings()
+					a.syncPluginConfigSnapshot()
+				}
+			}
+			if n := len(a.cfg.Plugins.RendererOverrides); n > 0 {
+				ui.Box(c).Grow(1)
+				if wincPillBtn(c, p, "pmk-rpref-clear", fmt.Sprintf(a.tr("清除单项覆盖 (%d)", "Reset Per-View Overrides (%d)"), n), false) {
+					a.cfg.Plugins.RendererOverrides = nil
+					a.persistSettings()
+					a.syncPluginConfigSnapshot()
+				}
+			}
+		})
+		ui.Text(c, a.tr("仅对同时提供原生与 WebView 渲染器的插件生效；也可在面板或编辑器顶部栏按单个视图单独切换。",
+			"Applies to plugins offering both native and WebView renderers. You can also toggle per view in its title bar.")).
+			FontSize(10.5).TextColor(p.TextDim).Wrap()
+	})
 	if len(snaps) == 0 {
 		pluginSettingsCard(c, p, a.tr("已安装插件", "Installed Plugins"), func() {
 			ui.Text(c, a.tr("当前尚未安装任何插件。可前往「发现市场」安装，或在「插件源与本地加载」添加本地开发目录。",
@@ -1301,6 +1334,7 @@ func (a *App) uninstallPluginAsync(pluginID string) {
 	}
 	a.releaseFileEditors(pluginID)
 	a.clearPluginEditorDefaults(pluginID)
+	a.clearPluginRendererOverrides(pluginID)
 	a.clearPluginUIOnDisableOrUninstall(pluginID, true)
 	ins := a.plugins.installer
 	go func() {

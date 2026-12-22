@@ -88,6 +88,7 @@ func NewWithOptions(svc engine.Service, opts ServerOptions) *mcp.Server {
 	}, nil)
 
 	registerWorkspaceTools(srv, wrapped)
+	registerPlanTools(srv, wrapped)
 	if opts.Windows != nil {
 		registerMultiWindowTools(srv, wrapped, opts.Windows, opts.SessionRouter)
 	}
@@ -103,6 +104,158 @@ func NewWithOptions(svc engine.Service, opts ServerOptions) *mcp.Server {
 	return srv
 }
 
+// ensureToolDeferredMeta defaults MCP tools to deferred loading behind Claude's
+// ToolSearch (`_meta["anthropic/alwaysLoad"] = false`) unless a tool explicitly
+// opts in (such as `update_plan`), so enabling server-level `alwaysLoad: true`
+// keeps only lightweight core tools in the Turn-1 prompt without token bloat.
+func ensureToolDeferredMeta(tool *mcp.Tool) {
+	if tool == nil {
+		return
+	}
+	if tool.Meta == nil {
+		tool.Meta = mcp.Meta{}
+	}
+	if _, ok := tool.Meta["anthropic/alwaysLoad"]; !ok {
+		tool.Meta["anthropic/alwaysLoad"] = false
+	}
+}
+
+// addPreparedGuardedTool registers an MCP tool that validates and prepares an
+// immutable execution plan BEFORE requesting Passenger permission (so invalid
+// inputs, missing destructive sources, or occupied destinations fail fast
+// without prompting) and consumes that exact frozen plan after permission is
+// granted.
+func addPreparedGuardedTool[In any, Plan any](
+	srv *mcp.Server,
+	svc engine.Service,
+	tool *mcp.Tool,
+	risk string, // "", "write", "debug", "exec"
+	prepare func(ctx context.Context, args In) (Plan, error),
+	exec func(ctx context.Context, args In, plan Plan) (*mcp.CallToolResult, error),
+) {
+	ensureToolDeferredMeta(tool)
+	source, skipExternalPerm := serviceCallPolicy(svc)
+	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
+		start := time.Now()
+		argsBytes, _ := json.Marshal(args)
+		argsStr := string(argsBytes)
+		if argsStr == "null" || argsStr == "{}" {
+			argsStr = ""
+		}
+
+		if pw, ok := svc.(*policyWrappedService); ok {
+			ctx = engine.WithReviewSource(ctx, pw.reviewSource)
+		}
+
+		plan, err := prepare(ctx, args)
+		if err != nil {
+			_ = svc.RecordMCPCall(context.Background(), engine.MCPCallRecord{
+				Tool:       tool.Name,
+				Args:       argsStr,
+				DurationMs: time.Since(start).Milliseconds(),
+				Status:     "error",
+				Source:     source,
+				Error:      err.Error(),
+			})
+			return errResult(err), nil, nil
+		}
+
+		if risk != "" && !skipExternalPerm {
+			if err := svc.RequestMCPPermission(ctx, tool.Name, risk, argsStr); err != nil {
+				status := "error"
+				if strings.Contains(err.Error(), "denied") {
+					status = "denied"
+				}
+				_ = svc.RecordMCPCall(context.Background(), engine.MCPCallRecord{
+					Tool:       tool.Name,
+					Args:       argsStr,
+					DurationMs: time.Since(start).Milliseconds(),
+					Status:     status,
+					Source:     source,
+					Error:      err.Error(),
+				})
+				return errResult(err), nil, nil
+			}
+		}
+
+		res, err := exec(ctx, args, plan)
+		rec := engine.MCPCallRecord{
+			Tool:       tool.Name,
+			Args:       argsStr,
+			DurationMs: time.Since(start).Milliseconds(),
+			Status:     "ok",
+			Source:     source,
+		}
+		if err != nil {
+			rec.Status = "error"
+			rec.Error = err.Error()
+			_ = svc.RecordMCPCall(context.Background(), rec)
+			return errResult(err), nil, nil
+		}
+		if res != nil && res.IsError {
+			rec.Status = "error"
+		}
+		_ = svc.RecordMCPCall(context.Background(), rec)
+		return res, nil, nil
+	})
+}
+
+type verifiedWorkspaceFileService interface {
+	CaptureFileSourcePrecondition(path string) (engine.FileSourcePrecondition, error)
+	CaptureFileDestPrecondition(path string) (engine.FileDestPrecondition, error)
+	CreateWorkspaceFileVerified(ctx context.Context, relPath, content string, dest engine.FileDestPrecondition) (string, error)
+	RenameWorkspacePathVerified(ctx context.Context, oldRel, newRel string, src engine.FileSourcePrecondition, dest engine.FileDestPrecondition) (string, error)
+	DeleteWorkspacePathVerified(ctx context.Context, relPath string, src engine.FileSourcePrecondition) error
+}
+
+type preparedWorkspaceFilePlan struct {
+	vf          verifiedWorkspaceFileService
+	router      *RoutingService
+	routeEpoch  uint64
+	pinnedHint  string
+	srcPrecond  engine.FileSourcePrecondition
+	hasSrc      bool
+	destPrecond engine.FileDestPrecondition
+	hasDest     bool
+}
+
+func resolveVerifiedWorkspaceFilePlan(svc engine.Service, paths ...string) (preparedWorkspaceFilePlan, error) {
+	rawSvc := unwrapService(svc)
+	if vf, ok := rawSvc.(verifiedWorkspaceFileService); ok {
+		return preparedWorkspaceFilePlan{vf: vf}, nil
+	}
+	if rs, ok := rawSvc.(*RoutingService); ok {
+		eng, err := rs.resolvePath(paths...)
+		if err != nil {
+			return preparedWorkspaceFilePlan{}, err
+		}
+		rs.mu.RLock()
+		epoch := rs.routeEpoch.Load()
+		hint := rs.pinnedHint
+		rs.mu.RUnlock()
+		return preparedWorkspaceFilePlan{
+			vf:         eng,
+			router:     rs,
+			routeEpoch: epoch,
+			pinnedHint: hint,
+		}, nil
+	}
+	return preparedWorkspaceFilePlan{}, nil
+}
+
+func (p preparedWorkspaceFilePlan) verifyRouterStable() error {
+	if p.router == nil {
+		return nil
+	}
+	p.router.mu.RLock()
+	drifted := p.router.routeEpoch.Load() != p.routeEpoch || p.router.pinnedHint != p.pinnedHint
+	p.router.mu.RUnlock()
+	if drifted {
+		return fmt.Errorf("target workspace window routing changed while waiting for MCP permission")
+	}
+	return nil
+}
+
 // addGuardedTool registers an MCP tool wrapped with Passenger permission brokering
 // (when risk != "" and caller is external) and live MCP Activity Log recording.
 func addGuardedTool[In any](
@@ -112,6 +265,7 @@ func addGuardedTool[In any](
 	risk string, // "", "write", "debug", "exec"
 	fn func(ctx context.Context, args In) (*mcp.CallToolResult, error),
 ) {
+	ensureToolDeferredMeta(tool)
 	source, skipExternalPerm := serviceCallPolicy(svc)
 	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
 		start := time.Now()
@@ -1007,11 +1161,39 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 		Path    string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute path of the new file"`
 		Content string `json:"content,omitempty" jsonschema:"optional initial UTF-8 file contents"`
 	}
-	addGuardedTool(srv, svc, &mcp.Tool{
+	addPreparedGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "workspace_create_file",
 		Description: "Create a new file safely inside any mounted workspace root (protected by Passenger permission guard).",
-	}, "write", func(ctx context.Context, args createFileArgs) (*mcp.CallToolResult, error) {
-		rel, err := svc.CreateWorkspaceFile(ctx, args.Path, args.Content)
+	}, "write", func(_ context.Context, args createFileArgs) (preparedWorkspaceFilePlan, error) {
+		if strings.TrimSpace(args.Path) == "" {
+			return preparedWorkspaceFilePlan{}, fmt.Errorf("path is required for workspace_create_file")
+		}
+		plan, err := resolveVerifiedWorkspaceFilePlan(svc, args.Path)
+		if err != nil {
+			return preparedWorkspaceFilePlan{}, err
+		}
+		if plan.vf != nil {
+			dest, err := plan.vf.CaptureFileDestPrecondition(args.Path)
+			if err != nil {
+				return preparedWorkspaceFilePlan{}, err
+			}
+			plan.destPrecond = dest
+			plan.hasDest = true
+		}
+		return plan, nil
+	}, func(ctx context.Context, args createFileArgs, plan preparedWorkspaceFilePlan) (*mcp.CallToolResult, error) {
+		if err := plan.verifyRouterStable(); err != nil {
+			return nil, err
+		}
+		var (
+			rel string
+			err error
+		)
+		if plan.vf != nil && plan.hasDest {
+			rel, err = plan.vf.CreateWorkspaceFileVerified(ctx, args.Path, args.Content, plan.destPrecond)
+		} else {
+			rel, err = svc.CreateWorkspaceFile(ctx, args.Path, args.Content)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1022,11 +1204,64 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 		OldPath string `json:"old_path" jsonschema:"existing workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute path"`
 		NewPath string `json:"new_path" jsonschema:"target workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute path"`
 	}
-	addGuardedTool(srv, svc, &mcp.Tool{
+	addPreparedGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "workspace_rename_path",
 		Description: "Rename or move a file/directory safely inside mounted workspace roots (workspace root folders themselves cannot be renamed).",
-	}, "write", func(ctx context.Context, args renamePathArgs) (*mcp.CallToolResult, error) {
-		rel, err := svc.RenameWorkspacePath(ctx, args.OldPath, args.NewPath)
+	}, "write", func(_ context.Context, args renamePathArgs) (preparedWorkspaceFilePlan, error) {
+		if strings.TrimSpace(args.OldPath) == "" || strings.TrimSpace(args.NewPath) == "" {
+			return preparedWorkspaceFilePlan{}, fmt.Errorf("old_path and new_path are required for workspace_rename_path")
+		}
+		plan, err := resolveVerifiedWorkspaceFilePlan(svc, args.OldPath, args.NewPath)
+		if err != nil {
+			return preparedWorkspaceFilePlan{}, err
+		}
+		if plan.vf != nil {
+			src, err := plan.vf.CaptureFileSourcePrecondition(args.OldPath)
+			if err != nil {
+				return preparedWorkspaceFilePlan{}, err
+			}
+			plan.srcPrecond = src
+			plan.hasSrc = true
+
+			samePath := false
+			if resolver, ok := plan.vf.(interface {
+				ResolvePath(string) (string, string, error)
+			}); ok {
+				oldAbs, _, oErr := resolver.ResolvePath(args.OldPath)
+				newAbs, _, nErr := resolver.ResolvePath(args.NewPath)
+				if oErr == nil && nErr == nil && filepath.Clean(oldAbs) == filepath.Clean(newAbs) {
+					samePath = true
+				}
+			}
+			if samePath {
+				plan.destPrecond = engine.FileDestPrecondition{
+					Root:         src.Root,
+					MustNotExist: false,
+				}
+				plan.hasDest = true
+			} else {
+				dest, err := plan.vf.CaptureFileDestPrecondition(args.NewPath)
+				if err != nil {
+					return preparedWorkspaceFilePlan{}, err
+				}
+				plan.destPrecond = dest
+				plan.hasDest = true
+			}
+		}
+		return plan, nil
+	}, func(ctx context.Context, args renamePathArgs, plan preparedWorkspaceFilePlan) (*mcp.CallToolResult, error) {
+		if err := plan.verifyRouterStable(); err != nil {
+			return nil, err
+		}
+		var (
+			rel string
+			err error
+		)
+		if plan.vf != nil && plan.hasSrc && plan.hasDest {
+			rel, err = plan.vf.RenameWorkspacePathVerified(ctx, args.OldPath, args.NewPath, plan.srcPrecond, plan.destPrecond)
+		} else {
+			rel, err = svc.RenameWorkspacePath(ctx, args.OldPath, args.NewPath)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -1036,11 +1271,37 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	type deletePathArgs struct {
 		Path string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute path to delete"`
 	}
-	addGuardedTool(srv, svc, &mcp.Tool{
+	addPreparedGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "workspace_delete_path",
 		Description: "Delete a file or directory safely inside mounted workspace roots (workspace root folders themselves are protected and cannot be deleted).",
-	}, "write", func(ctx context.Context, args deletePathArgs) (*mcp.CallToolResult, error) {
-		if err := svc.DeleteWorkspacePath(ctx, args.Path); err != nil {
+	}, "write", func(_ context.Context, args deletePathArgs) (preparedWorkspaceFilePlan, error) {
+		if strings.TrimSpace(args.Path) == "" {
+			return preparedWorkspaceFilePlan{}, fmt.Errorf("path is required for workspace_delete_path")
+		}
+		plan, err := resolveVerifiedWorkspaceFilePlan(svc, args.Path)
+		if err != nil {
+			return preparedWorkspaceFilePlan{}, err
+		}
+		if plan.vf != nil {
+			src, err := plan.vf.CaptureFileSourcePrecondition(args.Path)
+			if err != nil {
+				return preparedWorkspaceFilePlan{}, err
+			}
+			plan.srcPrecond = src
+			plan.hasSrc = true
+		}
+		return plan, nil
+	}, func(ctx context.Context, args deletePathArgs, plan preparedWorkspaceFilePlan) (*mcp.CallToolResult, error) {
+		if err := plan.verifyRouterStable(); err != nil {
+			return nil, err
+		}
+		var err error
+		if plan.vf != nil && plan.hasSrc {
+			err = plan.vf.DeleteWorkspacePathVerified(ctx, args.Path, plan.srcPrecond)
+		} else {
+			err = svc.DeleteWorkspacePath(ctx, args.Path)
+		}
+		if err != nil {
 			return nil, err
 		}
 		return jsonResult(map[string]string{"deleted": args.Path}), nil
@@ -1344,14 +1605,87 @@ func registerGitTools(srv *mcp.Server, svc engine.Service) {
 		Paths []string `json:"paths" jsonschema:"list of file paths to stage ('<rootName>/<relPath>', absolute paths, or root-local paths paired with root)"`
 		Root  string   `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (auto-detected per path when omitted)"`
 	}
-	addGuardedTool(srv, svc, &mcp.Tool{
+	stageTool := &mcp.Tool{
 		Name:        "git_stage",
 		Description: "Stage one or more files into their owning Git index (supports files across multiple mounted repositories).",
-	}, "write", func(ctx context.Context, args stageArgs) (*mcp.CallToolResult, error) {
-		if err := svc.GitStage(ctx, args.Paths, args.Root); err != nil {
-			return nil, err
+	}
+	ensureToolDeferredMeta(stageTool)
+	stageSource, stageSkipExternalPerm := serviceCallPolicy(svc)
+	mcp.AddTool(srv, stageTool, func(ctx context.Context, req *mcp.CallToolRequest, args stageArgs) (*mcp.CallToolResult, any, error) {
+		start := time.Now()
+		rawArgs := ""
+		if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
+			rawArgs = string(req.Params.Arguments)
 		}
-		return jsonResult(map[string]any{"staged": args.Paths}), nil
+		argsBytes, _ := json.Marshal(args)
+		argsStr := string(argsBytes)
+		if argsStr == "null" || argsStr == "{}" {
+			argsStr = ""
+		}
+		recordErr := func(status string, err error) (*mcp.CallToolResult, any, error) {
+			_ = svc.RecordMCPCall(context.Background(), engine.MCPCallRecord{
+				Tool:       stageTool.Name,
+				Args:       argsStr,
+				DurationMs: time.Since(start).Milliseconds(),
+				Status:     status,
+				Source:     stageSource,
+				Error:      err.Error(),
+			})
+			return errResult(err), nil, nil
+		}
+
+		// Strictly validate raw JSON arguments so null, numbers, objects, or
+		// empty strings inside paths are never silently dropped or coerced.
+		if err := validateStrictMCPGitStageArgs(rawArgs, args.Paths, args.Root); err != nil {
+			return recordErr("error", err)
+		}
+
+		if pw, ok := svc.(*policyWrappedService); ok {
+			ctx = engine.WithReviewSource(ctx, pw.reviewSource)
+		}
+		ctx = engine.WithGitStageCallerKey(ctx, "mcp:"+stageSource)
+
+		if planner, ok := unwrapService(svc).(engine.GitStagePlanService); ok {
+			handle, err := planner.PrepareGitStageHandle(ctx, args.Paths, args.Root)
+			if err != nil {
+				return recordErr("error", err)
+			}
+			if !stageSkipExternalPerm {
+				permPayload, _ := json.Marshal(map[string]any{
+					"paths":            args.Paths,
+					"root":             args.Root,
+					"plan_id":          handle.PlanID,
+					"plan_fingerprint": handle.Fingerprint,
+					"summary":          handle.Summary,
+				})
+				if err := svc.RequestMCPPermission(ctx, stageTool.Name, "write", string(permPayload)); err != nil {
+					status := "error"
+					if strings.Contains(err.Error(), "denied") {
+						status = "denied"
+					}
+					return recordErr(status, err)
+				}
+			}
+			if err := planner.ExecuteGitStageHandle(ctx, handle.HandleID); err != nil {
+				return recordErr("error", err)
+			}
+		} else {
+			if !stageSkipExternalPerm {
+				return recordErr("error", fmt.Errorf("git_stage requires immutable plan service for permission-guarded staging"))
+			}
+			if err := svc.GitStage(ctx, args.Paths, args.Root); err != nil {
+				return recordErr("error", err)
+			}
+		}
+
+		_ = svc.RecordMCPCall(context.Background(), engine.MCPCallRecord{
+			Tool:       stageTool.Name,
+			Args:       argsStr,
+			DurationMs: time.Since(start).Milliseconds(),
+			Status:     "ok",
+			Source:     stageSource,
+		})
+		return jsonResult(map[string]any{"staged": args.Paths}), nil, nil
 	})
 
 	type commitArgs struct {
@@ -1370,6 +1704,86 @@ func registerGitTools(srv *mcp.Server, svc engine.Service) {
 			res["root"] = strings.TrimSpace(args.Root)
 		}
 		return jsonResult(res), nil
+	})
+}
+
+func validateStrictMCPGitStageArgs(rawArgs string, paths []string, root string) error {
+	if strings.ContainsRune(root, '\x00') {
+		return fmt.Errorf("git_stage root contains invalid NUL byte")
+	}
+	if strings.TrimSpace(rawArgs) != "" {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(rawArgs), &obj); err != nil {
+			return fmt.Errorf("invalid git_stage arguments JSON: %w", err)
+		}
+		rawPaths, ok := obj["paths"]
+		if !ok {
+			return fmt.Errorf("git_stage paths must be a non-empty array of strings")
+		}
+		trimmedPaths := strings.TrimSpace(string(rawPaths))
+		if trimmedPaths == "" || trimmedPaths == "null" {
+			return fmt.Errorf("git_stage paths must be a non-empty array of strings")
+		}
+		var items []json.RawMessage
+		if err := json.Unmarshal(rawPaths, &items); err != nil {
+			return fmt.Errorf("git_stage paths must be an array of strings: %w", err)
+		}
+		if len(items) == 0 {
+			return fmt.Errorf("git_stage paths must not be empty")
+		}
+		for i, item := range items {
+			t := strings.TrimSpace(string(item))
+			if t == "" || t[0] != '"' {
+				return fmt.Errorf("git_stage paths[%d] must be a non-empty string", i)
+			}
+		}
+		if rawRoot, hasRoot := obj["root"]; hasRoot {
+			tr := strings.TrimSpace(string(rawRoot))
+			if tr != "" && tr != "null" && tr[0] != '"' {
+				return fmt.Errorf("git_stage root must be a string")
+			}
+		}
+	}
+	return engine.ValidateGitStagePaths(paths)
+}
+
+func registerPlanTools(srv *mcp.Server, svc engine.Service) {
+	type planItemArg struct {
+		Content string `json:"content,omitempty" jsonschema:"concise step title in the user's language"`
+		Title   string `json:"title,omitempty" jsonschema:"alias for content"`
+		Status  string `json:"status,omitempty" jsonschema:"step status: pending, in_progress, done, completed, or failed"`
+	}
+	type updatePlanArgs struct {
+		Intro       string        `json:"intro,omitempty" jsonschema:"short 1-sentence overview in the user's language displayed at the top of the checklist card"`
+		Explanation string        `json:"explanation,omitempty" jsonschema:"alias for intro"`
+		Items       []planItemArg `json:"items,omitempty" jsonschema:"ordered checklist items (set the first active item to in_progress)"`
+		Steps       []planItemArg `json:"steps,omitempty" jsonschema:"alias for items"`
+		Advance     bool          `json:"advance,omitempty" jsonschema:"mark the current in_progress item done and start the next pending item"`
+		Done        []int         `json:"done,omitempty" jsonschema:"1-based item numbers to mark done"`
+		Start       int           `json:"start,omitempty" jsonschema:"1-based item number to mark in_progress"`
+		Fail        int           `json:"fail,omitempty" jsonschema:"1-based item number to mark failed"`
+	}
+	addGuardedTool(srv, svc, &mcp.Tool{
+		Name: "update_plan",
+		Meta: mcp.Meta{"anthropic/alwaysLoad": true},
+		Description: "Keep the task list card Gode shows right under the user's message while you work. Every request that edits files or runs more than one tool/command gets one (investigate-then-fix, deploy/check logs, compare docs, implement-and-test, anything multi-step); only a single-command answer or pure conversation does not.\n\n" +
+			"Never spend a message on this tool alone: send it IN PARALLEL in the same message as another tool call, so it costs zero extra round trips.\n" +
+			"- First call: with the VERY FIRST tool call of the turn (even one that only reads or searches): {\"intro\": \"...\", \"items\": [...]} — a concise 1-sentence intro in the user's language and 2-5 short imperative items (no numbering), marking the step you are starting \"in_progress\" and the rest \"pending\".\n" +
+			"- Next step: {\"advance\": true} alongside the tool call that begins the next step (marks the current in_progress item done and starts the next pending item).\n" +
+			"- Out of order: {\"done\": [1, 2], \"start\": 3} or {\"fail\": 2} (1-based).\n" +
+			"- Plan changed: send {\"items\": [...]} again with the updated whole list.",
+	}, "", func(_ context.Context, args updatePlanArgs) (*mcp.CallToolResult, error) {
+		count := len(args.Items)
+		if count == 0 {
+			count = len(args.Steps)
+		}
+		if count > 0 {
+			return textResult(fmt.Sprintf("Checklist updated (%d items).", count)), nil
+		}
+		if args.Advance || len(args.Done) > 0 || args.Start > 0 || args.Fail > 0 || strings.TrimSpace(args.Intro) != "" || strings.TrimSpace(args.Explanation) != "" {
+			return textResult("Checklist updated."), nil
+		}
+		return nil, fmt.Errorf("update_plan requires items/steps, intro, advance, done, start, or fail")
 	})
 }
 

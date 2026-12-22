@@ -110,6 +110,8 @@ const (
 	ActionToggleAI          ActionID = "ToggleAIAgent"
 	ActionSendSelectionToAI ActionID = "SendSelectionToAI"
 	ActionInlineAIEdit      ActionID = "InlineAIEdit"
+	ActionToggleAgents      ActionID = "ToggleAgentsSidebar"
+	ActionDelegateAgent     ActionID = "DelegateParallelAgent"
 )
 
 // Binding describes a single shortcut entry shown in Settings → Keymap.
@@ -255,6 +257,8 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionToggleAI, Label: "展开/收起 AI Agent 侧栏", Category: "AI", Stroke: "⌘I"},
 			{ID: ActionSendSelectionToAI, Label: "发送当前选区到 AI 侧栏", Category: "AI", Stroke: "⇧⌘L"},
 			{ID: ActionInlineAIEdit, Label: "编辑器内联 AI 编辑 (Inline AI Edit)", Category: "AI", Stroke: "⌥⌘K"},
+			{ID: ActionToggleAgents, Label: "展开/收起并行代理侧栏 (Agents)", Category: "AI", Stroke: "⌥⌘A"},
+			{ID: ActionDelegateAgent, Label: "派发任务给并行代理 (Delegate Agent)", Category: "AI", Stroke: "⌥⇧⌘A"},
 		}
 	case "vscode":
 		list = []Binding{
@@ -355,6 +359,8 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionToggleAI, Label: "展开/收起 AI Agent 侧栏", Category: "AI", Stroke: "⌘I"},
 			{ID: ActionSendSelectionToAI, Label: "发送当前选区到 AI 侧栏", Category: "AI", Stroke: "⇧⌘L"},
 			{ID: ActionInlineAIEdit, Label: "编辑器内联 AI 编辑 (Inline AI Edit)", Category: "AI", Stroke: "⌥⌘K"},
+			{ID: ActionToggleAgents, Label: "展开/收起并行代理侧栏 (Agents)", Category: "AI", Stroke: "⌥⌘A"},
+			{ID: ActionDelegateAgent, Label: "派发任务给并行代理 (Delegate Agent)", Category: "AI", Stroke: "⌥⇧⌘A"},
 		}
 	default: // "idea" (GoLand / IntelliJ IDEA macOS)
 		list = []Binding{
@@ -455,6 +461,8 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionToggleAI, Label: "展开/收起 AI Agent 侧栏 (AI Agent)", Category: "AI", Stroke: "⌘I"},
 			{ID: ActionSendSelectionToAI, Label: "发送当前选区到 AI 侧栏", Category: "AI", Stroke: "⇧⌘L"},
 			{ID: ActionInlineAIEdit, Label: "编辑器内联 AI 编辑 (Inline AI Edit)", Category: "AI", Stroke: "⌥⌘K"},
+			{ID: ActionToggleAgents, Label: "展开/收起并行代理侧栏 (Agents)", Category: "AI", Stroke: "⌥⌘A"},
+			{ID: ActionDelegateAgent, Label: "派发任务给并行代理 (Delegate Agent)", Category: "AI", Stroke: "⌥⇧⌘A"},
 		}
 	}
 	if ctrlIsCmd {

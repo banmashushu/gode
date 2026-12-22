@@ -219,10 +219,11 @@ func (tx *DevelopmentChange) start(ctx context.Context) error {
 	check := func(ref ExtensionRef) bool {
 		// A missing platform feature must not disable unrelated editors.
 		// Require the runtime to honor every statically supported entry.
-		if _, err := tx.registry.selectProvider(ref, false, m.hostCapabilities); err != nil {
+		pref := m.rendererPreferenceFor(ref)
+		if _, err := tx.registry.selectProviderWithPreference(ref, false, m.hostCapabilities, pref); err != nil {
 			return true
 		}
-		_, err := tx.registry.selectProvider(ref, false, p.instance.providerCapabilities(ref))
+		_, err := tx.registry.selectProviderWithPreference(ref, false, p.instance.providerCapabilities(ref), pref)
 		return err == nil
 	}
 	for _, editor := range tx.registry.Editors.Entries() {

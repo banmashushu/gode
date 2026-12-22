@@ -71,29 +71,31 @@ var nextInstanceGeneration atomic.Uint64
 
 // Manager discovers, supervises, and routes requests across installed Gode plugins.
 type Manager struct {
-	development      map[string]*catalogPlugin
-	pendingDev       *DevelopmentChange
-	deferReload      bool
-	rootEpoch        atomic.Uint64
-	reloadMu         sync.Mutex
-	mu               sync.RWMutex
-	closed           atomic.Bool
-	catalogVersion   atomic.Uint64
-	userDir          string
-	devDirs          []string
-	bundledDirs      []string
-	assets           *AssetCache
-	cfgProvider      ConfigProvider
-	postNotification func(func())
-	onNotify         func(pluginID string, n godeplugin.HostNotifyParams)
-	onPersistState   func(pluginID string, st godeplugin.HostPersistStateParams)
-	onChange         func()
-	onInvalidate     func(*EditorSession, godeplugin.Invalidation)
-	registry         *ExtensionRegistry
-	editorSessions   map[*EditorSession]struct{}
-	hostCapabilities []string
-	extensionGrants  func(string, PluginSource, godeplugin.Manifest) ([]string, bool)
-	toolIndex        map[string]*catalogPlugin
+	development       map[string]*catalogPlugin
+	pendingDev        *DevelopmentChange
+	deferReload       bool
+	rootEpoch         atomic.Uint64
+	reloadMu          sync.Mutex
+	mu                sync.RWMutex
+	closed            atomic.Bool
+	catalogVersion    atomic.Uint64
+	userDir           string
+	devDirs           []string
+	bundledDirs       []string
+	assets            *AssetCache
+	cfgProvider       ConfigProvider
+	postNotification  func(func())
+	onNotify          func(pluginID string, n godeplugin.HostNotifyParams)
+	onPersistState    func(pluginID string, st godeplugin.HostPersistStateParams)
+	onChange          func()
+	onInvalidate      func(*EditorSession, godeplugin.Invalidation)
+	registry          *ExtensionRegistry
+	editorSessions    map[*EditorSession]struct{}
+	hostCapabilities  []string
+	rendererPref      string
+	rendererOverrides map[string]string
+	extensionGrants   func(string, PluginSource, godeplugin.Manifest) ([]string, bool)
+	toolIndex         map[string]*catalogPlugin
 }
 
 // ManagerOptions configures plugin discovery directories and callbacks.

@@ -8,24 +8,185 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-
-	"gode/internal/git"
 )
 
-func canonicalSchedulePath(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		abs = p
+// isEmptyFSPath reports whether p is empty or consists solely of whitespace
+// that does not correspond to an actual filesystem entry. Legitimate paths
+// containing leading or trailing whitespace (e.g. ".../repo ") are preserved
+// verbatim and never trimmed.
+func isEmptyFSPath(p string) bool {
+	if p == "" {
+		return true
 	}
-	path := git.CanonicalPath(abs)
+	if strings.TrimSpace(p) == "" {
+		_, err := os.Lstat(p)
+		return err != nil
+	}
+	return false
+}
+
+func rawFSPath(p string) string {
+	if isEmptyFSPath(p) {
+		return ""
+	}
+	return p
+}
+
+func containsDotDot(p string) bool {
+	for start := 0; start < len(p); {
+		for start < len(p) && (os.IsPathSeparator(p[start]) || p[start] == '/') {
+			start++
+		}
+		end := start
+		for end < len(p) && !os.IsPathSeparator(p[end]) && p[end] != '/' {
+			end++
+		}
+		if end > start && p[start:end] == ".." {
+			return true
+		}
+		start = end
+	}
+	return false
+}
+
+// safeCleanFSPath cleans p without stripping leading/trailing whitespace and
+// without lexically collapsing "<symlink>/.." into the wrong parent directory.
+func safeCleanFSPath(p string) string {
+	if isEmptyFSPath(p) {
+		return ""
+	}
+	cleaned := filepath.Clean(p)
+	if !containsDotDot(p) {
+		return cleaned
+	}
+	if sameCanonicalWorkspaceDir(p, cleaned) {
+		return cleaned
+	}
+	if canon := canonicalSchedulePath(p); canon != "" {
+		return canon
+	}
+	return cleaned
+}
+
+// makeAbsRawPath makes p absolute without calling filepath.Clean, so any
+// "<symlink>/.." segments remain intact for OS symlink resolution.
+func makeAbsRawPath(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(p); vol != "" {
+			if volBase, err := filepath.Abs(vol + "."); err == nil && volBase != "" {
+				rest := p[len(vol):]
+				if strings.HasSuffix(volBase, string(filepath.Separator)) {
+					return volBase + rest
+				}
+				return volBase + string(filepath.Separator) + rest
+			}
+			return p
+		}
+		if os.IsPathSeparator(p[0]) {
+			if wd, err := os.Getwd(); err == nil && wd != "" {
+				if vol := filepath.VolumeName(wd); vol != "" {
+					return vol + p
+				}
+			}
+			return p
+		}
+	}
+	wd, err := os.Getwd()
+	if err != nil || wd == "" {
+		return p
+	}
+	if strings.HasSuffix(wd, string(filepath.Separator)) {
+		return wd + p
+	}
+	return wd + string(filepath.Separator) + p
+}
+
+// splitRawPathLast splits off the final raw path component without invoking
+// filepath.Clean or filepath.Dir, preserving "<symlink>/.." prefixes and
+// leading/trailing whitespace in component names.
+func splitRawPathLast(p string) (parent, base string, ok bool) {
+	volLen := len(filepath.VolumeName(p))
+	rootEnd := volLen
+	for rootEnd < len(p) && os.IsPathSeparator(p[rootEnd]) {
+		rootEnd++
+	}
+	end := len(p)
+	for end > rootEnd && os.IsPathSeparator(p[end-1]) {
+		end--
+	}
+	if end <= rootEnd {
+		return "", "", false
+	}
+	sep := end - 1
+	for sep >= rootEnd && !os.IsPathSeparator(p[sep]) {
+		sep--
+	}
+	base = p[sep+1 : end]
+	if sep < rootEnd {
+		parent = p[:rootEnd]
+	} else {
+		pEnd := sep
+		for pEnd > rootEnd && os.IsPathSeparator(p[pEnd-1]) {
+			pEnd--
+		}
+		parent = p[:pEnd]
+	}
+	if parent == "" {
+		return "", "", false
+	}
+	return parent, base, true
+}
+
+func evalCanonicalRawPath(raw string) string {
+	if resolved, err := filepath.EvalSymlinks(raw); err == nil {
+		return filepath.Clean(resolved)
+	}
+	cur := raw
+	var tail []string
+	for {
+		parent, base, ok := splitRawPathLast(cur)
+		if !ok {
+			return filepath.Clean(raw)
+		}
+		tail = append(tail, base)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
+func canonicalSchedulePath(p string) string {
+	if isEmptyFSPath(p) {
+		return ""
+	}
+	raw := makeAbsRawPath(p)
+	if runtime.GOOS == "darwin" {
+		// APFS can be either case-sensitive or case-insensitive. Resolve
+		// symlinks (including "<symlink>/..") and recover exact on-disk
+		// spelling in O(1) via realpath(3) before any lexical Clean.
+		if fast, ok := darwinCanonicalPath(raw); ok {
+			return fast
+		}
+	}
+	path := evalCanonicalRawPath(raw)
 	if runtime.GOOS == "windows" {
 		path = strings.ToLower(path)
 	}
 	if runtime.GOOS == "darwin" {
-		// APFS can be either case-sensitive or case-insensitive. Recover the
-		// directory entry's actual spelling instead of unconditionally folding it.
 		parent := string(filepath.Separator)
 		for _, part := range strings.Split(strings.TrimPrefix(path, parent), parent) {
+			if part == "" {
+				continue
+			}
 			want := filepath.Join(parent, part)
 			info, err := os.Stat(want)
 			if err == nil {
@@ -63,7 +224,7 @@ func legacyScheduleDirs(base, opened, canonical, dir string) []string {
 	// through the shell. Discover either historical spelling on first open.
 	if runtime.GOOS == "darwin" && strings.HasPrefix(canonical, "/private/") {
 		alias := strings.TrimPrefix(canonical, "/private")
-		if git.SamePath(alias, canonical) {
+		if sameCanonicalWorkspaceDir(alias, canonical) {
 			add(alias)
 		}
 	}

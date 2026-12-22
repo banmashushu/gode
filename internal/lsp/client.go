@@ -216,33 +216,12 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = absRoot
-	env := os.Environ()
-	env = ensureEnvPathDir(env, filepath.Dir(binPath))
+	env := applyServerEnv(os.Environ(), cfg, binPath)
 	var initBuildFlags []string
 	readyStatus := "ready"
-	if strings.EqualFold(baseCmd, "gopls") {
-		if goBin := ResolveBinary("go"); goBin != "" {
-			env = ensureEnvPathDir(env, filepath.Dir(goBin))
-		}
-		env = applyGoplsMemoryEnv(env, cfg.MemoryLimit)
-	} else if strings.EqualFold(baseCmd, "jdtls") {
-		if javaBin, _ := ResolveJavaRuntime(17); javaBin != "" {
-			env = ensureEnvPathDir(env, filepath.Dir(javaBin))
-			if jh := javaHomeFromBinary(javaBin); jh != "" {
-				env = appendOrReplaceEnv(env, "JAVA_HOME", jh)
-			}
-		}
-	} else if strings.EqualFold(baseCmd, "vtsls") ||
-		strings.EqualFold(baseCmd, "typescript-language-server") ||
-		strings.EqualFold(baseCmd, "basedpyright-langserver") ||
-		strings.EqualFold(baseCmd, "pyright-langserver") {
-		if nodeBin := ResolveBinary("node"); nodeBin != "" {
-			env = ensureEnvPathDir(env, filepath.Dir(nodeBin))
-		}
-	}
 	if cfg.LanguageID == "go" {
-		goFlags := strings.TrimSpace(os.Getenv("GOFLAGS"))
-		if !cfg.DisableAutoModReadonly && hasInconsistentVendorCtx(ctx, absRoot) {
+		goFlags := strings.TrimSpace(envValue(env, "GOFLAGS"))
+		if !cfg.DisableAutoModReadonly && hasInconsistentVendorCtx(ctx, absRoot, env) {
 			initBuildFlags = append(initBuildFlags, "-mod=readonly")
 			goFlags = appendGoFlag(goFlags, "-mod=readonly")
 		}
@@ -388,19 +367,31 @@ func (c *Client) ProgressStatus() string {
 // that causes `go` commands to fail with "inconsistent vendoring" unless
 // `-mod=readonly` is passed.
 func HasInconsistentVendor(rootDir string) bool {
-	return hasInconsistentVendorCtx(context.Background(), rootDir)
+	return hasInconsistentVendorCtx(context.Background(), rootDir, nil)
 }
 
 // hasInconsistentVendorCtx checks whether a Go module contains a vendor directory
 // that causes `go list` to fail with inconsistent vendoring.
-func hasInconsistentVendorCtx(ctx context.Context, rootDir string) bool {
+func hasInconsistentVendorCtx(ctx context.Context, rootDir string, baseEnv []string) bool {
 	if _, err := os.Stat(filepath.Join(rootDir, "vendor", "modules.txt")); err != nil {
 		return false
 	}
-	if strings.Contains(os.Getenv("GOFLAGS"), "-mod=") {
+	cmdEnv := baseEnv
+	if len(cmdEnv) == 0 {
+		cmdEnv = os.Environ()
+	} else {
+		cmdEnv = append([]string(nil), cmdEnv...)
+	}
+	if strings.Contains(envValue(cmdEnv, "GOFLAGS"), "-mod=") {
 		return false
 	}
-	goBin := ResolveBinary("go")
+	var goBin string
+	if goroot := strings.TrimSpace(envValue(cmdEnv, "GOROOT")); goroot != "" {
+		goBin = findExecutableInDir(filepath.Join(goroot, "bin"), "go")
+	}
+	if goBin == "" {
+		goBin = ResolveBinary("go")
+	}
 	if goBin == "" {
 		goBin = "go"
 	}
@@ -412,13 +403,123 @@ func hasInconsistentVendorCtx(ctx context.Context, rootDir string) bool {
 	cmd := exec.CommandContext(checkCtx, goBin, "list", "-e", ".")
 	cmd.Dir = rootDir
 	if filepath.IsAbs(goBin) {
-		cmd.Env = ensureEnvPathDir(os.Environ(), filepath.Dir(goBin))
+		cmdEnv = ensureEnvPathDir(cmdEnv, filepath.Dir(goBin))
 	}
+	cmd.Env = cmdEnv
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return false
 	}
 	return strings.Contains(string(out), "inconsistent vendoring")
+}
+
+func applyServerEnv(baseEnv []string, cfg ServerConfig, binPath string) []string {
+	env := append([]string(nil), baseEnv...)
+	env = ensureEnvPathDir(env, filepath.Dir(binPath))
+
+	if len(cfg.Env) > 0 {
+		keys := make([]string, 0, len(cfg.Env))
+		for k := range cfg.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			kTrim := strings.TrimSpace(k)
+			vTrim := strings.TrimSpace(cfg.Env[k])
+			if kTrim == "" || vTrim == "" {
+				continue
+			}
+			env = appendOrReplaceEnv(env, kTrim, vTrim)
+		}
+	}
+
+	baseCmd := strings.TrimSuffix(filepath.Base(cfg.Command), filepath.Ext(cfg.Command))
+	if strings.EqualFold(baseCmd, "gopls") || cfg.LanguageID == "go" {
+		goPathAdded := false
+		if goroot := strings.TrimSpace(cfg.Env["GOROOT"]); goroot != "" {
+			binDir := filepath.Join(goroot, "bin")
+			if goBin := findExecutableInDir(binDir, "go"); goBin != "" {
+				env = prependEnvPathDir(env, filepath.Dir(goBin))
+				goPathAdded = true
+			} else if info, err := os.Stat(binDir); err == nil && info.IsDir() {
+				env = prependEnvPathDir(env, binDir)
+				goPathAdded = true
+			}
+		}
+		if !goPathAdded {
+			if goBin := ResolveBinary("go"); goBin != "" {
+				env = ensureEnvPathDir(env, filepath.Dir(goBin))
+			} else if goroot := strings.TrimSpace(envValue(env, "GOROOT")); goroot != "" {
+				if goBin := findExecutableInDir(filepath.Join(goroot, "bin"), "go"); goBin != "" {
+					env = ensureEnvPathDir(env, filepath.Dir(goBin))
+				}
+			}
+		}
+		if strings.EqualFold(baseCmd, "gopls") {
+			env = applyGoplsMemoryEnv(env, cfg.MemoryLimit)
+		}
+	} else if strings.EqualFold(baseCmd, "jdtls") {
+		if jh := strings.TrimSpace(cfg.Env["JAVA_HOME"]); jh != "" {
+			binDir := filepath.Join(jh, "bin")
+			if info, err := os.Stat(binDir); err == nil && info.IsDir() {
+				env = prependEnvPathDir(env, binDir)
+			}
+		} else if javaBin, _ := ResolveJavaRuntime(17); javaBin != "" {
+			env = ensureEnvPathDir(env, filepath.Dir(javaBin))
+			if jh := javaHomeFromBinary(javaBin); jh != "" {
+				env = appendOrReplaceEnv(env, "JAVA_HOME", jh)
+			}
+		}
+	} else if strings.EqualFold(baseCmd, "vtsls") ||
+		strings.EqualFold(baseCmd, "typescript-language-server") ||
+		strings.EqualFold(baseCmd, "basedpyright-langserver") ||
+		strings.EqualFold(baseCmd, "pyright-langserver") {
+		if nodeBin := ResolveBinary("node"); nodeBin != "" {
+			env = ensureEnvPathDir(env, filepath.Dir(nodeBin))
+		}
+	}
+	return env
+}
+
+func envValue(env []string, key string) string {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return env[i][len(prefix):]
+		}
+	}
+	return ""
+}
+
+func prependEnvPathDir(env []string, dir string) []string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." {
+		return env
+	}
+	cleanDir := filepath.Clean(dir)
+	cur := ""
+	idx := -1
+	for i, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			cur = kv[len("PATH="):]
+			idx = i
+			break
+		}
+	}
+	parts := []string{dir}
+	for _, existing := range filepath.SplitList(cur) {
+		existing = strings.TrimSpace(existing)
+		if existing == "" || filepath.Clean(existing) == cleanDir {
+			continue
+		}
+		parts = append(parts, existing)
+	}
+	next := strings.Join(parts, string(filepath.ListSeparator))
+	if idx >= 0 {
+		env[idx] = "PATH=" + next
+		return env
+	}
+	return append(env, "PATH="+next)
 }
 
 func ensureEnvPathDir(env []string, dir string) []string {
@@ -478,56 +579,162 @@ func appendOrReplaceEnv(env []string, key, val string) []string {
 	return append(env, prefix+val)
 }
 
-func findToolFallback(name string) string {
-	home, err := os.UserHomeDir()
-	if err != nil {
+func executableNames(name string) []string {
+	if runtime.GOOS == "windows" && filepath.Ext(name) == "" {
+		return []string{name + ".exe", name + ".cmd", name + ".bat", name}
+	}
+	return []string{name}
+}
+
+func findExecutableInDir(dir, name string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
 		return ""
 	}
-	names := []string{name}
-	if runtime.GOOS == "windows" && filepath.Ext(name) == "" {
-		names = []string{name + ".exe", name + ".cmd", name + ".bat", name}
+	for _, n := range executableNames(name) {
+		p := filepath.Join(dir, n)
+		if info, statErr := os.Stat(p); statErr == nil && !info.IsDir() {
+			return p
+		}
 	}
-	dirs := []string{
-		filepath.Join(home, ".g", "go", "bin"),
-		filepath.Join(home, ".g", "bin"),
-		filepath.Join(home, "go", "bin"),
-		filepath.Join(home, "go_path", "bin"),
-		filepath.Join(home, "gopath", "bin"),
-		filepath.Join(home, "sdk", "go", "bin"),
-		filepath.Join(home, ".asdf", "shims"),
-		filepath.Join(home, ".mise", "shims"),
-		filepath.Join(home, ".cargo", "bin"),
-		filepath.Join(home, ".local", "bin"),
-		filepath.Join(home, ".local", "share", "nvim", "mason", "bin"),
-		filepath.Join(home, ".volta", "bin"),
-		filepath.Join(home, ".bun", "bin"),
-		filepath.Join(home, ".npm-global", "bin"),
-		filepath.Join(home, "Library", "pnpm"),
-		filepath.Join(home, ".local", "share", "pnpm"),
-		filepath.Join(home, ".pyenv", "shims"),
-		filepath.Join(home, ".sdkman", "candidates", "java", "current", "bin"),
+	return ""
+}
+
+func compareNaturalPath(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		da := a[ia] >= '0' && a[ia] <= '9'
+		db := b[ib] >= '0' && b[ib] <= '9'
+		if da && db {
+			ja := ia
+			for ja < len(a) && a[ja] >= '0' && a[ja] <= '9' {
+				ja++
+			}
+			jb := ib
+			for jb < len(b) && b[jb] >= '0' && b[jb] <= '9' {
+				jb++
+			}
+			na := strings.TrimLeft(a[ia:ja], "0")
+			nb := strings.TrimLeft(b[ib:jb], "0")
+			if len(na) != len(nb) {
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
+			}
+			if na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			ia, ib = ja, jb
+			continue
+		}
+		if a[ia] != b[ib] {
+			if a[ia] < b[ib] {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
+	}
+	if ia < len(a) {
+		return 1
+	}
+	if ib < len(b) {
+		return -1
+	}
+	return strings.Compare(a, b)
+}
+
+func findToolFallback(name string) string {
+	var dirs []string
+	if goroot := strings.TrimSpace(os.Getenv("GOROOT")); goroot != "" {
+		dirs = append(dirs, filepath.Join(goroot, "bin"))
+	}
+	if gopath := strings.TrimSpace(os.Getenv("GOPATH")); gopath != "" {
+		for _, gp := range filepath.SplitList(gopath) {
+			if gp = strings.TrimSpace(gp); gp != "" {
+				dirs = append(dirs, filepath.Join(gp, "bin"))
+			}
+		}
+	}
+
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		dirs = append(dirs,
+			filepath.Join(home, ".g", "go", "bin"),
+			filepath.Join(home, ".g", "bin"),
+			filepath.Join(home, "go", "bin"),
+			filepath.Join(home, "go_path", "bin"),
+			filepath.Join(home, "gopath", "bin"),
+			filepath.Join(home, "sdk", "go", "bin"),
+			filepath.Join(home, ".goenv", "shims"),
+			filepath.Join(home, ".goenv", "bin"),
+			filepath.Join(home, ".asdf", "shims"),
+			filepath.Join(home, ".local", "share", "mise", "shims"),
+			filepath.Join(home, ".mise", "shims"),
+			filepath.Join(home, ".cargo", "bin"),
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, "bin"),
+			filepath.Join(home, ".local", "share", "nvim", "mason", "bin"),
+			filepath.Join(home, ".volta", "bin"),
+			filepath.Join(home, ".bun", "bin"),
+			filepath.Join(home, ".npm-global", "bin"),
+			filepath.Join(home, "Library", "pnpm"),
+			filepath.Join(home, ".local", "share", "pnpm"),
+			filepath.Join(home, ".pyenv", "shims"),
+			filepath.Join(home, ".sdkman", "candidates", "java", "current", "bin"),
+		)
+	}
+	dirs = append(dirs,
 		"/opt/homebrew/bin",
+		"/opt/homebrew/opt/go/bin",
+		"/opt/homebrew/opt/go/libexec/bin",
 		"/usr/local/bin",
 		"/usr/local/go/bin",
+		"/usr/local/opt/go/bin",
+		"/usr/local/opt/go/libexec/bin",
+	)
+
+	// Probe version-managed Go (GoLand/golang.org/dl ~/sdk/go*, mise, gvm, asdf,
+	// goenv, Homebrew keg-only go@*) and Node.js (nvm / fnm) installations newest first.
+	var globPatterns []string
+	if home != "" {
+		globPatterns = append(globPatterns,
+			filepath.Join(home, "sdk", "go*", "bin"),
+			filepath.Join(home, ".local", "share", "mise", "installs", "go", "*", "bin"),
+			filepath.Join(home, ".gvm", "gos", "go*", "bin"),
+			filepath.Join(home, ".asdf", "installs", "golang", "*", "go", "bin"),
+			filepath.Join(home, ".goenv", "versions", "*", "bin"),
+		)
 	}
-	// Also probe version-managed Node.js installations (nvm / fnm) newest first
-	// so GUI-launched Gode can locate npm / node / vtsls seamlessly.
-	for _, pat := range []string{
-		filepath.Join(home, ".nvm", "versions", "node", "*", "bin"),
-		filepath.Join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin"),
-		filepath.Join(home, "Library", "Application Support", "fnm", "node-versions", "*", "installation", "bin"),
-	} {
+	globPatterns = append(globPatterns,
+		"/opt/homebrew/opt/go@*/bin",
+		"/opt/homebrew/opt/go@*/libexec/bin",
+		"/usr/local/opt/go@*/bin",
+		"/usr/local/opt/go@*/libexec/bin",
+	)
+	if home != "" {
+		globPatterns = append(globPatterns,
+			filepath.Join(home, ".nvm", "versions", "node", "*", "bin"),
+			filepath.Join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin"),
+			filepath.Join(home, "Library", "Application Support", "fnm", "node-versions", "*", "installation", "bin"),
+		)
+	}
+	for _, pat := range globPatterns {
 		if matches, gerr := filepath.Glob(pat); gerr == nil && len(matches) > 0 {
-			sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+			sort.Slice(matches, func(i, j int) bool {
+				return compareNaturalPath(matches[i], matches[j]) > 0
+			})
 			dirs = append(dirs, matches...)
 		}
 	}
 	for _, dir := range dirs {
-		for _, n := range names {
-			p := filepath.Join(dir, n)
-			if info, statErr := os.Stat(p); statErr == nil && !info.IsDir() {
-				return p
-			}
+		if p := findExecutableInDir(dir, name); p != "" {
+			return p
 		}
 	}
 	return ""

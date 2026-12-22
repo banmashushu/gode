@@ -6,11 +6,13 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/ai"
 	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/keymap"
@@ -30,6 +32,7 @@ func tabDisplayTitle(doc *engine.Document, absPath string) string {
 	if target == "" && doc != nil {
 		target = doc.AbsPath
 	}
+	target = strings.TrimPrefix(target, reviewReadOnlyURIPrefix)
 	if deps.IsZipURI(target) {
 		if archivePath, innerPath, ok := deps.ParseZipURI(target); ok {
 			if innerPath != "" {
@@ -50,6 +53,10 @@ func tabTooltipPath(doc *engine.Document, absPath string) string {
 	target := absPath
 	if target == "" && doc != nil {
 		target = doc.AbsPath
+	}
+	if strings.HasPrefix(target, reviewReadOnlyURIPrefix) {
+		raw := strings.TrimPrefix(target, reviewReadOnlyURIPrefix)
+		return filepath.ToSlash(raw) + " " + tr("(工作树只读预览)", "(Worktree Read-Only Preview)")
 	}
 	if deps.IsZipURI(target) {
 		if archivePath, innerPath, ok := deps.ParseZipURI(target); ok {
@@ -107,6 +114,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 	diffActive := a.activeDiffKey != ""
 	pluginActive := !diffActive && a.plugins.activeTabKey != ""
 	prActive := !diffActive && !pluginActive && a.pr.activeTabKey != ""
+	agentReviewActive := !diffActive && !pluginActive && !prActive && a.agents.activeReviewKey != ""
 	rightPad := float32(10)
 	if tbRight := c.TitleBar().Right; tbRight > 0 {
 		rightPad += tbRight
@@ -119,6 +127,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 	var pendingCloseDiffKey string
 	var pendingClosePluginKey string
 	var pendingClosePRKey string
+	var pendingCloseAgentReviewKey string
 	var listBtn ui.Element
 	activeTabKey := ""
 	if diffActive {
@@ -127,6 +136,8 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 		activeTabKey = "ptab:" + a.plugins.activeTabKey
 	} else if prActive {
 		activeTabKey = "prtab:" + a.pr.activeTabKey
+	} else if agentReviewActive {
+		activeTabKey = "artab:" + a.agents.activeReviewKey
 	} else if a.activeAbs != "" {
 		activeTabKey = "tab:" + a.activeAbs
 	}
@@ -199,7 +210,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 				if !ok {
 					continue
 				}
-				active := !diffActive && !pluginActive && !prActive && abs == a.activeAbs
+				active := !diffActive && !pluginActive && !prActive && !agentReviewActive && abs == a.activeAbs
 				if renderedAny && !active && !lastWasActive {
 					ui.Box(c).Width(1).Height(theme.TabDividerHeight).Shrink(0).Background(p.TabDivider)
 				}
@@ -210,7 +221,10 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 				base := tabDisplayTitle(t.doc, abs)
 				parentDir := ""
 				if nameCounts[base] > 1 {
-					if deps.IsZipURI(abs) {
+					if strings.HasPrefix(abs, reviewReadOnlyURIPrefix) {
+						raw := strings.TrimPrefix(abs, reviewReadOnlyURIPrefix)
+						parentDir = filepath.Base(filepath.Dir(raw))
+					} else if deps.IsZipURI(abs) {
 						if archivePath, _, ok := deps.ParseZipURI(abs); ok {
 							parentDir = filepath.Base(archivePath)
 						}
@@ -310,7 +324,11 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 				})
 
 				pill.ContextMenu(func(m *ui.Menu) {
-					a.openWithMenu(m, abs)
+					isReviewRO := strings.HasPrefix(abs, reviewReadOnlyURIPrefix)
+					realAbs := strings.TrimPrefix(abs, reviewReadOnlyURIPrefix)
+					if !isReviewRO {
+						a.openWithMenu(m, abs)
+					}
 					if m.Item(a.tr("关闭标签", "Close Tab")).Trailing(keymap.DisplayStroke("⌘W")).Chosen() {
 						closed = true
 					}
@@ -330,11 +348,11 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 						a.closeAllTabs()
 					}
 					m.Separator()
-					if m.Item(a.tr("在文件树中定位", "Reveal in File Tree")).Chosen() {
+					if m.Item(a.tr("在文件树中定位", "Reveal in File Tree")).Disabled(isReviewRO).Chosen() {
 						a.focusSidebar(sidebarFiles)
 						a.revealFileInTree(relSlash)
 					}
-					if m.Item(a.tr("审阅文件 Diff", "Open File Diff")).Chosen() {
+					if m.Item(a.tr("审阅文件 Diff", "Open File Diff")).Disabled(isReviewRO).Chosen() {
 						a.withFileRepository(abs, func(localRel string) {
 							if a.gitStatus.IsRepo {
 								a.openDiffTab(localRel, false)
@@ -342,12 +360,13 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 								a.activeDiffKey = ""
 								a.plugins.activeTabKey = ""
 								a.pr.activeTabKey = ""
+								a.agents.activeReviewKey = ""
 								a.activeAbs = abs
 								a.page = 1
 							}
 						})
 					}
-					if m.Item(a.tr("在右侧分屏打开", "Open in Split Right")).Trailing(keymap.DisplayStroke("⌘\\")).Chosen() {
+					if m.Item(a.tr("在右侧分屏打开", "Open in Split Right")).Trailing(keymap.DisplayStroke("⌘\\")).Disabled(isReviewRO).Chosen() {
 						a.openInSplit(abs)
 					}
 					if m.Item(a.tr("向左移动标签", "Move Tab Left")).Trailing(keymap.DisplayStroke("⇧⌘[")).Disabled(idx <= 0).Chosen() {
@@ -362,15 +381,15 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 						a.statusMsg = a.tr("已复制 ", "Copied ") + relSlash
 					}
 					if m.Item(a.tr("复制绝对路径", "Copy Absolute Path")).Chosen() {
-						c.WriteClipboard(abs)
+						c.WriteClipboard(realAbs)
 						a.statusMsg = a.tr("已复制绝对路径", "Copied absolute path")
 					}
 					if m.Item(a.tr("复制文件名", "Copy File Name")).Chosen() {
 						c.WriteClipboard(base)
 						a.statusMsg = a.tr("已复制 ", "Copied ") + base
 					}
-					if m.Item(a.tr("在访达中显示", "Reveal in Finder")).Disabled(deps.IsZipURI(abs)).Chosen() {
-						revealInOSFileManager(abs)
+					if m.Item(a.tr("在访达中显示", "Reveal in Finder")).Disabled(deps.IsZipURI(realAbs)).Chosen() {
+						revealInOSFileManager(realAbs)
 					}
 				})
 
@@ -389,6 +408,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 					a.activeDiffKey = ""
 					a.plugins.activeTabKey = ""
 					a.pr.activeTabKey = ""
+					a.agents.activeReviewKey = ""
 					a.page = 0
 					a.activeAbs = abs
 					a.suppressAutoFocusAbs = ""
@@ -397,7 +417,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 						Inline: ui.ScrollNearest,
 					})
 					a.recordTabVisit(abs)
-					if a.cfg.AutoFollowTree {
+					if a.cfg.AutoFollowTree && !strings.HasPrefix(abs, reviewReadOnlyURIPrefix) {
 						a.revealFileInTree(t.doc.RelPath)
 					}
 				}
@@ -512,6 +532,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 					a.activeDiffKey = dtCur.Key
 					a.plugins.activeTabKey = ""
 					a.pr.activeTabKey = ""
+					a.agents.activeReviewKey = ""
 					a.page = 1
 					a.lastScrolledTabKey = ""
 					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
@@ -593,6 +614,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 				} else if pill.Clicked() {
 					a.gitLogMax = false
 					a.pr.activeTabKey = ""
+					a.agents.activeReviewKey = ""
 					a.activatePluginTab(ptCur.Key)
 				}
 			}
@@ -687,7 +709,89 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 					pendingClosePRKey = ptCur.Key
 				} else if pill.Clicked() {
 					a.gitLogMax = false
+					a.agents.activeReviewKey = ""
 					a.activatePRTab(ptCur.Key)
+				}
+			}
+
+			// 5. Independent Agent Run/Review Tabs (explicit ReviewContext)
+			for _, rt := range a.agents.reviewTabs {
+				rtCur := rt
+				if rtCur == nil {
+					continue
+				}
+				active := agentReviewActive && a.agents.activeReviewKey == rtCur.key
+				if renderedAny && !active && !lastWasActive {
+					ui.Box(c).Width(1).Height(theme.TabDividerHeight).Shrink(0).Background(p.TabDivider)
+				}
+				renderedAny = true
+				lastWasActive = active
+
+				tip := rtCur.title
+				if rtCur.repoName != "" {
+					tip = rtCur.repoName + " · " + tip
+				}
+				if rtCur.branch != "" {
+					tip += "\n" + rtCur.branch
+				}
+				closed := false
+				pill := ui.Row(c.Key("artab:"+rtCur.key)).Height(theme.TabHeight).Shrink(0).
+					Padding(0, 6, 0, 9).Gap(5).AlignItems(ui.Center).Radius(theme.RadiusTab).
+					Cursor(ui.CursorPointer).Tooltip(tip).Transition(theme.HoverTransition())
+				if active && shouldRevealActive {
+					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
+						Inline: ui.ScrollNearest,
+					})
+					a.lastScrolledTabKey = activeTabKey
+				}
+				hovered := pill.Hovered()
+				if active {
+					pill.Background(p.TabFill).BorderWidth(1).BorderColor(p.TabEdge)
+				} else if hovered {
+					pill.Background(p.Hover)
+				}
+				pill.Children(func() {
+					theme.DrawIcon(c, theme.IconAI, 11.5, p.AIViolet)
+					lblCol := p.TextMuted
+					if active {
+						lblCol = p.Text
+					}
+					lbl := ui.Text(c, rtCur.title).FontSize(12).TextColor(lblCol).MaxWidth(190).SingleLine().Ellipsis("…")
+					if active {
+						lbl.Bold()
+					}
+					if rtCur.access == ai.AccessReadOnlyPreview {
+						ui.Text(c, a.tr("只读", "RO")).FontSize(9.5).TextColor(p.Warning).Shrink(0)
+					}
+					closeBox := ui.Row(c.Key("artab-close:" + rtCur.key)).Width(16).Height(16).Shrink(0).Center().Radius(4)
+					if closeBox.Hovered() {
+						closeBox.Background(p.Hover)
+					}
+					closeBox.Children(func() {
+						if active || hovered || closeBox.Hovered() {
+							col := p.TextMuted
+							if closeBox.Hovered() {
+								col = p.Text
+							}
+							theme.DrawIcon(c, theme.IconClose, 9.5, col)
+						}
+					})
+					if closeBox.Clicked() {
+						closed = true
+					}
+				})
+				pill.ContextMenu(func(m *ui.Menu) {
+					if m.Item(a.tr("关闭审阅标签", "Close Review Tab")).Chosen() {
+						closed = true
+					}
+					if m.Item(a.tr("刷新审阅状态", "Refresh Review")).Chosen() {
+						a.refreshAgentReviewContext(rtCur)
+					}
+				})
+				if closed {
+					pendingCloseAgentReviewKey = rtCur.key
+				} else if pill.Clicked() {
+					a.activateAgentReviewTab(rtCur.key)
 				}
 			}
 		})
@@ -709,6 +813,46 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 
 		// Right: Minimalist Winc action cluster (+ Quick Open, ⌄ Tab List, and contextual-only Debug/AI pills)
 		ui.Row(c).Gap(3).Shrink(0).AlignItems(ui.Center).Children(func() {
+			// Quiet Topbar Rule: show ONE subtle pending/snoozed pill ONLY when Left Agents drawer is NOT currently shown!
+			agentsVisible := a.showSidebar && a.sidebarTab == sidebarAgents && a.plugins.activeSidebarKey == "" && !a.gitLogMax
+			if !agentsVisible {
+				urgentN, snoozedN, _ := a.agentPendingSummary()
+				if urgentN > 0 {
+					pillLbl := fmt.Sprintf(a.tr("%d 待处理", "%d pending"), urgentN)
+					pillBtn := ui.ButtonBase(c.Key("top-agents-pending-pill")).Height(24).Padding(0, 8).Gap(5).
+						AlignItems(ui.Center).Radius(theme.RadiusTab).
+						Background(p.Warning.Alpha(0.14)).BorderWidth(1).BorderColor(p.Warning.Alpha(0.32)).
+						Cursor(ui.CursorPointer).Label(pillLbl).
+						Tooltip(a.tr("查看并行任务待处理审批与提问", "Open Agents drawer for pending approvals & questions"))
+					if pillBtn.Hovered() {
+						pillBtn.Background(p.Warning.Alpha(0.22))
+					}
+					pillBtn.Children(func() {
+						ui.Box(c).Width(6).Height(6).Radius(3).Shrink(0).Background(p.Warning)
+						ui.Text(c, pillLbl).FontSize(11).Bold().TextColor(p.Warning).SingleLine()
+					})
+					if pillBtn.Clicked() {
+						a.focusSidebar(sidebarAgents)
+					}
+				} else if snoozedN > 0 {
+					pillLbl := fmt.Sprintf(a.tr("%d 已延后", "%d snoozed"), snoozedN)
+					pillBtn := ui.ButtonBase(c.Key("top-agents-snoozed-pill")).Height(24).Padding(0, 8).Gap(5).
+						AlignItems(ui.Center).Radius(theme.RadiusTab).
+						Background(p.Hover).BorderWidth(1).BorderColor(p.Border).
+						Cursor(ui.CursorPointer).Label(pillLbl).
+						Tooltip(a.tr("查看稍后处理的审批与提问请求", "Open Agents drawer for snoozed approvals & questions"))
+					if pillBtn.Hovered() {
+						pillBtn.Background(p.CurrentFile)
+					}
+					pillBtn.Children(func() {
+						ui.Box(c).Width(6).Height(6).Radius(3).Shrink(0).BorderWidth(1.5).BorderColor(p.TextMuted)
+						ui.Text(c, pillLbl).FontSize(11).TextColor(p.TextMuted).SingleLine()
+					})
+					if pillBtn.Clicked() {
+						a.focusSidebar(sidebarAgents)
+					}
+				}
+			}
 			// Live Passenger Agent Pill appears ONLY when active or awaiting approval!
 			if a.eng.CurrentAgentTool() != "" || a.eng.PendingPermission() != nil {
 				a.agentTopBarPill(c, p)
@@ -761,7 +905,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 			}
 
 			// Minimalist Code Navigation Map toggle (when viewing a code/text file)
-			if !diffActive && !pluginActive && !prActive && tab != nil && tab.doc != nil && !tab.doc.Meta().BinaryFile {
+			if !diffActive && !pluginActive && !prActive && !agentReviewActive && tab != nil && tab.doc != nil && !tab.doc.Meta().BinaryFile {
 				if wincIconBtn(c, p, "tab-codemap", theme.IconMap, 24, a.cfg.Minimap, false, a.tr("切换代码导航地图 (Code Navigation Map)", "Toggle Code Navigation Map")) {
 					a.cfg.Minimap = !a.cfg.Minimap
 					a.persistSettings()
@@ -815,6 +959,9 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 	if pendingClosePRKey != "" {
 		a.closePRTab(pendingClosePRKey)
 	}
+	if pendingCloseAgentReviewKey != "" {
+		a.closeAgentReviewTab(pendingCloseAgentReviewKey)
+	}
 	if reorderSrc != "" && reorderDst != "" {
 		a.reorderTab(reorderSrc, reorderDst)
 		a.lastScrolledTabKey = ""
@@ -842,7 +989,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 
 		ui.Column(c).FillWidth().Gap(2).Children(func() {
 			ui.Row(c).Height(24).Padding(0, 8).AlignItems(ui.Center).Children(func() {
-				ui.Textf(c, "%s (%d)", a.tr("已打开标签", "Open Tabs"), len(a.openOrder)+len(a.diffTabs)+len(a.plugins.tabs)+len(a.pr.tabs)).
+				ui.Textf(c, "%s (%d)", a.tr("已打开标签", "Open Tabs"), len(a.openOrder)+len(a.diffTabs)+len(a.plugins.tabs)+len(a.pr.tabs)+len(a.agents.reviewTabs)).
 					FontSize(10.5).Bold().TextColor(p.TextDim).Grow(1)
 			})
 
@@ -857,7 +1004,9 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 						targetAbs := abs
 						base := tabDisplayTitle(t.doc, targetAbs)
 						dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(t.doc.RelPath)))
-						if deps.IsZipURI(targetAbs) {
+						if strings.HasPrefix(targetAbs, reviewReadOnlyURIPrefix) {
+							dir = filepath.ToSlash(filepath.Dir(strings.TrimPrefix(targetAbs, reviewReadOnlyURIPrefix)))
+						} else if deps.IsZipURI(targetAbs) {
 							if archivePath, innerPath, ok := deps.ParseZipURI(targetAbs); ok {
 								innerDir := path.Dir(innerPath)
 								if innerDir == "." || innerDir == "" {
@@ -870,7 +1019,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 						if dir == "." {
 							dir = ""
 						}
-						active := a.activeDiffKey == "" && a.plugins.activeTabKey == "" && a.pr.activeTabKey == "" && targetAbs == a.activeAbs
+						active := a.activeDiffKey == "" && a.plugins.activeTabKey == "" && a.pr.activeTabKey == "" && a.agents.activeReviewKey == "" && targetAbs == a.activeAbs
 
 						row := ui.Row(c.Key("tpop:"+targetAbs)).Height(28).FillWidth().Padding(0, 8).Gap(6).
 							AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
@@ -917,10 +1066,11 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 							a.activeDiffKey = ""
 							a.plugins.activeTabKey = ""
 							a.pr.activeTabKey = ""
+							a.agents.activeReviewKey = ""
 							a.page = 0
 							a.activeAbs = targetAbs
 							a.recordTabVisit(targetAbs)
-							if a.cfg.AutoFollowTree {
+							if a.cfg.AutoFollowTree && !strings.HasPrefix(targetAbs, reviewReadOnlyURIPrefix) {
 								a.revealFileInTree(t.doc.RelPath)
 							}
 							a.tabListMenuOpen = false
@@ -969,6 +1119,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 								a.activeDiffKey = dtCur.Key
 								a.plugins.activeTabKey = ""
 								a.pr.activeTabKey = ""
+								a.agents.activeReviewKey = ""
 								a.page = 1
 								a.tabListMenuOpen = false
 							}
@@ -1015,6 +1166,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 							if row.Clicked() {
 								a.gitLogMax = false
 								a.pr.activeTabKey = ""
+								a.agents.activeReviewKey = ""
 								a.activatePluginTab(ptCur.Key)
 								a.tabListMenuOpen = false
 							}
@@ -1074,7 +1226,55 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 							}
 							if row.Clicked() {
 								a.gitLogMax = false
+								a.agents.activeReviewKey = ""
 								a.activatePRTab(ptCur.Key)
+								a.tabListMenuOpen = false
+							}
+						}
+					}
+
+					// Agent Review tabs
+					if len(a.agents.reviewTabs) > 0 {
+						if len(a.openOrder) > 0 || len(a.diffTabs) > 0 || len(a.plugins.tabs) > 0 || len(a.pr.tabs) > 0 {
+							ui.Box(c).FillWidth().Height(1).Margin(3, 6).Background(p.Border)
+						}
+						for _, rt := range a.agents.reviewTabs {
+							rtCur := rt
+							if rtCur == nil {
+								continue
+							}
+							active := a.activeDiffKey == "" && a.plugins.activeTabKey == "" && a.pr.activeTabKey == "" && a.agents.activeReviewKey == rtCur.key
+							row := ui.Row(c.Key("tpop-ar:"+rtCur.key)).Height(28).FillWidth().Padding(0, 8).Gap(6).
+								AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
+							if active {
+								row.Background(p.CurrentFile)
+							} else if row.Hovered() {
+								row.Background(p.Hover)
+							}
+							var closed bool
+							row.Children(func() {
+								theme.DrawIcon(c, theme.IconAI, 11.5, p.AIViolet)
+								lbl := ui.Text(c, rtCur.title).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+								if active {
+									lbl.Bold()
+								}
+								cBtn := ui.Row(c.Key("tpop-arx:" + rtCur.key)).Width(16).Height(16).Center().Radius(4)
+								if cBtn.Hovered() {
+									cBtn.Background(p.Hover)
+								}
+								cBtn.Children(func() {
+									theme.DrawIcon(c, theme.IconClose, 9, p.TextDim)
+								})
+								if cBtn.Clicked() {
+									closed = true
+								}
+							})
+							if closed {
+								a.closeAgentReviewTab(rtCur.key)
+								return
+							}
+							if row.Clicked() {
+								a.activateAgentReviewTab(rtCur.key)
 								a.tabListMenuOpen = false
 							}
 						}
@@ -1118,7 +1318,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 				a.tabListMenuOpen = false
 				a.closeUnmodifiedTabs()
 			}
-			if actionRow("tpop-close-all", a.tr("关闭全部标签", "Close All Tabs"), "", len(a.openOrder) == 0 && len(a.diffTabs) == 0 && len(a.plugins.tabs) == 0 && len(a.pr.tabs) == 0) {
+			if actionRow("tpop-close-all", a.tr("关闭全部标签", "Close All Tabs"), "", len(a.openOrder) == 0 && len(a.diffTabs) == 0 && len(a.plugins.tabs) == 0 && len(a.pr.tabs) == 0 && len(a.agents.reviewTabs) == 0) {
 				a.tabListMenuOpen = false
 				a.closeAllTabs()
 			}
@@ -1236,6 +1436,15 @@ func (a *App) closeTabsToLeft(anchorAbs string) {
 func (a *App) closeAllTabs() {
 	a.pr.tabs = nil
 	a.pr.activeTabKey = ""
+	for len(a.agents.reviewTabs) > 0 {
+		rt := a.agents.reviewTabs[len(a.agents.reviewTabs)-1]
+		if rt == nil {
+			a.agents.reviewTabs = a.agents.reviewTabs[:len(a.agents.reviewTabs)-1]
+			continue
+		}
+		a.closeAgentReviewTab(rt.key)
+	}
+	a.agents.activeReviewKey = ""
 	if a.pr.sidebarView == prSidebarViewFiles {
 		a.pr.sidebarView = prSidebarViewInbox
 	}
@@ -1317,6 +1526,7 @@ func (a *App) dirtyCloseModal(c *ui.Context, p theme.Palette) {
 					}
 					if err := a.eng.SaveFile(context.Background(), abs); err == nil {
 						a.markManifestDirtyIfApplicable(abs)
+						a.invalidateLiveTargetsInDir(filepath.Dir(abs))
 						a.refreshFiles()
 						a.closeTab(abs)
 					} else {
@@ -1364,10 +1574,11 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 				a.activeDiffKey = ""
 				a.plugins.activeTabKey = ""
 				a.pr.activeTabKey = ""
+				a.agents.activeReviewKey = ""
 				a.page = 0
 				a.activeAbs = order[a.tabSwitchIdx]
 				a.recordTabVisit(a.activeAbs)
-				if t, ok := a.tabs[a.activeAbs]; ok && a.cfg.AutoFollowTree {
+				if t, ok := a.tabs[a.activeAbs]; ok && a.cfg.AutoFollowTree && !strings.HasPrefix(a.activeAbs, reviewReadOnlyURIPrefix) {
 					a.revealFileInTree(t.doc.RelPath)
 				}
 				a.tabSwitcherOpen = false
@@ -1381,7 +1592,9 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 				}
 				base := tabDisplayTitle(t.doc, abs)
 				dir := filepath.ToSlash(filepath.Dir(t.doc.RelPath))
-				if deps.IsZipURI(abs) {
+				if strings.HasPrefix(abs, reviewReadOnlyURIPrefix) {
+					dir = filepath.ToSlash(filepath.Dir(strings.TrimPrefix(abs, reviewReadOnlyURIPrefix)))
+				} else if deps.IsZipURI(abs) {
 					if archivePath, innerPath, ok := deps.ParseZipURI(abs); ok {
 						innerDir := path.Dir(innerPath)
 						if innerDir == "." || innerDir == "" {
@@ -1416,11 +1629,12 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 					a.activeDiffKey = ""
 					a.plugins.activeTabKey = ""
 					a.pr.activeTabKey = ""
+					a.agents.activeReviewKey = ""
 					a.page = 0
 					a.activeAbs = abs
 					a.suppressAutoFocusAbs = ""
 					a.recordTabVisit(abs)
-					if a.cfg.AutoFollowTree {
+					if a.cfg.AutoFollowTree && !strings.HasPrefix(abs, reviewReadOnlyURIPrefix) {
 						a.revealFileInTree(t.doc.RelPath)
 					}
 					a.tabSwitcherOpen = false

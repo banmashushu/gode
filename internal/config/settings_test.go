@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"gode/internal/lsp"
 	"gode/internal/mcpconfig"
 	"gode/internal/theme"
 )
@@ -823,6 +824,53 @@ func TestToolchainSettingsRoundTripAndEnvHelpers(t *testing.T) {
 	}
 	if env := cleared.MavenToolchainEnv(); env != nil {
 		t.Fatalf("cleared.MavenToolchainEnv() = %v, want nil", env)
+	}
+}
+
+func TestBuildLSPConfigsWiresToolchainEnv(t *testing.T) {
+	cfg := Default()
+	for _, sc := range cfg.BuildLSPConfigsForWorkspace(t.TempDir()) {
+		if sc.CanonicalKey() == "go" && len(sc.Env) != 0 {
+			t.Fatalf("expected default Go LSP config to have empty Env, got %v", sc.Env)
+		}
+		if sc.CanonicalKey() == "java" && len(sc.Env) != 0 {
+			t.Fatalf("expected default Java LSP config to have empty Env, got %v", sc.Env)
+		}
+	}
+
+	cfg.GoProxy = "https://goproxy.cn,direct"
+	cfg.GoPrivate = "corp.example.com/*"
+	cfg.GoRootOverride = "/opt/go1.24"
+	cfg.JavaHomeOverride = "/opt/jdk21"
+
+	var goCfg, javaCfg lsp.ServerConfig
+	var foundGo, foundJava bool
+	for _, sc := range cfg.BuildLSPConfigsForWorkspace(t.TempDir()) {
+		switch sc.CanonicalKey() {
+		case "go":
+			goCfg = sc
+			foundGo = true
+		case "java":
+			javaCfg = sc
+			foundJava = true
+		}
+	}
+	if !foundGo || !foundJava {
+		t.Fatalf("expected go and java presets in BuildLSPConfigsForWorkspace (go=%v java=%v)", foundGo, foundJava)
+	}
+	wantGo := map[string]string{
+		"GOPROXY":   "https://goproxy.cn,direct",
+		"GOPRIVATE": "corp.example.com/*",
+		"GOROOT":    "/opt/go1.24",
+	}
+	if !maps.Equal(goCfg.Env, wantGo) {
+		t.Fatalf("goCfg.Env = %v, want %v", goCfg.Env, wantGo)
+	}
+	wantJava := map[string]string{
+		"JAVA_HOME": "/opt/jdk21",
+	}
+	if !maps.Equal(javaCfg.Env, wantJava) {
+		t.Fatalf("javaCfg.Env = %v, want %v", javaCfg.Env, wantJava)
 	}
 }
 

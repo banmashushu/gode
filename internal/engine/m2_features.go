@@ -573,84 +573,334 @@ func (e *Engine) DebugDumpGoroutines(ctx context.Context) (string, error) {
 }
 
 func (e *Engine) appendProfileHistoryLocked(rep *gotools.ProfileReport) {
+	e.appendProfileHistoryWithPinLocked(rep, nil)
+}
+
+func (e *Engine) appendProfileHistoryWithPinLocked(rep *gotools.ProfileReport, pin *engineDirIdentityPin) {
 	if rep == nil {
 		return
 	}
+	for len(e.profileHistoryPins) < len(e.profileHistory) {
+		e.profileHistoryPins = append(e.profileHistoryPins, nil)
+	}
 	e.profileHistory = append(e.profileHistory, rep)
+	e.profileHistoryPins = append(e.profileHistoryPins, pin)
 	if len(e.profileHistory) > maxProfileHistory {
 		drop := len(e.profileHistory) - maxProfileHistory
 		copy(e.profileHistory, e.profileHistory[drop:])
+		copy(e.profileHistoryPins, e.profileHistoryPins[drop:])
 		for i := maxProfileHistory; i < len(e.profileHistory); i++ {
 			e.profileHistory[i] = nil
+			e.profileHistoryPins[i] = nil
 		}
 		e.profileHistory = e.profileHistory[:maxProfileHistory]
+		e.profileHistoryPins = e.profileHistoryPins[:maxProfileHistory]
 	}
 }
 
 // ProfileHistory returns recent successful profile reports in chronological
-// order (oldest to newest, up to 10 entries).
+// order (oldest to newest, up to 10 entries), pruning any entries whose local
+// backing snapshot file has been removed from disk or whose pinned physical
+// directory / Git execution identity (including detached OID) has drifted.
 func (e *Engine) ProfileHistory() []*gotools.ProfileReport {
 	e.toolsMu.RLock()
-	defer e.toolsMu.RUnlock()
 	if len(e.profileHistory) == 0 {
+		e.toolsMu.RUnlock()
 		return nil
 	}
-	return slices.Clone(e.profileHistory)
+	snap := slices.Clone(e.profileHistory)
+	pins := slices.Clone(e.profileHistoryPins)
+	rootPin := e.rootDirPin
+	e.toolsMu.RUnlock()
+
+	valid := make([]*gotools.ProfileReport, 0, len(snap))
+	validSet := make(map[*gotools.ProfileReport]bool, len(snap))
+	stale := false
+	for i, rep := range snap {
+		var pin *engineDirIdentityPin
+		if i < len(pins) {
+			pin = pins[i]
+		}
+		checkPin := pin
+		if checkPin == nil {
+			checkPin = rootPin
+		}
+		pinOK := checkPin == nil || checkPin.verify() == nil
+		if profileReportFileValid(rep) && pinOK {
+			valid = append(valid, rep)
+			validSet[rep] = true
+		} else {
+			stale = true
+		}
+	}
+	if stale {
+		e.toolsMu.Lock()
+		for len(e.profileHistoryPins) < len(e.profileHistory) {
+			e.profileHistoryPins = append(e.profileHistoryPins, nil)
+		}
+		kept := e.profileHistory[:0]
+		keptPins := e.profileHistoryPins[:0]
+		for i, rep := range e.profileHistory {
+			var pin *engineDirIdentityPin
+			if i < len(e.profileHistoryPins) {
+				pin = e.profileHistoryPins[i]
+			}
+			keep := validSet[rep]
+			if !keep {
+				// Preserve brand-new entries appended concurrently while unlocked.
+				known := false
+				for _, old := range snap {
+					if old == rep {
+						known = true
+						break
+					}
+				}
+				if !known && profileReportFileValid(rep) && (pin == nil || pin.verify() == nil) {
+					keep = true
+				}
+			}
+			if keep {
+				kept = append(kept, rep)
+				keptPins = append(keptPins, pin)
+			}
+		}
+		for i := len(kept); i < len(e.profileHistory); i++ {
+			e.profileHistory[i] = nil
+		}
+		for i := len(keptPins); i < len(e.profileHistoryPins); i++ {
+			e.profileHistoryPins[i] = nil
+		}
+		e.profileHistory = kept
+		e.profileHistoryPins = keptPins
+		e.toolsMu.Unlock()
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	return valid
+}
+
+func (e *Engine) prepareToolExecutionPin(ctx context.Context, targetDir string) (execDir string, dirPin engineDirIdentityPin, err error) {
+	normDir, resolvedDir, hasResolved := e.normalizeTargetDir(targetDir)
+	execDir = normDir
+	if hasResolved && resolvedDir != "" {
+		execDir = resolvedDir
+	}
+	if ctxPin, hasPin := testDirPinFromContext(ctx); hasPin {
+		if verifyErr := ctxPin.verifyTarget(targetDir, execDir); verifyErr != nil {
+			return "", engineDirIdentityPin{}, fmt.Errorf("verify execution root %q: %w", targetDir, verifyErr)
+		}
+		dirPin = ctxPin
+		if isEmptyEnginePath(dirPin.rawDir) && !isEmptyEnginePath(targetDir) {
+			if reqInfo, statErr := os.Stat(targetDir); statErr == nil && reqInfo.IsDir() && os.SameFile(dirPin.startCanonInfo, reqInfo) {
+				dirPin.rawDir = targetDir
+				dirPin.startRawInfo = reqInfo
+			}
+		}
+		if !dirPin.checkGitIdentity && hasEngineGitRepoMetadata(dirPin.startCanonPath) {
+			if gitPin, gitErr := dirPin.withGitIdentity("", "", false, "", false); gitErr == nil {
+				dirPin = gitPin
+			}
+		}
+	} else {
+		var pinErr error
+		dirPin, pinErr = captureEngineExecutionPin(targetDir, execDir)
+		if pinErr != nil {
+			return "", engineDirIdentityPin{}, fmt.Errorf("verify execution root %q: %w", targetDir, pinErr)
+		}
+	}
+	if preErr := dirPin.verify(); preErr != nil {
+		return "", engineDirIdentityPin{}, preErr
+	}
+	return execDir, dirPin, nil
 }
 
 // RunProfileDiff runs `go tool pprof -diff_base=<baseProfPath> -raw <currProfPath>`
-// and returns a signed differential FlameGraph (+slower / -faster).
+// under physical directory & Git identity protection and returns a signed
+// differential FlameGraph (+slower / -faster).
 func (e *Engine) RunProfileDiff(ctx context.Context, baseProfPath, currProfPath string) (*gotools.FlameGraph, error) {
-	return gotools.BuildProfileDiff(ctx, e.rootDir, baseProfPath, currProfPath)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	execDir, dirPin, err := e.prepareToolExecutionPin(ctx, e.rootDir)
+	if err != nil {
+		return nil, err
+	}
+	runCtx := gotools.WithTestDirIdentityGuard(ctx, dirPin.verify)
+	runCtx = dirPin.attachWatchTargets(runCtx)
+	fg, err := gotools.BuildProfileDiff(runCtx, execDir, baseProfPath, currProfPath)
+	postDirErr := dirPin.verify()
+	if err != nil {
+		if postDirErr != nil && !errors.Is(err, gotools.ErrDirIdentityDrifted) {
+			return nil, fmt.Errorf("%w: %v", postDirErr, err)
+		}
+		return nil, err
+	}
+	if postDirErr != nil {
+		return nil, postDirErr
+	}
+	return fg, nil
 }
 
 func (e *Engine) appendBenchHistoryLocked(snap *gotools.BenchSnapshot) {
+	e.appendBenchHistoryWithPinLocked(snap, nil)
+}
+
+func (e *Engine) appendBenchHistoryWithPinLocked(snap *gotools.BenchSnapshot, pin *engineDirIdentityPin) {
 	if snap == nil {
 		return
 	}
+	for len(e.benchHistoryPins) < len(e.benchHistory) {
+		e.benchHistoryPins = append(e.benchHistoryPins, nil)
+	}
 	e.benchHistory = append(e.benchHistory, snap)
+	e.benchHistoryPins = append(e.benchHistoryPins, pin)
 	if len(e.benchHistory) > maxBenchHistory {
 		drop := len(e.benchHistory) - maxBenchHistory
 		copy(e.benchHistory, e.benchHistory[drop:])
+		copy(e.benchHistoryPins, e.benchHistoryPins[drop:])
 		for i := maxBenchHistory; i < len(e.benchHistory); i++ {
 			e.benchHistory[i] = nil
+			e.benchHistoryPins[i] = nil
 		}
 		e.benchHistory = e.benchHistory[:maxBenchHistory]
+		e.benchHistoryPins = e.benchHistoryPins[:maxBenchHistory]
 	}
 }
 
 // RunBenchmarkSnapshot executes `go test -bench -benchmem -count=N` in the
-// resolved workspace root, records the snapshot in benchmark history (up to 10
-// entries), and notifies listeners.
+// resolved workspace root inside an isolated OS process group guarded by
+// physical directory & Git identity pins and kernel event watching. Results
+// are recorded in benchmark history ONLY if identity verification succeeds
+// before, during, and immediately prior to caching.
 func (e *Engine) RunBenchmarkSnapshot(ctx context.Context, req gotools.BenchRunRequest) (*gotools.BenchSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	target, localPkg, err := e.ResolveRootAndPackage("", req.Package)
 	if err != nil {
 		return nil, err
 	}
 	req.Package = localPkg
-	if !req.ModReadonly && e.usesModReadonlyInDir(target.Dir) {
-		req.ModReadonly = true
-	}
-	snap, err := gotools.RunBenchmarkSnapshot(ctx, target.Dir, req)
+
+	execDir, dirPin, err := e.prepareToolExecutionPin(ctx, target.Dir)
 	if err != nil {
 		return nil, err
 	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if !req.ModReadonly && e.usesModReadonlyInDir(execDir) {
+		req.ModReadonly = true
+	}
+
+	runCtx := gotools.WithTestDirIdentityGuard(ctx, dirPin.verify)
+	runCtx = dirPin.attachWatchTargets(runCtx)
+	snap, err := gotools.RunBenchmarkSnapshot(runCtx, execDir, req)
+	postDirErr := dirPin.verify()
+	if err != nil {
+		if postDirErr != nil && !errors.Is(err, gotools.ErrDirIdentityDrifted) {
+			return nil, fmt.Errorf("%w: %v", postDirErr, err)
+		}
+		return nil, err
+	}
+	if postDirErr != nil {
+		return nil, postDirErr
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	pinCopy := dirPin
 	e.toolsMu.Lock()
-	e.appendBenchHistoryLocked(snap)
+	if cacheDriftErr := pinCopy.verify(); cacheDriftErr != nil {
+		e.toolsMu.Unlock()
+		return nil, cacheDriftErr
+	}
+	e.appendBenchHistoryWithPinLocked(snap, &pinCopy)
 	e.toolsMu.Unlock()
 	e.notifyChange()
 	return snap, nil
 }
 
 // BenchHistory returns recent benchmark snapshots in chronological order
-// (oldest to newest, up to 10 entries).
+// (oldest to newest, up to 10 entries), pruning any entries whose pinned
+// physical directory or Git execution identity (including detached OID) has
+// drifted.
 func (e *Engine) BenchHistory() []*gotools.BenchSnapshot {
 	e.toolsMu.RLock()
-	defer e.toolsMu.RUnlock()
 	if len(e.benchHistory) == 0 {
+		e.toolsMu.RUnlock()
 		return nil
 	}
-	return slices.Clone(e.benchHistory)
+	snap := slices.Clone(e.benchHistory)
+	pins := slices.Clone(e.benchHistoryPins)
+	rootPin := e.rootDirPin
+	e.toolsMu.RUnlock()
+
+	valid := make([]*gotools.BenchSnapshot, 0, len(snap))
+	validSet := make(map[*gotools.BenchSnapshot]bool, len(snap))
+	stale := false
+	for i, item := range snap {
+		var pin *engineDirIdentityPin
+		if i < len(pins) {
+			pin = pins[i]
+		}
+		checkPin := pin
+		if checkPin == nil {
+			checkPin = rootPin
+		}
+		if checkPin == nil || checkPin.verify() == nil {
+			valid = append(valid, item)
+			validSet[item] = true
+		} else {
+			stale = true
+		}
+	}
+	if stale {
+		e.toolsMu.Lock()
+		for len(e.benchHistoryPins) < len(e.benchHistory) {
+			e.benchHistoryPins = append(e.benchHistoryPins, nil)
+		}
+		kept := e.benchHistory[:0]
+		keptPins := e.benchHistoryPins[:0]
+		for i, item := range e.benchHistory {
+			var pin *engineDirIdentityPin
+			if i < len(e.benchHistoryPins) {
+				pin = e.benchHistoryPins[i]
+			}
+			keep := validSet[item]
+			if !keep {
+				known := false
+				for _, old := range snap {
+					if old == item {
+						known = true
+						break
+					}
+				}
+				if !known && (pin == nil || pin.verify() == nil) {
+					keep = true
+				}
+			}
+			if keep {
+				kept = append(kept, item)
+				keptPins = append(keptPins, pin)
+			}
+		}
+		for i := len(kept); i < len(e.benchHistory); i++ {
+			e.benchHistory[i] = nil
+		}
+		for i := len(keptPins); i < len(e.benchHistoryPins); i++ {
+			e.benchHistoryPins[i] = nil
+		}
+		e.benchHistory = kept
+		e.benchHistoryPins = keptPins
+		e.toolsMu.Unlock()
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	return valid
 }
 
 // CompareBenchmarks compares a baseline and current benchmark snapshot using

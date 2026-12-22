@@ -858,6 +858,7 @@ type App struct {
 	formatterCustomInputs map[string]string
 	rootHandle            ui.Handle
 	ai                    aiUIState
+	agents                agentsUIState
 	schedules             *workspaceSchedules
 	scheduleImport        scheduleImportState
 	plugins               pluginUIState
@@ -946,6 +947,30 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 		}
 	}
 	a.initAI()
+	a.ai.onInspectDelegation = a.openDelegationChildCenterTab
+	var hubUnsubPtr atomic.Pointer[func()]
+	var hubRedrawPending atomic.Bool
+	unsub := a.appHub().Subscribe(func() {
+		if a.winClosed.Load() {
+			if fn := hubUnsubPtr.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
+			return
+		}
+		if m := a.ai.mgrAtomic.Load(); m != nil && m.IsClosed() {
+			if fn := hubUnsubPtr.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
+			return
+		}
+		if hubRedrawPending.CompareAndSwap(false, true) {
+			a.postUI(func() {
+				hubRedrawPending.Store(false)
+			})
+		}
+	})
+	hubUnsubPtr.Store(&unsub)
+	a.agents.hubUnsub = unsub
 	a.initPlugins()
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
 	_ = config.SavePreservingManagedMCP(cfgPath, a.cfg)
@@ -1172,6 +1197,9 @@ func (a *App) saveSession() {
 		sess.UnsavedBuffers = make(map[string]string)
 	}
 	for _, abs := range a.openOrder {
+		if strings.HasPrefix(abs, reviewReadOnlyURIPrefix) {
+			continue
+		}
 		if tab, ok := a.tabs[abs]; ok && tab.doc != nil {
 			rel := a.eng.VirtualRelPath(abs)
 			if strings.HasPrefix(rel, "..") {
@@ -1190,6 +1218,9 @@ func (a *App) saveSession() {
 	}
 	if a.splitOpen && len(a.splitOpenOrder) > 0 {
 		for _, abs := range a.splitOpenOrder {
+			if strings.HasPrefix(abs, reviewReadOnlyURIPrefix) {
+				continue
+			}
 			rel := a.eng.VirtualRelPath(abs)
 			if !strings.HasPrefix(rel, "..") {
 				sess.SplitRightTabs = append(sess.SplitRightTabs, rel)
@@ -1200,6 +1231,9 @@ func (a *App) saveSession() {
 		}
 	}
 	for _, abs := range a.recentFiles {
+		if strings.HasPrefix(abs, reviewReadOnlyURIPrefix) {
+			continue
+		}
 		rel := a.eng.VirtualRelPath(abs)
 		if !strings.HasPrefix(rel, "..") {
 			sess.RecentFiles = append(sess.RecentFiles, rel)
@@ -1212,6 +1246,9 @@ func (a *App) saveSession() {
 // onEngineChanged runs on the UI thread after any engine state change (edits,
 // diagnostics, breakpoints, debugger events, MCP activity).
 func (a *App) onEngineChanged() {
+	if a.eng != nil {
+		a.invalidateDriftedLiveTargetsInDir(a.eng.RootDir())
+	}
 	a.requestFilesRefresh()
 	if dbg, _ := a.eng.DebugState(context.Background()); dbg != nil && dbg.State == "paused" {
 		// Reveal the Debug panel only when execution stops at a new location; while it stays
@@ -1259,6 +1296,9 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 				return
 			}
 			a.editorConfigGen++
+			if ch.TreeChanged || ch.GitChanged || len(ch.ReloadedFiles) > 0 {
+				a.invalidateLiveTargetsInDir(eng.RootDir())
+			}
 			if ch.TreeChanged || ch.GitChanged {
 				a.checkFileEditors()
 				if a.plugins.mgr != nil {
@@ -1489,13 +1529,7 @@ func (a *App) resolveTreeAbsPath(rel string) string {
 }
 
 func sameWorkspaceDir(a, b string) bool {
-	ca, cb := filepath.Clean(a), filepath.Clean(b)
-	if ca == cb {
-		return true
-	}
-	ra, errA := filepath.EvalSymlinks(ca)
-	rb, errB := filepath.EvalSymlinks(cb)
-	return errA == nil && errB == nil && filepath.Clean(ra) == filepath.Clean(rb)
+	return sameRawWorkspaceDir(a, b)
 }
 
 func (a *App) activeGitRootDir() string {
@@ -1662,6 +1696,10 @@ func (a *App) activeRelPath() string {
 }
 
 func (a *App) openFileTab(path string) {
+	if strings.HasPrefix(path, reviewReadOnlyURIPrefix) {
+		a.openWorktreeReadOnlyFile(path)
+		return
+	}
 	tab, err := a.ensureTab(path)
 	if err != nil {
 		a.statusMsg = err.Error()
@@ -1677,10 +1715,8 @@ func (a *App) openFileTab(path string) {
 	a.activeDiffKey = ""
 	a.plugins.activeTabKey = ""
 	a.pr.activeTabKey = ""
+	a.agents.activeReviewKey = ""
 	a.page = 0
-	a.activeDiffKey = ""
-	a.plugins.activeTabKey = ""
-	a.pr.activeTabKey = ""
 	a.activeAbs = tab.doc.AbsPath
 	a.suppressAutoFocusAbs = ""
 	if a.navCancel != nil && a.navPendingKey.doc != nil && a.navPendingKey.doc != tab.doc {
@@ -1723,6 +1759,7 @@ func (a *App) openFilePreview(path string) {
 	a.activeDiffKey = ""
 	a.plugins.activeTabKey = ""
 	a.pr.activeTabKey = ""
+	a.agents.activeReviewKey = ""
 	a.page = 0
 	if a.navCancel != nil && a.navPendingKey.doc != nil && a.navPendingKey.doc != tab.doc {
 		a.cancelPendingNav()
@@ -1754,7 +1791,11 @@ func (a *App) openFilePreview(path string) {
 						a.tabMRU = slices.Delete(a.tabMRU, mIdx, mIdx+1)
 					}
 					if a.eng != nil {
-						a.eng.CloseDocument(oldProv)
+						if prev.doc != nil && prev.doc.OpenGeneration() != 0 {
+							a.eng.CloseDocumentIfGeneration(oldProv, prev.doc.OpenGeneration())
+						} else {
+							a.eng.CloseDocument(oldProv)
+						}
 					}
 				}
 				a.provisionalAbs = abs
@@ -1871,22 +1912,29 @@ func (a *App) closeTab(absPath string) {
 		return
 	}
 	a.openOrder = slices.Delete(a.openOrder, idx, idx+1)
-	a.recordClosedTab(absPath)
+	if !strings.HasPrefix(absPath, reviewReadOnlyURIPrefix) {
+		a.recordClosedTab(absPath)
+	}
 	if mIdx := slices.Index(a.tabMRU, absPath); mIdx >= 0 {
 		a.tabMRU = slices.Delete(a.tabMRU, mIdx, mIdx+1)
 	}
-	if closedTab := a.tabs[absPath]; a.navCancel != nil && a.navPendingKey.doc != nil &&
+	closedTab := a.tabs[absPath]
+	if a.navCancel != nil && a.navPendingKey.doc != nil &&
 		((closedTab != nil && a.navPendingKey.doc == closedTab.doc) || a.navPendingKey.doc.AbsPath == absPath) {
 		a.cancelPendingNav()
 	}
-	if closedTab := a.tabs[absPath]; a.peekDefCancel != nil && a.peekDefKey.doc != nil &&
+	if a.peekDefCancel != nil && a.peekDefKey.doc != nil &&
 		((closedTab != nil && a.peekDefKey.doc == closedTab.doc) || a.peekDefKey.doc.AbsPath == absPath) {
 		a.cancelPendingPeek()
 	}
 	delete(a.tabs, absPath)
 	a.releaseMarkdownPreview(absPath)
-	if a.eng != nil {
-		a.eng.CloseDocument(absPath)
+	if a.eng != nil && !strings.HasPrefix(absPath, reviewReadOnlyURIPrefix) {
+		if closedTab != nil && closedTab.doc != nil && closedTab.doc.OpenGeneration() != 0 {
+			a.eng.CloseDocumentIfGeneration(absPath, closedTab.doc.OpenGeneration())
+		} else {
+			a.eng.CloseDocument(absPath)
+		}
 	}
 	if a.activeAbs == absPath {
 		if len(a.openOrder) == 0 {
@@ -1919,6 +1967,7 @@ func (a *App) openFileTabDeferredLSP(path string) {
 	a.activeDiffKey = ""
 	a.plugins.activeTabKey = ""
 	a.pr.activeTabKey = ""
+	a.agents.activeReviewKey = ""
 	a.activeAbs = tab.doc.AbsPath
 	if a.navCancel != nil && a.navPendingKey.doc != nil && a.navPendingKey.doc != tab.doc {
 		a.cancelPendingNav()
@@ -3174,6 +3223,7 @@ func (a *App) scheduleLSPSync(doc *engine.Document) {
 	mode := a.cfg.EffectiveAutoSaveMode()
 	delay := time.Duration(a.cfg.EffectiveAutoSaveDelayMs()) * time.Millisecond
 	scheduledVer := doc.Buffer.Version()
+	expectedOrigin := doc.Origin()
 	eng := a.eng
 	fmtBeforeSave := a.cfg.FmtOnSave && a.cfg.FmtOnAutoSave
 
@@ -3182,9 +3232,15 @@ func (a *App) scheduleLSPSync(doc *engine.Document) {
 		t.Stop()
 	}
 	a.syncTimers[doc.AbsPath] = time.AfterFunc(220*time.Millisecond, func() {
-		if eng != nil {
-			eng.SyncDocument(doc)
+		if eng == nil || doc.IsDetached() {
+			return
 		}
+		if expectedOrigin.OpenGeneration != 0 {
+			if curOrig, ok := eng.DocumentOriginForPath(doc.AbsPath); !ok || curOrig.OpenGeneration != expectedOrigin.OpenGeneration {
+				return
+			}
+		}
+		eng.SyncDocument(doc)
 	})
 	if t, ok := a.autoSaveTimers[doc.AbsPath]; ok {
 		t.Stop()
@@ -3192,7 +3248,7 @@ func (a *App) scheduleLSPSync(doc *engine.Document) {
 	}
 	if mode == "afterDelay" && !doc.Meta().BinaryFile && !doc.Meta().LargeFile {
 		a.autoSaveTimers[doc.AbsPath] = time.AfterFunc(delay, func() {
-			a.autoSaveDocumentWith(eng, doc, scheduledVer, fmtBeforeSave)
+			a.autoSaveDocumentWithOrigin(eng, doc, expectedOrigin, scheduledVer, fmtBeforeSave)
 		})
 	}
 	a.syncMu.Unlock()
@@ -3216,6 +3272,11 @@ func (a *App) markWindowClosed() {
 	a.winMu.Lock()
 	a.win = nil
 	a.winMu.Unlock()
+}
+
+// windowID returns the stable per-window Hub ownership ID shared with windows.go.
+func (a *App) windowID() string {
+	return a.hubWindowID()
 }
 
 // windowSnapshot returns the live native window safely from any goroutine.
@@ -3256,6 +3317,14 @@ func (a *App) setEngine(eng *engine.Engine) {
 	a.engMu.Lock()
 	a.eng = eng
 	a.engMu.Unlock()
+}
+
+// setTestPostUIHook installs or clears testPostUIHook under winMu so tests
+// never race with background goroutines calling postUI.
+func (a *App) setTestPostUIHook(fn func(func())) {
+	a.winMu.Lock()
+	a.testPostUIHook = fn
+	a.winMu.Unlock()
 }
 
 // postUI safely schedules fn on the MyGo window UI thread, dropping the
@@ -3347,9 +3416,26 @@ func (a *App) cleanupPerAppCaches() {
 	searchTreeMu.Lock()
 	delete(searchTreeCollapsed, a)
 	searchTreeMu.Unlock()
+
+	a.cancelAllAgentOps()
+	a.cancelAllDelegations()
+	if a.agents.hubUnsub != nil {
+		unsub := a.agents.hubUnsub
+		a.agents.hubUnsub = nil
+		unsub()
+	}
+	winRegMu.Lock()
+	hubWinID := windowHubIDs[a]
+	delete(windowHubIDs, a)
+	winRegMu.Unlock()
+	if hubWinID != "" {
+		a.appHub().UnregisterWindow(hubWinID)
+	}
 }
 
 func (a *App) stopAllTimers() {
+	a.cancelAllAgentOps()
+	a.cancelAllDelegations()
 	a.cancelAttachmentPick()
 	a.cancelVoice()
 	a.cancelPendingNav()
@@ -3482,23 +3568,37 @@ func (a *App) maybeAutoSaveOnFocusLeave(absPath string) {
 	if a.isHeadless() {
 		// Deterministic synchronous path for headless tests.
 		for _, d := range docs {
-			a.autoSaveDocumentWith(eng, d, d.Buffer.Version(), fmtBeforeSave)
+			a.autoSaveDocumentWithOrigin(eng, d, d.Origin(), d.Buffer.Version(), fmtBeforeSave)
 		}
 		return
 	}
 	for _, d := range docs {
 		doc := d
+		origin := doc.Origin()
 		ver := doc.Buffer.Version()
-		go a.autoSaveDocumentWith(eng, doc, ver, fmtBeforeSave)
+		go a.autoSaveDocumentWithOrigin(eng, doc, origin, ver, fmtBeforeSave)
 	}
 }
 
 func (a *App) autoSaveDocument(doc *engine.Document, expectedVer uint64) {
-	a.autoSaveDocumentWith(a.activeEngine(), doc, expectedVer, a.cfg.FmtOnSave && a.cfg.FmtOnAutoSave)
+	if doc == nil {
+		return
+	}
+	a.autoSaveDocumentWithOrigin(a.activeEngine(), doc, doc.Origin(), expectedVer, a.cfg.FmtOnSave && a.cfg.FmtOnAutoSave)
 }
 
 func (a *App) autoSaveDocumentWith(eng *engine.Engine, doc *engine.Document, expectedVer uint64, fmtBeforeSave bool) {
-	if eng == nil || doc == nil || doc.Meta().BinaryFile || doc.Meta().LargeFile || !doc.Buffer.Modified() {
+	if doc == nil {
+		return
+	}
+	a.autoSaveDocumentWithOrigin(eng, doc, doc.Origin(), expectedVer, fmtBeforeSave)
+}
+
+func (a *App) autoSaveDocumentWithOrigin(eng *engine.Engine, doc *engine.Document, expectedOrigin engine.DocumentOrigin, expectedVer uint64, fmtBeforeSave bool) {
+	if eng == nil || doc == nil || doc.IsDetached() || doc.Meta().BinaryFile || doc.Meta().LargeFile || !doc.Buffer.Modified() {
+		return
+	}
+	if expectedOrigin.OpenGeneration != 0 && doc.OpenGeneration() != expectedOrigin.OpenGeneration {
 		return
 	}
 	if expectedVer != 0 && doc.Buffer.Version() != expectedVer {
@@ -3509,10 +3609,26 @@ func (a *App) autoSaveDocumentWith(eng *engine.Engine, doc *engine.Document, exp
 
 	// Optionally format before saving during auto-save; if formatting fails (e.g.
 	// incomplete syntax while user paused mid-edit), still save safely without errors.
+	// Never format a document whose open generation or root origin already drifted.
 	if fmtBeforeSave {
-		_, _ = eng.FormatDocument(ctx, doc)
+		if !doc.IsDetached() {
+			if curOrig, ok := eng.DocumentOriginForPath(doc.AbsPath); ok && (expectedOrigin.OpenGeneration == 0 || curOrig.OpenGeneration == expectedOrigin.OpenGeneration) {
+				_, _ = eng.FormatDocument(ctx, doc)
+			}
+		}
 	}
-	if err := eng.SaveFile(ctx, doc.AbsPath); err != nil {
+	if err := eng.SaveFileWithOrigin(ctx, doc.AbsPath, expectedOrigin); err != nil {
+		if errors.Is(err, engine.ErrDocumentOriginDrifted) || errors.Is(err, engine.ErrDocumentDetached) {
+			relPath := doc.RelPath
+			a.postUI(func() {
+				if a.eng != eng {
+					return
+				}
+				msg := a.tr("项目根身份已变更，已阻止将旧缓冲自动保存到新项目：", "Workspace root changed; blocked auto-save of stale buffer onto replacement project: ") + relPath
+				a.statusMsg = msg
+				a.notifyToast(a.tr("自动保存已拦截", "Auto-Save Blocked"), msg, "warning")
+			})
+		}
 		return
 	}
 	a.postUI(func() {
@@ -4242,7 +4358,8 @@ func (a *App) hasBlockingModal() bool {
 		a.tabSwitcherOpen || a.settingsOpen || a.dirtyCloseOpen || a.gotoLineOpen ||
 		a.smartStepOpen || a.breakpointsOpen || a.aiReviewOpen || a.ai.importOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
 		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen || a.treeDeleteConfirm || a.lspMsgReqOpen ||
-		a.genModalOpen || a.procPickerOpen || a.remoteAttachOpen || a.dbgDumpOpen || a.hasBlockingPluginModal() || a.hasPRModalOpen()
+		a.genModalOpen || a.procPickerOpen || a.remoteAttachOpen || a.dbgDumpOpen || a.hasBlockingPluginModal() || a.hasPRModalOpen() ||
+		a.agents.newTaskModalOpen || a.agents.deleteModalOpen || a.aiDelegateModalOpen()
 }
 
 func (a *App) jumpLastEditLocation() {
@@ -4666,6 +4783,13 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionToggleSidebar) {
 		a.showSidebar = !a.showSidebar
 	}
+	if triggered(keymap.ActionToggleAgents) {
+		if a.showSidebar && a.plugins.activeSidebarKey == "" && a.sidebarTab == sidebarAgents {
+			a.showSidebar = false
+		} else {
+			a.focusSidebar(sidebarAgents)
+		}
+	}
 	if triggered(keymap.ActionToggleDebugWindow) {
 		if a.showBottom && a.bottomTab == bottomDebug {
 			a.showBottom = false
@@ -4751,12 +4875,15 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	// Save All modified tabs (⇧⌘S) & Reopen Last Closed Tab (⌥⇧⌘T)
 	if fileTab == nil && c.Shortcut(ui.Cmd|ui.Shift, ui.KeyS) {
 		a.saveAllTabs()
+		if a.eng != nil {
+			a.invalidateLiveTargetsInDir(a.eng.RootDir())
+		}
 	}
 	if c.Shortcut(ui.Alt|ui.Cmd|ui.Shift, ui.KeyT) {
 		a.reopenLastClosedTab()
 	}
 	// Move active tab left / right (⇧⌘[ / ⇧⌘])
-	virtualTabFocused := a.activeDiffKey == "" && (a.plugins.activeTabKey != "" || a.pr.activeTabKey != "")
+	virtualTabFocused := a.activeDiffKey == "" && (a.plugins.activeTabKey != "" || a.pr.activeTabKey != "" || a.agents.activeReviewKey != "")
 	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft) && !virtualTabFocused && tab != nil {
 		a.moveTab(tab.doc.AbsPath, -1)
 	}
@@ -4777,6 +4904,9 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionInlineAIEdit) {
 		a.openInlineAIEdit(c)
 	}
+	if triggered(keymap.ActionDelegateAgent) {
+		a.openAIDelegateModal("")
+	}
 	if triggered(keymap.ActionGotoLine) && !virtualTabFocused && tab != nil && fileTab == nil && tab.surface == nil {
 		a.gotoLineOpen = true
 		pos := tab.editor.CursorPos()
@@ -4789,6 +4919,8 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			a.closePluginTab(a.plugins.activeTabKey)
 		} else if a.pr.activeTabKey != "" {
 			a.closePRTab(a.pr.activeTabKey)
+		} else if a.agents.activeReviewKey != "" {
+			a.closeAgentReviewTab(a.agents.activeReviewKey)
 		} else if tab != nil {
 			a.requestCloseTab(tab.doc.AbsPath)
 			tab = a.currentTab()
@@ -4807,15 +4939,24 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			if saveTab.surface != nil {
 				a.saveFileEditor(saveTab, "", false)
 			} else if a.cfg.FmtOnSave && a.win != nil {
-				go a.formatAndSaveTab(saveTab)
+				expectedOrigin := saveTab.doc.Origin()
+				go a.formatAndSaveTabWithOrigin(saveTab, expectedOrigin)
 			} else {
-				if err := a.eng.SaveFile(context.Background(), saveTab.doc.AbsPath); err != nil {
-					a.statusMsg = "保存失败: " + err.Error()
+				expectedOrigin := saveTab.doc.Origin()
+				if err := a.eng.SaveFileWithOrigin(context.Background(), saveTab.doc.AbsPath, expectedOrigin); err != nil {
+					if errors.Is(err, engine.ErrDocumentOriginDrifted) || errors.Is(err, engine.ErrDocumentDetached) {
+						msg := a.tr("项目根身份已变更，无法将旧缓冲直接保存到当前路径（未保存内容已隔离保留）", "Workspace root changed; refused to overwrite replacement project with stale buffer (unsaved edits preserved in quarantine).")
+						a.statusMsg = msg
+						a.notifyToast(a.tr("保存已拦截", "Save Blocked"), msg, "warning")
+					} else {
+						a.statusMsg = "保存失败: " + err.Error()
+					}
 				} else {
 					if strings.EqualFold(filepath.Base(saveTab.doc.AbsPath), ".editorconfig") {
 						a.editorConfigGen++
 					}
 					a.markManifestDirtyIfApplicable(saveTab.doc.AbsPath)
+					a.invalidateLiveTargetsInDir(filepath.Dir(saveTab.doc.AbsPath))
 					a.statusMsg = "已保存 " + saveTab.doc.RelPath
 					a.requestFilesRefresh()
 				}
@@ -5247,10 +5388,12 @@ func (a *App) view(c *ui.Context) {
 
 	// Root window container on recessed Winc FrameBg with Finder Drag & Drop support
 	root := ui.Box(c.Key("gode-root")).Bind(&a.rootHandle).Fill().Background(p.FrameBg)
-	if px, py, ok := root.PointerPosition(); ok {
-		a.lastPointerX = px
-		a.lastPointerY = py
-		a.hasLastPointer = true
+	if !a.hasBlockingModal() {
+		if px, py, ok := root.PointerPosition(); ok {
+			a.lastPointerX = px
+			a.lastPointerY = py
+			a.hasLastPointer = true
+		}
 	}
 	if dropped := root.DroppedFiles(); len(dropped) > 0 {
 		a.handleDroppedFiles(dropped)
@@ -5625,6 +5768,15 @@ func (a *App) view(c *ui.Context) {
 	if a.dbgDumpOpen {
 		a.goroutineDumpModal(c, p)
 	}
+	if a.agents.newTaskModalOpen {
+		a.newAgentTaskModalView(c, p)
+	}
+	if a.agents.deleteModalOpen {
+		a.deleteWorktreeModalView(c, p)
+	}
+	if a.aiDelegateModalOpen() {
+		a.aiDelegateModalView(c, p)
+	}
 	if a.aiReviewOpen {
 		a.aiReviewModal(c, p)
 	}
@@ -5780,6 +5932,13 @@ func (a *App) formatAndSaveTab(tab *editorTab) {
 	if tab == nil || tab.doc == nil {
 		return
 	}
+	a.formatAndSaveTabWithOrigin(tab, tab.doc.Origin())
+}
+
+func (a *App) formatAndSaveTabWithOrigin(tab *editorTab, expectedOrigin engine.DocumentOrigin) {
+	if tab == nil || tab.doc == nil {
+		return
+	}
 	eng := a.activeEngine()
 	if eng == nil {
 		return
@@ -5787,13 +5946,28 @@ func (a *App) formatAndSaveTab(tab *editorTab) {
 	absPath := tab.doc.AbsPath
 	ctx, cancel := context.WithTimeout(context.Background(), lspFormatTimeout)
 	defer cancel()
-	res, fmtErr := eng.FormatFile(ctx, absPath)
-	saveErr := eng.SaveFile(ctx, absPath)
+
+	var (
+		res    *engine.EditResult
+		fmtErr error
+	)
+	if !tab.doc.IsDetached() {
+		if curOrig, ok := eng.DocumentOriginForPath(absPath); ok && (expectedOrigin.OpenGeneration == 0 || curOrig.OpenGeneration == expectedOrigin.OpenGeneration) {
+			res, fmtErr = eng.FormatFile(ctx, absPath)
+		}
+	}
+	saveErr := eng.SaveFileWithOrigin(ctx, absPath, expectedOrigin)
 	a.postUI(func() {
 		if a.eng != eng {
 			return
 		}
 		if saveErr != nil {
+			if errors.Is(saveErr, engine.ErrDocumentOriginDrifted) || errors.Is(saveErr, engine.ErrDocumentDetached) {
+				msg := a.tr("项目根身份已变更，无法将旧缓冲直接保存到当前路径（未保存内容已隔离保留）", "Workspace root changed; refused to overwrite replacement project with stale buffer (unsaved edits preserved in quarantine).")
+				a.statusMsg = msg
+				a.notifyToast(a.tr("保存已拦截", "Save Blocked"), msg, "warning")
+				return
+			}
 			a.statusMsg = "保存失败: " + saveErr.Error()
 			a.notifyToast(a.tr("保存失败", "Save Failed"), saveErr.Error(), "error")
 			return
@@ -5802,6 +5976,7 @@ func (a *App) formatAndSaveTab(tab *editorTab) {
 			a.editorConfigGen++
 		}
 		a.markManifestDirtyIfApplicable(absPath)
+		a.invalidateLiveTargetsInDir(filepath.Dir(absPath))
 		a.requestFilesRefresh()
 		a.refreshGit()
 		if fmtErr == nil {

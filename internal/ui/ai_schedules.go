@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,13 @@ func scheduleErrorText(err error) string {
 }
 
 const scheduleTimeLayout = "2006-01-02 15:04"
+
+type scheduleWorktreeFallback struct {
+	transcriptID string
+	run          ai.ScheduledRun
+	sourceRoot   string
+	prompt       string
+}
 
 type aiScheduleView struct {
 	answer               string
@@ -49,6 +57,7 @@ type aiScheduleView struct {
 	confirmID            string
 	message              string
 	readError            string
+	worktreeFallback     *scheduleWorktreeFallback
 	scroll               ui.ScrollState
 }
 
@@ -60,6 +69,7 @@ func (a *App) showSchedulePage(page string) {
 	s.page = page
 	s.retentionEdit = false
 	s.message = ""
+	s.worktreeFallback = nil
 	s.confirmID = ""
 	s.loadingRun = ""
 	s.continuingRun = ""
@@ -164,13 +174,17 @@ func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 	if pending := a.ai.mgr.PendingApproval(s.transcriptID); s.page == "transcript" && pending != nil {
 		if c.Shortcut(ui.Cmd, ui.KeyEnter) {
 			a.ai.mgr.ResolveApprovalRequest(pending, ai.DecisionAllowOnce)
+			a.publishWindowAttentionToHub()
 		} else if c.Shortcut(0, ui.KeyEscape) {
 			a.ai.mgr.ResolveApprovalRequest(pending, ai.DecisionDeny)
+			a.publishWindowAttentionToHub()
 		}
-	} else if s.page == "transcript" && a.ai.mgr.PendingQuestion(s.transcriptID) != nil {
+	} else if pendingQ := a.ai.mgr.PendingQuestion(s.transcriptID); s.page == "transcript" && pendingQ != nil {
 		if c.Shortcut(0, ui.KeyEscape) {
 			s.answer = ""
-			a.ai.mgr.ResolveQuestion(s.transcriptID, "")
+			a.clearQuestionDraft(pendingQ.ID)
+			a.ai.mgr.ResolveQuestionRequest(s.transcriptID, pendingQ.ID, "")
+			a.publishWindowAttentionToHub()
 		}
 	} else if c.Shortcut(0, ui.KeyEscape) {
 		a.leaveSchedulePage()
@@ -235,7 +249,22 @@ func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 				}
 			})
 		}
-		if s.message != "" {
+		if s.worktreeFallback != nil {
+			fb := *s.worktreeFallback
+			ui.Column(c.Key("ai-sched-wt-fallback")).FillWidth().Padding(8, 10).Gap(6).
+				Background(p.Warning.Alpha(0.10)).BorderWidth(0, 0, 1, 0).BorderColor(p.Warning.Alpha(0.35)).Children(func() {
+				ui.Text(c, s.message).FillWidth().Wrap().FontSize(11).TextColor(p.Warning)
+				ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
+					if wincPillBtn(c, p, "ai-sched-wt-continue-current", a.tr("在当前工作区继续", "Continue in Current Workspace"), false) {
+						a.startScheduleFollowUpWithMode(c, fb.transcriptID, fb.run, fb.sourceRoot, fb.prompt, ai.FollowUpCurrentWorkspace)
+					}
+					if wincPillBtn(c, p, "ai-sched-wt-dismiss", a.tr("取消", "Dismiss"), false) {
+						s.worktreeFallback = nil
+						s.message = ""
+					}
+				})
+			})
+		} else if s.message != "" {
 			ui.Text(c, s.message).FillWidth().Padding(6, 10).Wrap().FontSize(11).TextColor(p.Error)
 		}
 		if s.page == "transcript" {
@@ -616,6 +645,11 @@ func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
 						if wincPillBtn(c, p, "ai-sched-continue-run-"+run.ID, a.tr("继续对话", "Continue"), false) {
 							a.continueScheduleRunFromList(run)
 						}
+						if run.ExecutionRoot != "" && a.eng != nil && !sameWorkspaceDir(run.ExecutionRoot, a.eng.RootDir()) {
+							if wincPillBtn(c, p, "ai-sched-continue-curws-"+run.ID, a.tr("在当前工作区继续", "Continue in Current Workspace"), false) {
+								a.continueScheduleRunInCurrentWorkspaceFromList(run)
+							}
+						}
 					}
 				})
 			} else if run.Source != "" {
@@ -897,10 +931,18 @@ func (a *App) reloadActiveScheduleTranscript() {
 }
 
 func (a *App) continueScheduleRunFromList(run ai.ScheduledRun) {
+	a.continueScheduleRunFromListWithMode(run, ai.FollowUpAuto)
+}
+
+func (a *App) continueScheduleRunInCurrentWorkspaceFromList(run ai.ScheduledRun) {
+	a.continueScheduleRunFromListWithMode(run, ai.FollowUpCurrentWorkspace)
+}
+
+func (a *App) continueScheduleRunFromListWithMode(run ai.ScheduledRun, targetMode ai.FollowUpTargetMode) {
 	s := &a.ai.schedules
 	originPage := s.page
 	s.requestSeq++
-	s.continuingRun, s.message = run.ID, ""
+	s.continuingRun, s.message, s.worktreeFallback = run.ID, "", nil
 	seq, mgr := s.requestSeq, a.ai.mgr
 	a.loadScheduleRunTranscript(run, func(id, sourceRoot string, err error) {
 		if a.ai.mgr != mgr || a.ai.popover != "schedules" || s.page != originPage || s.requestSeq != seq {
@@ -911,25 +953,31 @@ func (a *App) continueScheduleRunFromList(run ai.ScheduledRun) {
 			s.message = scheduleErrorText(err)
 			return
 		}
-		a.startScheduleFollowUp(nil, id, run, sourceRoot, "")
+		a.startScheduleFollowUpWithMode(nil, id, run, sourceRoot, "", targetMode)
 	})
 }
 
 func (a *App) continueScheduleTranscript(c *ui.Context, prompt string) {
 	s := &a.ai.schedules
-	a.startScheduleFollowUp(c, s.transcriptID, s.transcriptRun, s.transcriptSourceRoot, prompt)
+	a.startScheduleFollowUpWithMode(c, s.transcriptID, s.transcriptRun, s.transcriptSourceRoot, prompt, ai.FollowUpAuto)
 }
 
 func (a *App) startScheduleFollowUp(c *ui.Context, transcriptID string, run ai.ScheduledRun, sourceRoot, prompt string) {
+	a.startScheduleFollowUpWithMode(c, transcriptID, run, sourceRoot, prompt, ai.FollowUpAuto)
+}
+
+func (a *App) startScheduleFollowUpWithMode(c *ui.Context, transcriptID string, run ai.ScheduledRun, sourceRoot, prompt string, targetMode ai.FollowUpTargetMode) {
 	if a.ai.mgr == nil || a.eng == nil || transcriptID == "" {
 		return
 	}
 	src, running, _, ok := a.ai.mgr.SnapshotSession(transcriptID)
 	if !ok || len(src.Messages) == 0 {
+		a.ai.schedules.worktreeFallback = nil
 		a.ai.schedules.message = a.tr("此次执行暂无可继续的对话内容。", "No conversation messages are available to continue.")
 		return
 	}
 	if running {
+		a.ai.schedules.worktreeFallback = nil
 		a.ai.schedules.message = a.tr("任务仍在运行中，请等待完成或停止后再继续对话。", "Task is still running; wait for completion or stop it before continuing.")
 		return
 	}
@@ -939,6 +987,9 @@ func (a *App) startScheduleFollowUp(c *ui.Context, transcriptID string, run ai.S
 		fallbackMode = m
 	}
 	wsRoot := a.eng.RootDir()
+	isIsolatedWorktree := strings.TrimSpace(run.ExecutionRoot) != "" && !sameWorkspaceDir(run.ExecutionRoot, wsRoot)
+	preserveReadOnly := targetMode == ai.FollowUpAuto && isIsolatedWorktree &&
+		(src.ForceReadOnly || src.Approval == ai.ApprovalReadOnly || src.Mode == ai.ModeAsk || src.Mode == ai.ModePlan)
 	followSess, forkCLI, err := a.ai.mgr.ContinueScheduledRun(src, run, ai.ScheduledRunFollowUpOptions{
 		SourceRoot:       sourceRoot,
 		WorkspaceRoot:    wsRoot,
@@ -946,11 +997,34 @@ func (a *App) startScheduleFollowUp(c *ui.Context, transcriptID string, run ai.S
 		FallbackModel:    fallbackModel,
 		FallbackMode:     fallbackMode,
 		FallbackApproval: a.defaultAIApproval(),
+		TargetMode:       targetMode,
+		PreserveReadOnly: preserveReadOnly,
 	})
 	if err != nil {
+		if errors.Is(err, ai.ErrWorktreeUnavailable) {
+			msg := a.tr(
+				"原隔离工作树已不存在，已阻止静默切回主工作区。如需携带历史上下文在当前工作区继续，请明确确认。",
+				"Original isolated worktree is unavailable; refused silent switch to the main workspace. Confirm below to explicitly continue in the current workspace.",
+			)
+			a.ai.schedules.message = msg
+			a.ai.schedules.worktreeFallback = &scheduleWorktreeFallback{
+				transcriptID: transcriptID,
+				run:          run,
+				sourceRoot:   sourceRoot,
+				prompt:       prompt,
+			}
+			a.notifyToast(
+				a.tr("原工作树不可用", "Original Worktree Unavailable"),
+				msg,
+				"warning",
+			)
+			return
+		}
+		a.ai.schedules.worktreeFallback = nil
 		a.ai.schedules.message = scheduleErrorText(err)
 		return
 	}
+	a.ai.schedules.worktreeFallback = nil
 
 	activeRel := ""
 	if tab := a.currentTab(); tab != nil && tab.doc != nil {
@@ -964,15 +1038,20 @@ func (a *App) startScheduleFollowUp(c *ui.Context, transcriptID string, run ai.S
 	a.ai.sessionsDirty.Store(true)
 	a.ai.schedules.followUpInput = ""
 	a.ai.schedules.message = ""
-	a.ai.attachments = []ai.ContextAttachment{runAtt}
+	a.replaceComposerAttachmentsProgrammatic([]ai.ContextAttachment{runAtt})
+
+	if policy, ok := a.ai.mgr.LatestEffectivePolicy(followSess.ID); ok && policy.Initialized && policy.Deleted {
+		a.notifySessionUpdateError(ai.ErrSessionReplaced)
+		a.ai.schedules.message = a.statusMsg
+		return
+	}
 
 	trimmed := strings.TrimSpace(prompt)
 	if trimmed != "" {
 		a.sendRawAIPrompt(followSess, trimmed)
 		return
 	}
-	a.ai.input = ""
-	a.ai.lastObservedInput = ""
+	a.clearComposerTextProgrammatic(ComposerEditProgram)
 	if c != nil {
 		a.ai.composer.Focus(c)
 	}

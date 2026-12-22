@@ -3,11 +3,13 @@ package ipc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -18,6 +20,25 @@ import (
 	"gode/internal/gotools"
 )
 
+type autoAttachStageHandle struct {
+	svc        engine.Service
+	connEpoch  uint64
+	epochAlive *atomic.Bool
+	callerKey  string
+	expiresAt  time.Time
+}
+
+func autoAttachStageCallerKey(ctx context.Context) string {
+	var parts []string
+	if rs := engine.ReviewSource(ctx); rs != "" {
+		parts = append(parts, "rs:"+rs)
+	}
+	if ck := engine.GitStageCallerKey(ctx); ck != "" {
+		parts = append(parts, "ck:"+ck)
+	}
+	return strings.Join(parts, "|")
+}
+
 // AutoAttachService implements engine.Service with Late-Attach support:
 // if `gode --mcp` starts before the GUI window is open, it runs seamlessly on the
 // fallback headless engine, while probing for a live GUI IPC socket every 1.5s and
@@ -26,9 +47,15 @@ type AutoAttachService struct {
 	rootDir  string
 	fallback engine.Service
 
-	mu        sync.Mutex
-	gui       *Client
-	lastProbe time.Time
+	mu              sync.Mutex
+	gui             *Client
+	connEpoch       uint64
+	connEpochAtomic atomic.Uint64
+	epochAlive      *atomic.Bool
+	epochCtx        context.Context
+	epochCancel     context.CancelFunc
+	stageHandles    map[string]autoAttachStageHandle
+	lastProbe       time.Time
 }
 
 var (
@@ -38,6 +65,7 @@ var (
 	_ engine.DebugAdvancedController = (*AutoAttachService)(nil)
 	_ engine.DebugM2Controller       = (*AutoAttachService)(nil)
 	_ engine.DepsController          = (*AutoAttachService)(nil)
+	_ engine.GitStagePlanService     = (*AutoAttachService)(nil)
 )
 
 // NewAutoAttach creates a Late-Attach proxy around fallback for rootDir.
@@ -47,12 +75,46 @@ func NewAutoAttach(rootDir string, fallback engine.Service) *AutoAttachService {
 	return a
 }
 
+func (a *AutoAttachService) ensureEpochStateLocked() (*atomic.Bool, context.Context) {
+	if a.connEpochAtomic.Load() != a.connEpoch {
+		a.connEpochAtomic.Store(a.connEpoch)
+	}
+	if a.epochAlive == nil {
+		flag := new(atomic.Bool)
+		flag.Store(true)
+		a.epochAlive = flag
+	}
+	if a.epochCtx == nil {
+		a.epochCtx, a.epochCancel = context.WithCancel(context.Background())
+	}
+	return a.epochAlive, a.epochCtx
+}
+
+func (a *AutoAttachService) bumpConnEpochLocked() context.CancelFunc {
+	a.connEpoch++
+	a.connEpochAtomic.Store(a.connEpoch)
+	if a.epochAlive != nil {
+		a.epochAlive.Store(false)
+	}
+	flag := new(atomic.Bool)
+	flag.Store(true)
+	a.epochAlive = flag
+	prevCancel := a.epochCancel
+	a.epochCtx, a.epochCancel = context.WithCancel(context.Background())
+	clear(a.stageHandles)
+	return prevCancel
+}
+
 // Close releases any attached GUI client.
 func (a *AutoAttachService) Close() error {
 	a.mu.Lock()
 	g := a.gui
 	a.gui = nil
+	prevCancel := a.bumpConnEpochLocked()
 	a.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 	if g != nil {
 		return g.Close()
 	}
@@ -68,19 +130,29 @@ func (a *AutoAttachService) Attached() bool {
 
 func (a *AutoAttachService) probe(force bool) engine.Service {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.gui != nil {
-		return a.gui
+		g := a.gui
+		a.mu.Unlock()
+		return g
 	}
 	if !force && time.Since(a.lastProbe) < 1500*time.Millisecond {
-		return a.fallback
+		fb := a.fallback
+		a.mu.Unlock()
+		return fb
 	}
 	a.lastProbe = time.Now()
 	if cli, err := Dial(a.rootDir); err == nil {
 		a.gui = cli
+		prevCancel := a.bumpConnEpochLocked()
+		a.mu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
 		return cli
 	}
-	return a.fallback
+	fb := a.fallback
+	a.mu.Unlock()
+	return fb
 }
 
 // isTransportError reports whether err represents a broken IPC transport or
@@ -123,12 +195,23 @@ func (a *AutoAttachService) detachOnConnErr(svc engine.Service, err error) {
 	if err == nil || svc == a.fallback || !isTransportError(err) {
 		return
 	}
+	var (
+		oldGUI     *Client
+		prevCancel context.CancelFunc
+	)
 	a.mu.Lock()
 	if a.gui == svc {
-		_ = a.gui.Close()
+		oldGUI = a.gui
 		a.gui = nil
+		prevCancel = a.bumpConnEpochLocked()
 	}
 	a.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	if oldGUI != nil {
+		_ = oldGUI.Close()
+	}
 }
 
 func (a *AutoAttachService) target() engine.Service { return a.probe(false) }
@@ -404,10 +487,209 @@ func (a *AutoAttachService) GitBlame(ctx context.Context, relPath, root string) 
 	return v, err
 }
 
+func (a *AutoAttachService) verifyStageBinding(bound autoAttachStageHandle, handleID string) error {
+	a.mu.Lock()
+	cur := a.fallback
+	if a.gui != nil {
+		cur = a.gui
+	}
+	curEpoch := a.connEpoch
+	a.connEpochAtomic.Store(curEpoch)
+	a.mu.Unlock()
+	if bound.svc == nil || bound.connEpoch != curEpoch || bound.svc != cur || (bound.epochAlive != nil && !bound.epochAlive.Load()) {
+		if handleID != "" {
+			return fmt.Errorf("git_stage plan handle %q invalidated: AutoAttach IPC connection changed", handleID)
+		}
+		return errors.New("git_stage invalidated: AutoAttach IPC connection changed")
+	}
+	if !bound.expiresAt.IsZero() && time.Now().After(bound.expiresAt) {
+		if handleID != "" {
+			return fmt.Errorf("git_stage plan handle %q expired during execution", handleID)
+		}
+		return errors.New("git_stage expired during execution")
+	}
+	return nil
+}
+
+func (a *AutoAttachService) finalizeStageBinding(bound autoAttachStageHandle, handleID string) error {
+	if bound.svc == nil || a.connEpochAtomic.Load() != bound.connEpoch || (bound.epochAlive != nil && !bound.epochAlive.Load()) {
+		if handleID != "" {
+			return fmt.Errorf("git_stage plan handle %q invalidated: AutoAttach IPC connection changed", handleID)
+		}
+		return errors.New("git_stage invalidated: AutoAttach IPC connection changed")
+	}
+	if !bound.expiresAt.IsZero() && time.Now().After(bound.expiresAt) {
+		if handleID != "" {
+			return fmt.Errorf("git_stage plan handle %q expired before launch", handleID)
+		}
+		return errors.New("git_stage expired before launch")
+	}
+	return nil
+}
+
+func bindEpochContext(parent, epochCtx context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if epochCtx == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(epochCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (a *AutoAttachService) GitStage(ctx context.Context, paths []string, root string) error {
 	s := a.target()
-	err := s.GitStage(ctx, paths, root)
+	a.mu.Lock()
+	epochAlive, epochCtx := a.ensureEpochStateLocked()
+	bound := autoAttachStageHandle{
+		svc:        s,
+		connEpoch:  a.connEpoch,
+		epochAlive: epochAlive,
+		callerKey:  autoAttachStageCallerKey(ctx),
+	}
+	a.mu.Unlock()
+	if err := a.verifyStageBinding(bound, ""); err != nil {
+		return err
+	}
+	execCtx, cancelExec := bindEpochContext(ctx, epochCtx)
+	defer cancelExec()
+	execCtx = withIPCConnEpoch(execCtx, bound.connEpoch)
+	execCtx = engine.WithGitStagePreExecVerify(execCtx, func(vctx context.Context) error {
+		if err := vctx.Err(); err != nil {
+			return err
+		}
+		return a.verifyStageBinding(bound, "")
+	})
+	execCtx = engine.WithGitStageFinalizeCheck(execCtx, func() error {
+		return a.finalizeStageBinding(bound, "")
+	})
+	err := s.GitStage(execCtx, paths, root)
 	a.detachOnConnErr(s, err)
+	return err
+}
+
+func (a *AutoAttachService) PrepareGitStageHandle(ctx context.Context, paths []string, root string) (*engine.GitStagePlanHandle, error) {
+	s := a.target()
+	a.mu.Lock()
+	epochAlive, _ := a.ensureEpochStateLocked()
+	epoch := a.connEpoch
+	a.mu.Unlock()
+	caller := autoAttachStageCallerKey(ctx)
+
+	planner, ok := s.(engine.GitStagePlanService)
+	if !ok {
+		return nil, errors.New("git_stage plan handles not supported by backend service")
+	}
+	h, err := planner.PrepareGitStageHandle(withIPCConnEpoch(ctx, epoch), paths, root)
+	a.detachOnConnErr(s, err)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	a.mu.Lock()
+	if a.connEpoch != epoch || !epochAlive.Load() || (a.gui != nil && s != a.gui) || (a.gui == nil && s != a.fallback) {
+		a.mu.Unlock()
+		return nil, errors.New("git_stage plan invalidated: AutoAttach IPC connection changed during preparation")
+	}
+	if a.stageHandles == nil {
+		a.stageHandles = make(map[string]autoAttachStageHandle)
+	}
+	for id, entry := range a.stageHandles {
+		if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+			delete(a.stageHandles, id)
+		}
+	}
+	a.stageHandles[h.HandleID] = autoAttachStageHandle{
+		svc:        s,
+		connEpoch:  epoch,
+		epochAlive: epochAlive,
+		callerKey:  caller,
+		expiresAt:  h.ExpiresAt,
+	}
+	a.mu.Unlock()
+	return h, nil
+}
+
+func (a *AutoAttachService) lookupStageHandleTarget(ctx context.Context, handleID string, consume bool) (autoAttachStageHandle, context.Context, error) {
+	caller := autoAttachStageCallerKey(ctx)
+	now := time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	bound, ok := a.stageHandles[handleID]
+	if !ok || bound.svc == nil {
+		return autoAttachStageHandle{}, nil, errors.New("git_stage plan handle is unknown or invalidated by connection change")
+	}
+	if !bound.expiresAt.IsZero() && now.After(bound.expiresAt) {
+		delete(a.stageHandles, handleID)
+		return autoAttachStageHandle{}, nil, fmt.Errorf("git_stage plan handle %q expired", handleID)
+	}
+	cur := a.fallback
+	if a.gui != nil {
+		cur = a.gui
+	}
+	if bound.connEpoch != a.connEpoch || bound.svc != cur || (bound.epochAlive != nil && !bound.epochAlive.Load()) {
+		delete(a.stageHandles, handleID)
+		return autoAttachStageHandle{}, nil, errors.New("git_stage plan handle invalidated: AutoAttach IPC connection changed")
+	}
+	if bound.callerKey != caller {
+		// Reject unauthorized caller WITHOUT consuming the rightful owner's handle.
+		return autoAttachStageHandle{}, nil, fmt.Errorf("git_stage plan handle %q unauthorized for caller", handleID)
+	}
+	if consume {
+		delete(a.stageHandles, handleID)
+	}
+	_, epochCtx := a.ensureEpochStateLocked()
+	return bound, epochCtx, nil
+}
+
+func (a *AutoAttachService) VerifyGitStageHandle(ctx context.Context, handleID string) error {
+	bound, _, err := a.lookupStageHandleTarget(ctx, handleID, false)
+	if err != nil {
+		return err
+	}
+	planner, ok := bound.svc.(engine.GitStagePlanService)
+	if !ok {
+		return errors.New("git_stage plan handles not supported by backend service")
+	}
+	err = planner.VerifyGitStageHandle(withIPCConnEpoch(ctx, bound.connEpoch), handleID)
+	a.detachOnConnErr(bound.svc, err)
+	if err != nil {
+		return err
+	}
+	return a.verifyStageBinding(bound, handleID)
+}
+
+func (a *AutoAttachService) ExecuteGitStageHandle(ctx context.Context, handleID string) error {
+	bound, epochCtx, err := a.lookupStageHandleTarget(ctx, handleID, true)
+	if err != nil {
+		return err
+	}
+	planner, ok := bound.svc.(engine.GitStagePlanService)
+	if !ok {
+		return errors.New("git_stage plan handles not supported by backend service")
+	}
+	execCtx, cancelExec := bindEpochContext(ctx, epochCtx)
+	defer cancelExec()
+	execCtx = withIPCConnEpoch(execCtx, bound.connEpoch)
+	execCtx = engine.WithGitStagePreExecVerify(execCtx, func(vctx context.Context) error {
+		if err := vctx.Err(); err != nil {
+			return err
+		}
+		if autoAttachStageCallerKey(vctx) != bound.callerKey {
+			return fmt.Errorf("git_stage plan handle %q caller identity mismatch", handleID)
+		}
+		return a.verifyStageBinding(bound, handleID)
+	})
+	execCtx = engine.WithGitStageFinalizeCheck(execCtx, func() error {
+		return a.finalizeStageBinding(bound, handleID)
+	})
+	err = planner.ExecuteGitStageHandle(execCtx, handleID)
+	a.detachOnConnErr(bound.svc, err)
 	return err
 }
 

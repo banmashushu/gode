@@ -209,25 +209,32 @@ func TestAIStickyLivePlanBarAboveComposerWhileRunning(t *testing.T) {
 	tt := ui.NewTester(app.view, 1280, 860)
 	tt.Frame()
 
-	// Pinned live task bar must be visible above composer with current step.
-	if !tt.HasText("任务进度 1/3") {
-		t.Fatalf("expected pinned '任务进度 1/3' sticky live bar; texts=%v", tt.Texts())
+	// Pinned live task card must be visible and expanded at the bottom above the composer.
+	for _, want := range []string{"计划 1/3", "扫描依赖", "重构核心逻辑", "运行回归测试"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected pinned checklist card item %q; texts=%v", want, tt.Texts())
+		}
+	}
+	userRect, okU := tt.Find("重构模块")
+	planRect, okP := tt.Find("计划 1/3")
+	if !okU || !okP || planRect.Y <= userRect.Y {
+		t.Fatalf("expected pinned checklist card below transcript: user=%+v(%v) plan=%+v(%v)", userRect, okU, planRect, okP)
 	}
 
-	// Clicking the sticky live bar toggles its checklist drawer.
-	if err := tt.Click("任务进度 1/3"); err != nil {
-		t.Fatalf("click sticky live plan bar: %v", err)
+	// Clicking the pinned card header collapses it to a 1-line summary; clicking again re-expands.
+	if err := tt.Click("计划 1/3"); err != nil {
+		t.Fatalf("collapse pinned live plan card: %v", err)
 	}
 	tt.Frame()
-	if !app.ai.stickyPlanExpanded {
-		t.Fatalf("expected stickyPlanExpanded=true after clicking sticky live bar")
+	if tt.HasText("运行回归测试") || !tt.HasText("重构核心逻辑") {
+		t.Fatalf("expected collapsed pinned plan summary keeping active step; texts=%v", tt.Texts())
 	}
-	if err := tt.Click("任务进度 1/3"); err != nil {
-		t.Fatalf("collapse sticky live plan bar: %v", err)
+	if err := tt.Click("计划 1/3"); err != nil {
+		t.Fatalf("re-expand pinned live plan card: %v", err)
 	}
 	tt.Frame()
-	if app.ai.stickyPlanExpanded {
-		t.Fatalf("expected stickyPlanExpanded=false after second click")
+	if !tt.HasText("运行回归测试") {
+		t.Fatalf("expected re-expanded pinned plan steps; texts=%v", tt.Texts())
 	}
 }
 

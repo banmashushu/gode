@@ -250,7 +250,8 @@ done
 		t.Fatalf("expected merged FOLLOW_A + FOLLOW_B on turn 2 of same process, got %q", reply2)
 	}
 
-	// Changing model must recycle the process and pass --resume cli-persist-1.
+	// Changing model bumps ContextEpoch and must recycle the process with a
+	// fresh CLI session (never leaking --resume <oldID> across a context reset).
 	mgr.UpdateSession(sess.ID, func(s *Session) { s.Model = "opus" })
 	if err := mgr.SendPrompt(sess, "claude_cli", "Third task on opus", nil, false); err != nil {
 		t.Fatalf("SendPrompt 3: %v", err)
@@ -268,8 +269,8 @@ done
 	snap, _, _, _ = mgr.SnapshotSession(sess.ID)
 	reply3 := snap.Messages[5].PlainText()
 	pid3 := strings.Split(strings.TrimPrefix(reply3, "pid="), ":")[0]
-	if pid3 == pid1 || !strings.Contains(reply3, ":model=opus:resume=cli-persist-1:") {
-		t.Fatalf("expected model change to respawn with --resume cli-persist-1; reply3=%q (prev pid=%s)", reply3, pid1)
+	if pid3 == pid1 || !strings.Contains(reply3, ":model=opus:resume=:") || snap.ContextEpoch == 0 {
+		t.Fatalf("expected model change to respawn fresh session without --resume; reply3=%q (prev pid=%s epoch=%d)", reply3, pid1, snap.ContextEpoch)
 	}
 }
 
@@ -283,7 +284,7 @@ func TestManagerQueuedPromptRemovePopAndCancelTake(t *testing.T) {
 
 	block := make(chan struct{})
 	defer close(block)
-	backend := &blockingTestBackend{id: "block", block: block}
+	backend := &blockingTestBackend{id: "block", block: block, started: make(chan struct{})}
 
 	store := NewSessionStore(t.TempDir())
 	mgr := NewManager(eng, store, nil)
@@ -294,6 +295,7 @@ func TestManagerQueuedPromptRemovePopAndCancelTake(t *testing.T) {
 	if err := mgr.SendPrompt(sess, "block", "Long task", nil, false); err != nil {
 		t.Fatal(err)
 	}
+	<-backend.started
 	mgr.QueueFollowUp(sess.ID, "first")
 	mgr.QueueFollowUp(sess.ID, "second")
 	mgr.QueueFollowUp(sess.ID, "third")
@@ -330,8 +332,10 @@ func TestManagerQueuedPromptRemovePopAndCancelTake(t *testing.T) {
 }
 
 type blockingTestBackend struct {
-	id    string
-	block <-chan struct{}
+	id          string
+	block       <-chan struct{}
+	started     chan struct{}
+	startedOnce sync.Once
 }
 
 func (b *blockingTestBackend) ID() string                        { return b.id }
@@ -339,6 +343,9 @@ func (b *blockingTestBackend) Name() string                      { return "Block
 func (b *blockingTestBackend) Kind() BackendKind                 { return BackendOpenAICompat }
 func (b *blockingTestBackend) Capabilities() BackendCapabilities { return BackendCapabilities{} }
 func (b *blockingTestBackend) RunTurn(ctx context.Context, _ TurnRequest, emit func(Event)) error {
+	if b.started != nil {
+		b.startedOnce.Do(func() { close(b.started) })
+	}
 	select {
 	case <-ctx.Done():
 		emit(Event{Kind: EventDone, StopReason: "cancelled"})

@@ -65,11 +65,11 @@ func (a *App) startVoice() {
 			}
 			// Preserve text typed before or during recording. Never submit or
 			// interpret a transcript as a slash command automatically.
+			sep := ""
 			if strings.TrimRightFunc(a.ai.input, unicode.IsSpace) == a.ai.input && a.ai.input != "" {
-				a.ai.input += " "
+				sep = " "
 			}
-			a.ai.input += text
-			a.ai.lastObservedInput = a.ai.input
+			a.appendComposerTextRaw(sep+text, ComposerEditUserInput)
 			a.ai.focusComposerEnd = true
 		})
 	}()

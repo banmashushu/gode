@@ -11,8 +11,10 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -27,6 +29,7 @@ import (
 	"gode/internal/config"
 	"gode/internal/dap"
 	"gode/internal/deps"
+	"gode/internal/gitidentity"
 	"gode/internal/gogen"
 	"gode/internal/gotools"
 	"gode/internal/lsp"
@@ -124,6 +127,44 @@ func InspectFile(absPath string) (FileMeta, error) {
 	return meta, nil
 }
 
+// DocumentOriginKind classifies the authoritative source boundary of a Document.
+type DocumentOriginKind string
+
+const (
+	DocOriginWorkspace        DocumentOriginKind = "workspace"
+	DocOriginExternalReadOnly DocumentOriginKind = "external_readonly"
+	DocOriginZip              DocumentOriginKind = "zip"
+	DocOriginPreview          DocumentOriginKind = "preview"
+)
+
+// DocumentOrigin captures the immutable physical root and load-generation
+// binding established when a Document was loaded from disk.
+type DocumentOrigin struct {
+	Kind           DocumentOriginKind
+	Root           RootIdentity
+	AbsPath        string
+	CanonicalPath  string
+	OpenGeneration uint64
+	HasRoot        bool
+
+	// Optional lexical parent root when AbsPath is a symlink inside one
+	// attached workspace root targeting a file in another attached root.
+	linkRoot    RootIdentity
+	hasLinkRoot bool
+	// True when AbsPath was opened as a symlink inside a workspace root
+	// pointing outside all workspace roots (read-only/non-writable).
+	externalSymlinkTarget bool
+}
+
+var (
+	// ErrDocumentOriginDrifted is returned when an open Document's physical
+	// workspace root was moved, replaced, retargeted, or re-attached.
+	ErrDocumentOriginDrifted = errors.New("document workspace root identity drifted")
+	// ErrDocumentDetached is returned when an operation references a Document
+	// that was detached after its workspace root changed.
+	ErrDocumentDetached = errors.New("document detached after workspace root change")
+)
+
 // Document holds the live editor.Buffer (shared directly with MyGo's ui/editor)
 // alongside its on-disk baseline buffer for DiffView and LSP sync tracking.
 type Document struct {
@@ -148,10 +189,53 @@ type Document struct {
 	diskSavedVer    uint64
 	hasDiskSavedVer bool
 	sourceStale     atomic.Bool // Source handoff could not safely reload a replacement.
+	detached        atomic.Bool // True once quarantined/evicted after root drift.
 	mu              sync.Mutex
+	origin          DocumentOrigin
+	openGen         uint64
 	lspClient       *lsp.Client
 	lspVersion      int
 	lastSyncedVer   uint64
+	lspOpenGen      uint64
+}
+
+// Origin returns an immutable snapshot of the Document's captured physical root
+// and open-generation binding.
+func (d *Document) Origin() DocumentOrigin {
+	if d == nil {
+		return DocumentOrigin{}
+	}
+	d.mu.Lock()
+	orig := d.origin
+	if orig.Kind == "" && d.VirtualURI != "" && deps.IsZipURI(d.VirtualURI) {
+		orig = DocumentOrigin{
+			Kind:           DocOriginZip,
+			AbsPath:        d.AbsPath,
+			CanonicalPath:  d.VirtualURI,
+			OpenGeneration: d.openGen,
+		}
+	}
+	d.mu.Unlock()
+	return orig
+}
+
+// OpenGeneration returns the monotonic open generation assigned to d.
+func (d *Document) OpenGeneration() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.Origin().OpenGeneration
+}
+
+// Dirty reports whether d currently has unsaved in-memory edits.
+func (d *Document) Dirty() bool {
+	return d != nil && d.Buffer != nil && d.Buffer.Modified()
+}
+
+// IsDetached reports whether d was evicted/quarantined because its workspace
+// root changed or was replaced.
+func (d *Document) IsDetached() bool {
+	return d != nil && d.detached.Load()
 }
 
 // GetRelPath returns the document's workspace-relative path safely across goroutines.
@@ -378,6 +462,9 @@ type Engine struct {
 
 	mu            sync.RWMutex
 	docs          map[string]*Document            // keyed by clean abs path
+	detachedDocs  []*Document                     // quarantined dirty docs whose root drifted
+	docOpenGen    atomic.Uint64                   // monotonic Document open generation counter
+	fsMutMu       sync.Mutex                      // short-lived exclusive file mutation guard (outside Engine.mu/doc.mu/rootsMu)
 	diags         map[string][]lsp.Diagnostic     // keyed by clean abs path
 	compCache     map[string][]lsp.CompletionItem // keyed by clean abs path
 	breakpoints   map[string]map[int]Breakpoint   // absPath -> 1-based line -> Breakpoint
@@ -441,12 +528,17 @@ type Engine struct {
 	vendorModTxtMtime   int64
 	vendorNeedsReadonly bool
 
-	toolsMu        sync.RWMutex
-	lastTests      *gotools.TestReport
-	lastProfile    *gotools.ProfileReport
-	profileHistory []*gotools.ProfileReport
-	benchHistory   []*gotools.BenchSnapshot
-	formatterCfg   FormatterConfig
+	toolsMu            sync.RWMutex
+	rootDirPin         *engineDirIdentityPin
+	lastTests          *gotools.TestReport
+	lastTestsPin       *engineDirIdentityPin
+	lastProfile        *gotools.ProfileReport
+	lastProfilePin     *engineDirIdentityPin
+	profileHistory     []*gotools.ProfileReport
+	profileHistoryPins []*engineDirIdentityPin
+	benchHistory       []*gotools.BenchSnapshot
+	benchHistoryPins   []*engineDirIdentityPin
+	formatterCfg       FormatterConfig
 
 	postfixMu    sync.Mutex
 	postfixCache map[string]postfixCacheEntry
@@ -499,9 +591,21 @@ type Engine struct {
 
 // New creates a workspace Engine rooted at rootDir.
 func New(rootDir string, mode string) (*Engine, error) {
-	absRoot, err := filepath.Abs(rootDir)
-	if err != nil {
-		return nil, fmt.Errorf("resolve workspace root: %w", err)
+	var absRoot string
+	if containsEngineDotDot(rootDir) {
+		rawAbs := makeAbsRawEnginePath(rootDir)
+		if resolved, ok := canonicalizePathWithAncestors(rawAbs); ok && !isEmptyEnginePath(resolved) {
+			absRoot = resolved
+		} else {
+			absRoot = rawAbs
+		}
+	} else {
+		var err error
+		absRoot, err = filepath.Abs(rootDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve workspace root: %w", err)
+		}
+		absRoot = filepath.Clean(absRoot)
 	}
 	info, err := os.Stat(absRoot)
 	if err != nil {
@@ -518,8 +622,18 @@ func New(rootDir string, mode string) (*Engine, error) {
 	if mode == "" {
 		mode = "headless"
 	}
+	resolvedRoot := absRoot
+	if canonRoot, ok := canonicalizePathWithAncestors(absRoot); ok && !isEmptyEnginePath(canonRoot) {
+		resolvedRoot = canonRoot
+	}
+	var rootPinPtr *engineDirIdentityPin
+	if rp, pinErr := captureEngineDirIdentityPin(absRoot, resolvedRoot); pinErr == nil {
+		rpCopy := rp
+		rootPinPtr = &rpCopy
+	}
 	eng := &Engine{
 		rootDir:              absRoot,
+		rootDirPin:           rootPinPtr,
 		roots:                []WorkspaceRoot{{Name: workspaceRootBaseName(absRoot), Dir: absRoot, identity: info}},
 		mode:                 mode,
 		docs:                 make(map[string]*Document),
@@ -770,7 +884,8 @@ func sameServerConfig(a, b lsp.ServerConfig) bool {
 	}
 	return slices.Equal(a.Args, b.Args) &&
 		slices.Equal(a.ExtraExcludeDirs, b.ExtraExcludeDirs) &&
-		slices.Equal(a.ScopedDirs, b.ScopedDirs)
+		slices.Equal(a.ScopedDirs, b.ScopedDirs) &&
+		a.SameEnv(b)
 }
 
 func (e *Engine) lspEntryKey(rootDir, serverKey string) string {
@@ -828,10 +943,10 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 	if cfg.LanguageID == "" {
 		cfg.LanguageID = key
 	}
-	if strings.TrimSpace(rootDir) == "" {
+	if isEmptyEnginePath(rootDir) {
 		rootDir = e.rootDir
 	}
-	rootDir = filepath.Clean(rootDir)
+	rootDir = safeCleanEnginePath(rootDir)
 
 	if buildTags != "" {
 		cfg.LightweightTagView = true
@@ -898,7 +1013,7 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 	}
 	e.notifyChange()
 
-	client, err := lsp.Start(ctx, cfg, rootDir, e.handleDiagnostics, e.lspClientStatusHandler(ent, gen))
+	client, err := lsp.Start(ctx, cfg, rootDir, e.wrapLSPDiagnosticsHandler(entryKey, ent, gen), e.lspClientStatusHandler(ent, gen))
 	if err != nil {
 		e.lspMu.Lock()
 		if cur := e.lspEntries[entryKey]; cur == ent && cur.gen == gen {
@@ -913,6 +1028,12 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 
 	// Wire server-initiated workspace/applyEdit so LSP refactors take effect live!
 	client.SetApplyEditContextHandler(func(ctx context.Context, edit lsp.WorkspaceEdit) error {
+		e.lspMu.RLock()
+		active := e.lspEntries[entryKey] == ent && ent.gen == gen
+		e.lspMu.RUnlock()
+		if !active {
+			return context.Canceled
+		}
 		_, applyErr := e.ApplyWorkspaceEdit(ctx, &edit)
 		if applyErr == nil {
 			e.notifyChange()
@@ -981,7 +1102,9 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 	}
 	e.mu.RUnlock()
 	for _, d := range docs {
-		e.syncDocToLSP(d)
+		if e.verifyLiveDocument(d) == nil {
+			e.syncDocToLSP(d)
+		}
 	}
 	e.notifyChange()
 	return nil
@@ -1110,7 +1233,10 @@ func (e *Engine) workspaceHasExt(ext string) bool {
 // EnsureLSPForDoc lazily starts the configured LSP server for doc's language
 // and owning workspace root in the background when auto-start is enabled.
 func (e *Engine) EnsureLSPForDoc(doc *Document) {
-	if doc == nil || !e.isCurrentDoc(doc) || !doc.smallText() || doc.VirtualURI != "" || editorOwnsBytes(doc) {
+	if doc == nil || !doc.smallText() || doc.VirtualURI != "" || editorOwnsBytes(doc) {
+		return
+	}
+	if e.verifyLiveDocument(doc) != nil {
 		return
 	}
 	e.ensureLSPForLangInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
@@ -1125,10 +1251,10 @@ func (e *Engine) ensureLSPForLangInRoot(langID, rootDir string) {
 }
 
 func (e *Engine) ensureLSPForLangInRootWithTags(langID, rootDir, buildTags string) {
-	if strings.TrimSpace(rootDir) == "" {
+	if isEmptyEnginePath(rootDir) {
 		rootDir = e.rootDir
 	}
-	rootDir = filepath.Clean(rootDir)
+	rootDir = safeCleanEnginePath(rootDir)
 	e.lspMu.Lock()
 	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
 	if key == "" {
@@ -1568,6 +1694,38 @@ func (e *Engine) lspNotReadyError(doc *Document) error {
 	return errors.New("lsp server is not running")
 }
 
+func (e *Engine) wrapLSPDiagnosticsHandler(entryKey string, ent *lspEntry, gen uint64) func(uri string, diags []lsp.Diagnostic) {
+	return func(uri string, diags []lsp.Diagnostic) {
+		e.lspMu.RLock()
+		active := e.lspEntries[entryKey] == ent && ent.gen == gen
+		e.lspMu.RUnlock()
+		if !active {
+			return
+		}
+		absPath := filepath.Clean(lsp.URIToPath(uri))
+		e.mu.RLock()
+		doc := e.docs[absPath]
+		var orig DocumentOrigin
+		var ver uint64
+		if doc != nil {
+			doc.mu.Lock()
+			orig = doc.origin
+			doc.mu.Unlock()
+			if doc.Buffer != nil {
+				ver = doc.Buffer.Version()
+			}
+		}
+		e.mu.RUnlock()
+		if doc != nil {
+			if doc.IsDetached() || e.verifyDocumentOrigin(orig, absPath) != nil {
+				e.evictDriftedDocument(absPath, doc, orig, ver)
+				return
+			}
+		}
+		e.handleDiagnostics(uri, diags)
+	}
+}
+
 func (e *Engine) handleDiagnostics(uri string, diags []lsp.Diagnostic) {
 	absPath := filepath.Clean(lsp.URIToPath(uri))
 	e.mu.Lock()
@@ -1583,19 +1741,18 @@ func (e *Engine) handleDiagnostics(uri string, diags []lsp.Diagnostic) {
 // ResolvePath resolves either a workspace-relative (including multi-root
 // "<rootAlias>/..." virtual paths) or absolute path safely.
 func (e *Engine) ResolvePath(path string) (string, string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if isEmptyEnginePath(path) {
 		return "", "", errors.New("path is empty")
 	}
-	if deps.IsZipURI(path) {
-		archive, inner, ok := deps.ParseZipURI(path)
+	if trimmed := strings.TrimSpace(path); deps.IsZipURI(trimmed) {
+		archive, inner, ok := deps.ParseZipURI(trimmed)
 		if !ok || inner == "" {
 			return "", "", fmt.Errorf("%w: %q", deps.ErrInvalidZipURI, path)
 		}
 		return deps.FormatZipURI(archive, inner), zipDisplayRelPath(archive, inner), nil
 	}
 	if filepath.IsAbs(path) {
-		abs := filepath.Clean(path)
+		abs := safeCleanEnginePath(path)
 		return abs, e.VirtualRelPath(abs), nil
 	}
 	roots := e.WorkspaceRoots()
@@ -1607,13 +1764,13 @@ func (e *Engine) ResolvePath(path string) (string, string, error) {
 			if head == r.Name {
 				abs := r.Dir
 				if hasRest && rest != "" {
-					abs = filepath.Clean(filepath.Join(r.Dir, filepath.FromSlash(rest)))
+					abs = safeCleanEnginePath(joinRawDirRel(r.Dir, filepath.FromSlash(rest)))
 				}
 				return abs, e.VirtualRelPath(abs), nil
 			}
 		}
 	}
-	abs := filepath.Clean(filepath.Join(e.rootDir, filepath.FromSlash(path)))
+	abs := safeCleanEnginePath(joinRawDirRel(e.rootDir, filepath.FromSlash(path)))
 	return abs, e.VirtualRelPath(abs), nil
 }
 
@@ -1643,23 +1800,768 @@ func (e *Engine) GetOrOpenDocumentDeferredLSP(path string) (*Document, error) {
 	return e.getOrOpenDocument(path, true)
 }
 
+func (e *Engine) ensureZipDocOrigin(doc *Document) {
+	if e == nil || doc == nil {
+		return
+	}
+	doc.mu.Lock()
+	if doc.openGen == 0 {
+		gen := e.docOpenGen.Add(1)
+		doc.openGen = gen
+		doc.origin = DocumentOrigin{
+			Kind:           DocOriginZip,
+			AbsPath:        doc.AbsPath,
+			CanonicalPath:  doc.VirtualURI,
+			OpenGeneration: gen,
+		}
+	}
+	doc.mu.Unlock()
+}
+
+func (e *Engine) captureDocumentOrigin(abs string) (DocumentOrigin, error) {
+	if isEmptyEnginePath(abs) {
+		return DocumentOrigin{}, errors.New("path is empty")
+	}
+	if deps.IsZipURI(abs) {
+		return DocumentOrigin{
+			Kind:          DocOriginZip,
+			AbsPath:       abs,
+			CanonicalPath: abs,
+		}, nil
+	}
+	if e == nil {
+		canonAbs, _ := canonicalizePathWithAncestors(abs)
+		return DocumentOrigin{
+			Kind:          DocOriginExternalReadOnly,
+			AbsPath:       abs,
+			CanonicalPath: canonAbs,
+		}, nil
+	}
+	for attempt := 0; attempt < maxRootSnapshotAttempts; attempt++ {
+		wsRoots, ver := e.workspaceRootsWithVersion()
+		isExt := e.IsExternalPath(abs)
+		lexRoot, _, hasLex := e.rootForAbsPathInList(wsRoots, abs)
+		canonAbs, hasCanon := canonicalizePathWithAncestors(abs)
+		physRoot, _, hasPhys := e.matchWorkspaceRootByAbsPath(wsRoots, abs)
+
+		kind := DocOriginWorkspace
+		if isExt {
+			kind = DocOriginExternalReadOnly
+		}
+
+		if !hasLex && !hasPhys {
+			if e.WorkspaceRootsVersion() != ver {
+				continue
+			}
+			return DocumentOrigin{
+				Kind:          DocOriginExternalReadOnly,
+				AbsPath:       abs,
+				CanonicalPath: canonAbs,
+			}, nil
+		}
+
+		if hasLex && hasPhys && sameDirPath(lexRoot.Dir, physRoot.Dir) {
+			rootID, err := e.captureRootIdentityPhysical(lexRoot.Name, lexRoot.Dir, ver, lexRoot.attachSeq, true)
+			if err != nil {
+				return DocumentOrigin{}, err
+			}
+			if e.WorkspaceRootsVersion() != ver {
+				continue
+			}
+			if err := e.VerifyPathInRootIdentity(abs, rootID); err != nil {
+				return DocumentOrigin{}, err
+			}
+			return DocumentOrigin{
+				Kind:          kind,
+				Root:          rootID,
+				AbsPath:       abs,
+				CanonicalPath: canonAbs,
+				HasRoot:       true,
+			}, nil
+		}
+
+		if hasLex && hasPhys {
+			lexID, err := e.captureRootIdentityPhysical(lexRoot.Name, lexRoot.Dir, ver, lexRoot.attachSeq, true)
+			if err != nil {
+				return DocumentOrigin{}, err
+			}
+			physID, err := e.captureRootIdentityPhysical(physRoot.Name, physRoot.Dir, ver, physRoot.attachSeq, true)
+			if err != nil {
+				return DocumentOrigin{}, err
+			}
+			if e.WorkspaceRootsVersion() != ver {
+				continue
+			}
+			if err := e.VerifyLeafPathInRootIdentity(abs, lexID); err != nil {
+				return DocumentOrigin{}, err
+			}
+			if err := e.VerifyRootIdentity(physID); err != nil {
+				return DocumentOrigin{}, err
+			}
+			if !hasCanon {
+				return DocumentOrigin{}, fmt.Errorf("cannot resolve canonical path for %s", abs)
+			}
+			if _, within := pathWithinDir(physID.CanonDir, canonAbs); !within {
+				return DocumentOrigin{}, fmt.Errorf("symlink target %s escapes workspace root %s", abs, physID.RootID)
+			}
+			return DocumentOrigin{
+				Kind:          kind,
+				Root:          physID,
+				AbsPath:       abs,
+				CanonicalPath: canonAbs,
+				HasRoot:       true,
+				linkRoot:      lexID,
+				hasLinkRoot:   true,
+			}, nil
+		}
+
+		if hasLex {
+			lexID, err := e.captureRootIdentityPhysical(lexRoot.Name, lexRoot.Dir, ver, lexRoot.attachSeq, true)
+			if err != nil {
+				return DocumentOrigin{}, err
+			}
+			if e.WorkspaceRootsVersion() != ver {
+				continue
+			}
+			if err := e.VerifyLeafPathInRootIdentity(abs, lexID); err != nil {
+				return DocumentOrigin{}, err
+			}
+			return DocumentOrigin{
+				Kind:                  kind,
+				Root:                  lexID,
+				AbsPath:               abs,
+				CanonicalPath:         canonAbs,
+				HasRoot:               true,
+				externalSymlinkTarget: true,
+			}, nil
+		}
+
+		physID, err := e.captureRootIdentityPhysical(physRoot.Name, physRoot.Dir, ver, physRoot.attachSeq, true)
+		if err != nil {
+			return DocumentOrigin{}, err
+		}
+		if e.WorkspaceRootsVersion() != ver {
+			continue
+		}
+		if err := e.VerifyPathInRootIdentity(abs, physID); err != nil {
+			return DocumentOrigin{}, err
+		}
+		return DocumentOrigin{
+			Kind:          kind,
+			Root:          physID,
+			AbsPath:       abs,
+			CanonicalPath: canonAbs,
+			HasRoot:       true,
+		}, nil
+	}
+	return DocumentOrigin{}, fmt.Errorf("workspace roots changed concurrently while capturing origin for %s", abs)
+}
+
+func (e *Engine) verifyDocumentOrigin(origin DocumentOrigin, abs string) error {
+	switch origin.Kind {
+	case DocOriginZip, DocOriginPreview:
+		return nil
+	case "":
+		return fmt.Errorf("%w: missing document origin for %s", ErrDocumentOriginDrifted, abs)
+	case DocOriginExternalReadOnly:
+		if !origin.HasRoot {
+			if e != nil && !isEmptyEnginePath(abs) && !e.IsExternalPath(abs) {
+				return fmt.Errorf("%w: external document %s is now inside a workspace root", ErrDocumentOriginDrifted, abs)
+			}
+			return nil
+		}
+	}
+	if !origin.HasRoot || !origin.Root.Active {
+		return fmt.Errorf("%w: incomplete workspace root identity for %s", ErrDocumentOriginDrifted, abs)
+	}
+	if origin.hasLinkRoot {
+		if err := e.VerifyLeafPathInRootIdentity(abs, origin.linkRoot); err != nil {
+			return fmt.Errorf("%w: %w", ErrDocumentOriginDrifted, err)
+		}
+		if err := e.VerifyRootIdentity(origin.Root); err != nil {
+			return fmt.Errorf("%w: %w", ErrDocumentOriginDrifted, err)
+		}
+		canonNow, ok := canonicalizePathWithAncestors(abs)
+		if !ok || isEmptyEnginePath(canonNow) {
+			return fmt.Errorf("%w: cannot resolve symlink target for %s", ErrDocumentOriginDrifted, abs)
+		}
+		if _, within := pathWithinDir(origin.Root.CanonDir, canonNow); !within {
+			return fmt.Errorf("%w: symlink target %s moved outside root %s", ErrDocumentOriginDrifted, abs, origin.Root.RootID)
+		}
+		return nil
+	}
+	if origin.externalSymlinkTarget {
+		if err := e.VerifyLeafPathInRootIdentity(abs, origin.Root); err != nil {
+			return fmt.Errorf("%w: %w", ErrDocumentOriginDrifted, err)
+		}
+		return nil
+	}
+	if err := e.VerifyRootIdentity(origin.Root); err != nil {
+		return fmt.Errorf("%w: %w", ErrDocumentOriginDrifted, err)
+	}
+	if err := e.VerifyPathInRootIdentity(abs, origin.Root); err != nil {
+		return fmt.Errorf("%w: %w", ErrDocumentOriginDrifted, err)
+	}
+	return nil
+}
+
+func (e *Engine) hasDifferentLiveDocOnClient(absPath string, closedDoc *Document, client *lsp.Client) bool {
+	if e == nil || client == nil || absPath == "" {
+		return false
+	}
+	e.mu.RLock()
+	cur := e.docs[absPath]
+	if cur != nil && cur != closedDoc {
+		cur.mu.Lock()
+		sameClient := cur.lspClient == client
+		cur.mu.Unlock()
+		e.mu.RUnlock()
+		return sameClient
+	}
+	e.mu.RUnlock()
+	return false
+}
+
+// evictDriftedDocument removes a drifted document from active caches under
+// Engine.mu, quarantines dirty buffers into e.detachedDocs (preserving unsaved
+// user edits without exposing or saving them into a replacement root), and
+// clears stale active/LSP/AI/diagnostic bindings outside Engine.mu.
+func (e *Engine) evictDriftedDocument(abs string, doc *Document, expectedOrigin DocumentOrigin, observedVer uint64) (evicted bool, wasDirty bool) {
+	if e == nil || doc == nil || abs == "" {
+		return false, false
+	}
+	var (
+		client    *lsp.Client
+		uri       string
+		aiRemoved bool
+		langID    string
+		buildTags string
+		oldRoot   string
+	)
+	e.mu.Lock()
+	cur := e.docs[abs]
+	if cur != doc {
+		e.mu.Unlock()
+		return false, false
+	}
+	doc.mu.Lock()
+	curGen := doc.origin.OpenGeneration
+	if curGen != expectedOrigin.OpenGeneration {
+		doc.mu.Unlock()
+		e.mu.Unlock()
+		return false, false
+	}
+	client = doc.lspClient
+	uri = doc.URI
+	langID = doc.LanguageID
+	if doc.origin.HasRoot {
+		oldRoot = doc.origin.Root.RawDir
+	}
+	doc.lspClient = nil
+	doc.lspVersion = 0
+	doc.lastSyncedVer = 0
+	doc.lspOpenGen = 0
+	doc.mu.Unlock()
+
+	dirtyNow := doc.Dirty()
+	if !dirtyNow && doc.Buffer != nil && observedVer != 0 && doc.Buffer.Version() != observedVer {
+		dirtyNow = true
+	}
+
+	delete(e.docs, abs)
+	delete(e.compCache, abs)
+	delete(e.diags, abs)
+	if e.activeFile == abs {
+		e.activeFile = ""
+		e.cursorLine = 0
+		e.cursorCol = 0
+	}
+	if e.aiEdited[abs] != nil || e.aiBaselines[abs] != nil {
+		delete(e.aiEdited, abs)
+		delete(e.aiBaselines, abs)
+		aiRemoved = true
+	}
+	doc.agentDiff = nil
+	doc.detached.Store(true)
+	doc.sourceStale.Store(true)
+	if dirtyNow {
+		already := false
+		for _, d := range e.detachedDocs {
+			if d == doc || (curGen != 0 && d.openGen == curGen) {
+				already = true
+				break
+			}
+		}
+		if !already {
+			e.detachedDocs = append(e.detachedDocs, doc)
+		}
+	}
+	e.mu.Unlock()
+
+	e.clearPostfixCache(abs)
+	e.clearGoIfaceCache(abs)
+	e.ifaceGutter.clearPath(abs)
+	e.releaseEditorFiles(doc, "")
+	if client != nil && uri != "" && !e.hasDifferentLiveDocOnClient(abs, doc, client) {
+		_ = client.DidClose(uri)
+	}
+	if oldRoot == "" {
+		oldRoot = e.RootDirForPath(abs)
+	}
+	buildTags = e.docLSPBuildTags(doc)
+	e.maybeScheduleIdleLSPReapInRootWithTags(langID, oldRoot, buildTags)
+	if aiRemoved {
+		e.scheduleCheckpointSave()
+	}
+	return true, dirtyNow
+}
+
+// verifyCachedDocForPath looks up e.docs[abs] and verifies its DocumentOrigin
+// outside Engine.mu. If the cached document's root has drifted, it is evicted
+// (or quarantined to detachedDocs if dirty) and (nil, false) is returned.
+func (e *Engine) verifyCachedDocForPath(abs string) (*Document, bool) {
+	if e == nil || isEmptyEnginePath(abs) {
+		return nil, false
+	}
+	e.mu.RLock()
+	doc, ok := e.docs[abs]
+	var orig DocumentOrigin
+	var ver uint64
+	if ok && doc != nil {
+		doc.mu.Lock()
+		orig = doc.origin
+		if orig.Kind == "" && doc.VirtualURI != "" && deps.IsZipURI(doc.VirtualURI) {
+			orig = DocumentOrigin{
+				Kind:           DocOriginZip,
+				AbsPath:        doc.AbsPath,
+				CanonicalPath:  doc.VirtualURI,
+				OpenGeneration: doc.openGen,
+			}
+		}
+		doc.mu.Unlock()
+		if doc.Buffer != nil {
+			ver = doc.Buffer.Version()
+		}
+	}
+	e.mu.RUnlock()
+	if !ok || doc == nil {
+		return nil, false
+	}
+	if doc.IsDetached() || e.verifyDocumentOrigin(orig, abs) != nil {
+		e.evictDriftedDocument(abs, doc, orig, ver)
+		return nil, false
+	}
+	return doc, true
+}
+
+// verifyLiveDocument proves that doc is still the current non-detached entry in
+// e.docs and its physical DocumentOrigin remains valid on disk.
+func (e *Engine) verifyLiveDocument(doc *Document) error {
+	if e == nil || doc == nil {
+		return errors.New("document is nil")
+	}
+	if doc.IsDetached() {
+		return ErrDocumentDetached
+	}
+	e.mu.RLock()
+	doc.mu.Lock()
+	abs := doc.AbsPath
+	orig := doc.origin
+	if orig.Kind == "" && doc.VirtualURI != "" && deps.IsZipURI(doc.VirtualURI) {
+		orig = DocumentOrigin{
+			Kind:           DocOriginZip,
+			AbsPath:        doc.AbsPath,
+			CanonicalPath:  doc.VirtualURI,
+			OpenGeneration: doc.openGen,
+		}
+	}
+	doc.mu.Unlock()
+	cur := e.docs[abs]
+	e.mu.RUnlock()
+	if cur != doc {
+		return ErrDocumentDetached
+	}
+	var ver uint64
+	if doc.Buffer != nil {
+		ver = doc.Buffer.Version()
+	}
+	if err := e.verifyDocumentOrigin(orig, abs); err != nil {
+		e.evictDriftedDocument(abs, doc, orig, ver)
+		return err
+	}
+	return nil
+}
+
+// DocumentOriginForPath returns the captured DocumentOrigin for the currently
+// open document at absPath, if open and not detached.
+func (e *Engine) DocumentOriginForPath(absPath string) (DocumentOrigin, bool) {
+	if e == nil || isEmptyEnginePath(absPath) {
+		return DocumentOrigin{}, false
+	}
+	var clean string
+	if trimmed := strings.TrimSpace(absPath); deps.IsZipURI(trimmed) {
+		clean = cleanDocKey(trimmed)
+	} else if filepath.IsAbs(absPath) {
+		clean = safeCleanEnginePath(absPath)
+	} else if resolved, _, err := e.ResolvePath(absPath); err == nil {
+		clean = resolved
+	} else {
+		clean = safeCleanEnginePath(absPath)
+	}
+	e.mu.RLock()
+	doc := e.docs[clean]
+	var orig DocumentOrigin
+	if doc != nil && !doc.IsDetached() {
+		doc.mu.Lock()
+		orig = doc.origin
+		if orig.Kind == "" && doc.VirtualURI != "" && deps.IsZipURI(doc.VirtualURI) {
+			orig = DocumentOrigin{
+				Kind:           DocOriginZip,
+				AbsPath:        doc.AbsPath,
+				CanonicalPath:  doc.VirtualURI,
+				OpenGeneration: doc.openGen,
+			}
+		}
+		doc.mu.Unlock()
+		e.mu.RUnlock()
+		return orig, true
+	}
+	e.mu.RUnlock()
+	return DocumentOrigin{}, false
+}
+
+// VerifyOpenDocumentRoot proves that if absPath is currently cached in e.docs,
+// its DocumentOrigin strictly matches expectedRoot (same Engine, RootID,
+// attachSeq, physical directory, and Git identity) and remains valid on disk.
+// Any drifted cached document is evicted/detached before returning an error.
+// When absPath is not open in e.docs, verifies that absPath belongs to
+// expectedRoot on disk.
+func (e *Engine) VerifyOpenDocumentRoot(absPath string, expectedRoot RootIdentity) error {
+	if e == nil {
+		return errors.New("workspace engine unavailable")
+	}
+	if !expectedRoot.Active {
+		return errors.New("expected root identity is inactive")
+	}
+	if err := e.VerifyRootIdentity(expectedRoot); err != nil {
+		return err
+	}
+	var clean string
+	if filepath.IsAbs(absPath) {
+		clean = safeCleanEnginePath(absPath)
+	} else {
+		resolved, _, err := e.ResolvePath(absPath)
+		if err != nil {
+			return err
+		}
+		clean = resolved
+	}
+
+	e.mu.RLock()
+	doc := e.docs[clean]
+	var orig DocumentOrigin
+	var ver uint64
+	if doc != nil {
+		doc.mu.Lock()
+		orig = doc.origin
+		doc.mu.Unlock()
+		if doc.Buffer != nil {
+			ver = doc.Buffer.Version()
+		}
+	}
+	e.mu.RUnlock()
+
+	if doc == nil {
+		return e.VerifyPathInRootIdentity(clean, expectedRoot)
+	}
+	if doc.IsDetached() {
+		return ErrDocumentDetached
+	}
+	if !orig.HasRoot || !orig.Root.Active {
+		e.evictDriftedDocument(clean, doc, orig, ver)
+		return fmt.Errorf("%w: open document %s has no workspace root binding", ErrDocumentOriginDrifted, clean)
+	}
+	rootMatches := false
+	if expectedRoot.registered && orig.Root.registered {
+		rootMatches = strictRegisteredRootMatch(e, orig.Root, expectedRoot)
+	} else {
+		rootMatches = orig.Root.SamePhysicalRoot(expectedRoot)
+	}
+	if !rootMatches {
+		if e.verifyDocumentOrigin(orig, clean) != nil {
+			e.evictDriftedDocument(clean, doc, orig, ver)
+		}
+		return fmt.Errorf("%w: open document %s belongs to a different physical root", ErrDocumentOriginDrifted, clean)
+	}
+	if err := e.verifyDocumentOrigin(orig, clean); err != nil {
+		e.evictDriftedDocument(clean, doc, orig, ver)
+		return err
+	}
+	return nil
+}
+
+// DetachedDirtyDocuments returns a snapshot of dirty documents that were
+// quarantined when their owning workspace root changed or was replaced, so the
+// user can inspect, SaveAs, recover, or explicitly discard them.
+func (e *Engine) DetachedDirtyDocuments() []*Document {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	out := make([]*Document, len(e.detachedDocs))
+	copy(out, e.detachedDocs)
+	e.mu.RUnlock()
+	return out
+}
+
+// DiscardDetachedDocument removes the quarantined dirty document with
+// OpenGeneration == openGen from the detached recovery list.
+func (e *Engine) DiscardDetachedDocument(openGen uint64) bool {
+	if e == nil || openGen == 0 {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i, d := range e.detachedDocs {
+		if d != nil && d.openGen == openGen {
+			e.detachedDocs = slices.Delete(e.detachedDocs, i, i+1)
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) lockFSMutation(ctx context.Context) (func(), error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	e.fsMutMu.Lock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			e.fsMutMu.Unlock()
+			return nil, err
+		}
+	}
+	return e.fsMutMu.Unlock, nil
+}
+
+func writeFileInVerifiedRoot(root RootIdentity, absPath string, data []byte) error {
+	if !root.Active || root.DirInfo == nil || isEmptyEnginePath(root.CanonDir) {
+		return fmt.Errorf("%w: missing active root identity", ErrDocumentOriginDrifted)
+	}
+	canonTarget, ok := canonicalizePathWithAncestors(absPath)
+	if !ok || isEmptyEnginePath(canonTarget) {
+		return fmt.Errorf("%w: cannot resolve target path %s", ErrDocumentOriginDrifted, absPath)
+	}
+	rel, within := pathWithinDir(root.CanonDir, canonTarget)
+	if !within || rel == "" {
+		return fmt.Errorf("%w: target path %s escapes root %s", ErrDocumentOriginDrifted, absPath, root.RootID)
+	}
+	rootHandle, err := os.OpenRoot(root.CanonDir)
+	if err != nil {
+		return err
+	}
+	defer rootHandle.Close()
+	curRootInfo, err := rootHandle.Stat(".")
+	if err != nil || !curRootInfo.IsDir() || !os.SameFile(curRootInfo, root.DirInfo) {
+		return fmt.Errorf("%w: workspace root %s directory identity changed", ErrDocumentOriginDrifted, root.RootID)
+	}
+	parentRel := filepath.Dir(filepath.FromSlash(rel))
+	base := filepath.Base(filepath.FromSlash(rel))
+	targetHandle := rootHandle
+	if parentRel != "." && parentRel != "" {
+		subHandle, err := rootHandle.OpenRoot(parentRel)
+		if err != nil {
+			return err
+		}
+		defer subHandle.Close()
+		targetHandle = subHandle
+	}
+	f, err := targetHandle.OpenFile(base, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, wErr := f.Write(data); wErr != nil {
+		_ = f.Close()
+		return wErr
+	}
+	return f.Close()
+}
+
 func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error) {
 	if trimmed := strings.TrimSpace(path); deps.IsZipURI(trimmed) {
-		return e.openZipDocument(trimmed)
+		doc, err := e.openZipDocument(trimmed)
+		if err == nil && doc != nil {
+			e.ensureZipDocOrigin(doc)
+		}
+		return doc, err
 	}
 	abs, rel, err := e.ResolvePath(path)
 	if err != nil {
 		return nil, err
 	}
 
-	e.mu.RLock()
-	if doc, ok := e.docs[abs]; ok {
+	for attempt := 0; attempt < 3; attempt++ {
+		// Fast path: check cached document and verify its DocumentOrigin outside Engine.mu.
+		e.mu.RLock()
+		cached, ok := e.docs[abs]
+		var cachedOrigin DocumentOrigin
+		var cachedVer uint64
+		if ok && cached != nil {
+			cached.mu.Lock()
+			cachedOrigin = cached.origin
+			cached.mu.Unlock()
+			if cached.Buffer != nil {
+				cachedVer = cached.Buffer.Version()
+			}
+		}
 		e.mu.RUnlock()
+
+		if ok && cached != nil {
+			if !cached.IsDetached() && e.verifyDocumentOrigin(cachedOrigin, abs) == nil {
+				return cached, nil
+			}
+			e.evictDriftedDocument(abs, cached, cachedOrigin, cachedVer)
+		}
+
+		// Fresh load: capture DocumentOrigin BEFORE reading file bytes from disk.
+		origin, err := e.captureDocumentOrigin(abs)
+		if err != nil {
+			return nil, fmt.Errorf("verify root for %s: %w", rel, err)
+		}
+
+		meta, err := InspectFile(abs)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", rel, err)
+		}
+
+		var text string
+		var diskSize, diskModNano int64
+		if !meta.BinaryFile {
+			data, rErr := os.ReadFile(abs)
+			if rErr != nil {
+				return nil, fmt.Errorf("read %s: %w", rel, rErr)
+			}
+			meta.SizeBytes = int64(len(data))
+			meta.LargeFile = IsLargeFile(meta.SizeBytes)
+			if info, sErr := os.Stat(abs); sErr == nil && !info.IsDir() && info.Size() == meta.SizeBytes {
+				diskSize = info.Size()
+				diskModNano = info.ModTime().UnixNano()
+			}
+			if IsBinaryBytes(data) {
+				meta.BinaryFile = true
+			} else {
+				text = string(data)
+			}
+		}
+
+		// Re-verify DocumentOrigin AFTER reading file bytes from disk.
+		if err := e.verifyDocumentOrigin(origin, abs); err != nil {
+			if attempt < 2 {
+				continue
+			}
+			return nil, fmt.Errorf("root changed while reading %s: %w", rel, err)
+		}
+
+		orig := editor.NewBuffer(text)
+		buf := editor.NewBuffer(text)
+		if !meta.BinaryFile && !meta.LargeFile {
+			if lang := EditorLanguageForText(filepath.Base(abs), text); lang != nil {
+				orig.SetLanguage(lang)
+				buf.SetLanguage(lang)
+			}
+		}
+
+		gen := e.docOpenGen.Add(1)
+		origin.OpenGeneration = gen
+
+		doc := &Document{
+			AbsPath:          abs,
+			RelPath:          rel,
+			URI:              lsp.PathToURI(abs),
+			LanguageID:       e.detectLanguageIDForPath(abs),
+			LargeFile:        meta.LargeFile,
+			BinaryFile:       meta.BinaryFile,
+			ExternalReadOnly: origin.Kind == DocOriginExternalReadOnly || e.IsExternalPath(abs),
+			SizeBytes:        meta.SizeBytes,
+			diskSize:         diskSize,
+			diskModNano:      diskModNano,
+			diskSavedVer:     buf.Version(),
+			hasDiskSavedVer:  !meta.BinaryFile,
+			Original:         orig,
+			Buffer:           buf,
+			origin:           origin,
+			openGen:          gen,
+		}
+
+		// Lock double-check install path: also verify origin if another goroutine won the race.
+		e.mu.Lock()
+		if existing, exists := e.docs[abs]; exists && existing != nil {
+			existing.mu.Lock()
+			existOrigin := existing.origin
+			existing.mu.Unlock()
+			var existVer uint64
+			if existing.Buffer != nil {
+				existVer = existing.Buffer.Version()
+			}
+			e.mu.Unlock()
+			if !existing.IsDetached() && e.verifyDocumentOrigin(existOrigin, abs) == nil {
+				return existing, nil
+			}
+			e.evictDriftedDocument(abs, existing, existOrigin, existVer)
+			continue
+		}
+		e.docs[abs] = doc
+		if e.activeFile == "" {
+			e.activeFile = abs
+			e.cursorLine = 1
+			e.cursorCol = 1
+		}
+		e.mu.Unlock()
+
+		if !deferLSP && doc.smallText() {
+			e.EnsureLSPForDoc(doc)
+			e.syncDocToLSP(doc)
+		}
 		return doc, nil
 	}
-	e.mu.RUnlock()
+	return nil, fmt.Errorf("%w: concurrent root change while opening %s", ErrDocumentOriginDrifted, rel)
+}
 
-	meta, err := InspectFile(abs)
+// OpenReadOnlyPreviewDocument reads absPath from disk into a fresh, detached
+// read-only *Document without registering or mutating anything in e.docs.
+// ExternalReadOnly and VirtualURI are initialized before return so callers can
+// render worktree or review previews without racing on shared Engine documents
+// or flipping an open workspace document to read-only.
+func (e *Engine) OpenReadOnlyPreviewDocument(absPath string) (*Document, error) {
+	if isEmptyEnginePath(absPath) {
+		return nil, errors.New("path is empty")
+	}
+	if trimmed := strings.TrimSpace(absPath); deps.IsZipURI(trimmed) {
+		return nil, fmt.Errorf("zip URI not supported for read-only preview: %q", trimmed)
+	}
+
+	var cleanAbs string
+	if filepath.IsAbs(absPath) {
+		cleanAbs = safeCleanEnginePath(absPath)
+	} else if e != nil {
+		resolved, _, err := e.ResolvePath(absPath)
+		if err != nil {
+			return nil, err
+		}
+		cleanAbs = safeCleanEnginePath(resolved)
+	} else {
+		cleanAbs = safeCleanEnginePath(makeAbsRawEnginePath(absPath))
+	}
+
+	rel := filepath.Base(cleanAbs)
+	if e != nil {
+		rel = e.VirtualRelPath(cleanAbs)
+	}
+
+	meta, err := InspectFile(cleanAbs)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", rel, err)
 	}
@@ -1667,13 +2569,13 @@ func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error
 	var text string
 	var diskSize, diskModNano int64
 	if !meta.BinaryFile {
-		data, rErr := os.ReadFile(abs)
+		data, rErr := os.ReadFile(cleanAbs)
 		if rErr != nil {
 			return nil, fmt.Errorf("read %s: %w", rel, rErr)
 		}
 		meta.SizeBytes = int64(len(data))
 		meta.LargeFile = IsLargeFile(meta.SizeBytes)
-		if info, sErr := os.Stat(abs); sErr == nil && !info.IsDir() && info.Size() == meta.SizeBytes {
+		if info, sErr := os.Stat(cleanAbs); sErr == nil && !info.IsDir() && info.Size() == meta.SizeBytes {
 			diskSize = info.Size()
 			diskModNano = info.ModTime().UnixNano()
 		}
@@ -1687,20 +2589,32 @@ func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error
 	orig := editor.NewBuffer(text)
 	buf := editor.NewBuffer(text)
 	if !meta.BinaryFile && !meta.LargeFile {
-		if lang := EditorLanguageForText(filepath.Base(abs), text); lang != nil {
+		if lang := EditorLanguageForText(filepath.Base(cleanAbs), text); lang != nil {
 			orig.SetLanguage(lang)
 			buf.SetLanguage(lang)
 		}
 	}
 
-	doc := &Document{
-		AbsPath:          abs,
+	langID := detectBuiltinLanguageID(cleanAbs)
+	if e != nil {
+		langID = e.detectLanguageIDForPath(cleanAbs)
+	}
+
+	var gen uint64
+	if e != nil {
+		gen = e.docOpenGen.Add(1)
+	}
+	canonPreview, _ := canonicalizePathWithAncestors(cleanAbs)
+
+	return &Document{
+		AbsPath:          cleanAbs,
 		RelPath:          rel,
-		URI:              lsp.PathToURI(abs),
-		LanguageID:       e.detectLanguageIDForPath(abs),
+		URI:              lsp.PathToURI(cleanAbs),
+		VirtualURI:       "review-ro://" + cleanAbs,
+		LanguageID:       langID,
 		LargeFile:        meta.LargeFile,
 		BinaryFile:       meta.BinaryFile,
-		ExternalReadOnly: e.IsExternalPath(abs),
+		ExternalReadOnly: true,
 		SizeBytes:        meta.SizeBytes,
 		diskSize:         diskSize,
 		diskModNano:      diskModNano,
@@ -1708,42 +2622,43 @@ func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error
 		hasDiskSavedVer:  !meta.BinaryFile,
 		Original:         orig,
 		Buffer:           buf,
-	}
-
-	e.mu.Lock()
-	if existing, ok := e.docs[abs]; ok {
-		e.mu.Unlock()
-		return existing, nil
-	}
-	e.docs[abs] = doc
-	if e.activeFile == "" {
-		e.activeFile = abs
-		e.cursorLine = 1
-		e.cursorCol = 1
-	}
-	e.mu.Unlock()
-
-	if !deferLSP && doc.smallText() {
-		e.EnsureLSPForDoc(doc)
-		e.syncDocToLSP(doc)
-	}
-	return doc, nil
+		origin: DocumentOrigin{
+			Kind:           DocOriginPreview,
+			AbsPath:        cleanAbs,
+			CanonicalPath:  canonPreview,
+			OpenGeneration: gen,
+		},
+		openGen: gen,
+	}, nil
 }
 
 // CloseDocument removes absPath from the open document cache and sends
 // textDocument/didClose if an LSP client is attached for its language.
 func (e *Engine) CloseDocument(absPath string) {
-	trimmed := strings.TrimSpace(absPath)
-	if trimmed == "" {
-		return
+	e.closeDocumentMatching(absPath, 0)
+}
+
+// CloseDocumentIfGeneration closes absPath only if the currently cached
+// Document matches expectedOpenGen, preventing stale UI tab closes from closing
+// a newly opened replacement document at the same path.
+func (e *Engine) CloseDocumentIfGeneration(absPath string, expectedOpenGen uint64) bool {
+	if expectedOpenGen == 0 {
+		return false
+	}
+	return e.closeDocumentMatching(absPath, expectedOpenGen)
+}
+
+func (e *Engine) closeDocumentMatching(absPath string, expectedOpenGen uint64) bool {
+	if isEmptyEnginePath(absPath) {
+		return false
 	}
 	var clean string
-	if deps.IsZipURI(trimmed) {
+	if trimmed := strings.TrimSpace(absPath); deps.IsZipURI(trimmed) {
 		clean = cleanDocKey(trimmed)
 	} else {
-		clean = filepath.Clean(trimmed)
+		clean = safeCleanEnginePath(absPath)
 		if !filepath.IsAbs(clean) {
-			if resolved, _, err := e.ResolvePath(trimmed); err == nil {
+			if resolved, _, err := e.ResolvePath(absPath); err == nil {
 				clean = resolved
 			}
 		}
@@ -1751,6 +2666,15 @@ func (e *Engine) CloseDocument(absPath string) {
 
 	e.mu.Lock()
 	doc, ok := e.docs[clean]
+	if ok && doc != nil && expectedOpenGen != 0 {
+		doc.mu.Lock()
+		curGen := doc.origin.OpenGeneration
+		doc.mu.Unlock()
+		if curGen != expectedOpenGen {
+			e.mu.Unlock()
+			return false
+		}
+	}
 	if ok {
 		delete(e.docs, clean)
 		delete(e.compCache, clean)
@@ -1761,15 +2685,20 @@ func (e *Engine) CloseDocument(absPath string) {
 		}
 	}
 	e.mu.Unlock()
+	if !ok || doc == nil {
+		if expectedOpenGen == 0 {
+			e.clearPostfixCache(clean)
+			e.clearGoIfaceCache(clean)
+			e.ifaceGutter.clearPath(clean)
+		}
+		return false
+	}
 	e.clearPostfixCache(clean)
 	e.clearGoIfaceCache(clean)
 	e.ifaceGutter.clearPath(clean)
-	if !ok || doc == nil {
-		return
-	}
 	e.releaseEditorFiles(doc, "")
 	if doc.VirtualURI != "" {
-		return
+		return true
 	}
 
 	doc.mu.Lock()
@@ -1778,15 +2707,17 @@ func (e *Engine) CloseDocument(absPath string) {
 	doc.lspClient = nil
 	doc.lspVersion = 0
 	doc.lastSyncedVer = 0
+	doc.lspOpenGen = 0
 	doc.mu.Unlock()
 
 	if client == nil && doc.smallText() {
 		client = e.getLSPForDoc(doc)
 	}
-	if client != nil && uri != "" {
+	if client != nil && uri != "" && !e.hasDifferentLiveDocOnClient(clean, doc, client) {
 		_ = client.DidClose(uri)
 	}
 	e.maybeScheduleIdleLSPReapInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
+	return true
 }
 
 // SetLSPIdleTimeout configures how long an LSP server stays alive after the last
@@ -2230,7 +3161,8 @@ func (e *Engine) SyncDocument(doc *Document) {
 }
 
 // detachDocumentFromLSP clears any attached LSP client state from doc and sends
-// textDocument/didClose so the language server drops any stale in-memory overlay.
+// textDocument/didClose so the language server drops any stale in-memory overlay
+// without closing a newer document opened at the same URI.
 func (e *Engine) detachDocumentFromLSP(doc *Document) {
 	if doc == nil {
 		return
@@ -2238,17 +3170,19 @@ func (e *Engine) detachDocumentFromLSP(doc *Document) {
 	doc.mu.Lock()
 	client := doc.lspClient
 	uri := doc.URI
+	abs := doc.AbsPath
 	doc.lspClient = nil
 	doc.lspVersion = 0
 	doc.lastSyncedVer = 0
+	doc.lspOpenGen = 0
 	doc.mu.Unlock()
-	if client != nil && uri != "" {
+	if client != nil && uri != "" && !e.hasDifferentLiveDocOnClient(abs, doc, client) {
 		_ = client.DidClose(uri)
 	}
 }
 
 func (e *Engine) isCurrentDoc(doc *Document) bool {
-	if e == nil || doc == nil {
+	if e == nil || doc == nil || doc.IsDetached() {
 		return false
 	}
 	e.mu.RLock()
@@ -2306,7 +3240,10 @@ func (e *Engine) docLSPSyncState(doc *Document) docSyncState {
 }
 
 func (e *Engine) syncDocToLSP(doc *Document) {
-	if doc == nil || !e.isCurrentDoc(doc) || doc.VirtualURI != "" || editorOwnsBytes(doc) {
+	if doc == nil || doc.VirtualURI != "" || editorOwnsBytes(doc) {
+		return
+	}
+	if e.verifyLiveDocument(doc) != nil {
 		return
 	}
 	meta := doc.Meta()
@@ -2340,7 +3277,7 @@ func (e *Engine) syncDocToLSP(doc *Document) {
 
 	e.mu.RLock()
 	doc.mu.Lock()
-	if e.docs[doc.AbsPath] != doc {
+	if e.docs[doc.AbsPath] != doc || doc.IsDetached() {
 		doc.mu.Unlock()
 		e.mu.RUnlock()
 		return
@@ -2350,22 +3287,25 @@ func (e *Engine) syncDocToLSP(doc *Document) {
 		doc.SetFileMeta(n, true)
 		prevClient := doc.lspClient
 		uri := doc.URI
+		abs := doc.AbsPath
 		doc.lspClient = nil
 		doc.lspVersion = 0
 		doc.lastSyncedVer = 0
+		doc.lspOpenGen = 0
 		doc.mu.Unlock()
 		e.mu.RUnlock()
-		if prevClient != nil && uri != "" {
+		if prevClient != nil && uri != "" && !e.hasDifferentLiveDocOnClient(abs, doc, prevClient) {
 			_ = prevClient.DidClose(uri)
 		}
 		return
 	}
 
 	ver := snap.Version()
-	if doc.lspClient != client {
+	if doc.lspClient != client || doc.lspOpenGen != doc.openGen {
 		doc.lspVersion = 1
 		doc.lastSyncedVer = ver
 		doc.lspClient = client
+		doc.lspOpenGen = doc.openGen
 		uri := doc.URI
 		langID := doc.LanguageID
 		lspVer := doc.lspVersion
@@ -2571,9 +3511,7 @@ func (e *Engine) ReadDocumentLines(absPath string, oneBasedLine, count int) []st
 		return nil
 	}
 	if e != nil {
-		e.mu.RLock()
-		doc := e.docs[clean]
-		e.mu.RUnlock()
+		doc, _ := e.verifyCachedDocForPath(clean)
 		if doc != nil && doc.Buffer != nil {
 			if doc.Meta().BinaryFile {
 				return nil
@@ -3211,9 +4149,7 @@ func (e *Engine) isGoInterfaceLocation(absPath string, oneBasedLine int) bool {
 	}
 	cleanAbs := filepath.Clean(absPath)
 
-	e.mu.RLock()
-	doc, ok := e.docs[cleanAbs]
-	e.mu.RUnlock()
+	doc, ok := e.verifyCachedDocForPath(cleanAbs)
 	if ok && doc != nil && doc.Buffer != nil {
 		snap := doc.Buffer.Snapshot()
 		ver := snap.Version()
@@ -3451,16 +4387,42 @@ func (e *Engine) ListFiles(_ context.Context, pattern string) ([]FileEntry, erro
 	pattern = strings.ToLower(strings.TrimSpace(pattern))
 	var entries []FileEntry
 
+	type docSnap struct {
+		abs    string
+		doc    *Document
+		origin DocumentOrigin
+		ver    uint64
+	}
 	e.mu.RLock()
-	docs := make(map[string]*Document, len(e.docs))
+	rawDocs := make([]docSnap, 0, len(e.docs))
 	for k, v := range e.docs {
-		docs[k] = v
+		if v == nil {
+			continue
+		}
+		v.mu.Lock()
+		orig := v.origin
+		v.mu.Unlock()
+		var ver uint64
+		if v.Buffer != nil {
+			ver = v.Buffer.Version()
+		}
+		rawDocs = append(rawDocs, docSnap{abs: k, doc: v, origin: orig, ver: ver})
 	}
 	diags := make(map[string][]lsp.Diagnostic, len(e.diags))
 	for k, v := range e.diags {
 		diags[k] = v
 	}
 	e.mu.RUnlock()
+
+	docs := make(map[string]*Document, len(rawDocs))
+	for _, ds := range rawDocs {
+		if ds.doc.IsDetached() || e.verifyDocumentOrigin(ds.origin, ds.abs) != nil {
+			e.evictDriftedDocument(ds.abs, ds.doc, ds.origin, ds.ver)
+			delete(diags, ds.abs)
+			continue
+		}
+		docs[ds.abs] = ds.doc
+	}
 
 	roots := e.WorkspaceRoots()
 	multi := len(roots) > 1
@@ -3527,28 +4489,64 @@ func (e *Engine) ListFiles(_ context.Context, pattern string) ([]FileEntry, erro
 
 func (e *Engine) ActiveContext(ctx context.Context) (*ActiveContext, error) {
 	bps, _ := e.ListBreakpoints(ctx)
+	type docSnap struct {
+		abs    string
+		doc    *Document
+		origin DocumentOrigin
+		ver    uint64
+	}
 	e.mu.RLock()
-	openFiles := make([]string, 0, len(e.docs))
-	for _, d := range e.docs {
-		openFiles = append(openFiles, d.GetRelPath())
+	rawDocs := make([]docSnap, 0, len(e.docs))
+	for abs, d := range e.docs {
+		if d == nil {
+			continue
+		}
+		d.mu.Lock()
+		orig := d.origin
+		d.mu.Unlock()
+		var ver uint64
+		if d.Buffer != nil {
+			ver = d.Buffer.Version()
+		}
+		rawDocs = append(rawDocs, docSnap{abs: abs, doc: d, origin: orig, ver: ver})
+	}
+	activeFile := e.activeFile
+	line, col := e.cursorLine, e.cursorCol
+	e.mu.RUnlock()
+
+	validDocs := make(map[string]*Document, len(rawDocs))
+	openFiles := make([]string, 0, len(rawDocs))
+	evictedActive := false
+	for _, ds := range rawDocs {
+		if ds.doc.IsDetached() || e.verifyDocumentOrigin(ds.origin, ds.abs) != nil {
+			e.evictDriftedDocument(ds.abs, ds.doc, ds.origin, ds.ver)
+			if ds.abs == activeFile {
+				evictedActive = true
+			}
+			continue
+		}
+		validDocs[ds.abs] = ds.doc
+		openFiles = append(openFiles, ds.doc.GetRelPath())
 	}
 	sort.Strings(openFiles)
+
 	activeRel := ""
-	if e.activeFile != "" {
-		if d, ok := e.docs[e.activeFile]; ok && d != nil {
+	if activeFile != "" && !evictedActive {
+		if d, ok := validDocs[activeFile]; ok && d != nil {
 			if rel := d.GetRelPath(); rel != "" {
 				activeRel = rel
 			} else {
-				activeRel = e.VirtualRelPath(e.activeFile)
+				activeRel = e.VirtualRelPath(activeFile)
 			}
-		} else if archive, inner, ok := deps.ParseZipURI(e.activeFile); ok && inner != "" {
+		} else if archive, inner, ok := deps.ParseZipURI(activeFile); ok && inner != "" {
 			activeRel = zipDisplayRelPath(archive, inner)
 		} else {
-			activeRel = e.VirtualRelPath(e.activeFile)
+			activeRel = e.VirtualRelPath(activeFile)
 		}
 	}
-	line, col := e.cursorLine, e.cursorCol
-	e.mu.RUnlock()
+	if evictedActive {
+		line, col = 0, 0
+	}
 
 	roots := e.WorkspaceRoots()
 	return &ActiveContext{
@@ -3570,6 +4568,10 @@ func (e *Engine) OpenFile(_ context.Context, path string, line, col int) (*ReadR
 	if err != nil {
 		return nil, err
 	}
+	res, err := e.readDocumentVerified(doc, 0, 0)
+	if err != nil {
+		return nil, err
+	}
 	if line < 1 {
 		line = 1
 	}
@@ -3579,7 +4581,7 @@ func (e *Engine) OpenFile(_ context.Context, path string, line, col int) (*ReadR
 	e.SetActiveCursor(doc.AbsPath, line, col)
 	e.notifyNavigate(doc.AbsPath, line, col)
 	e.notifyChange()
-	return e.readDocument(doc, 0, 0), nil
+	return res, nil
 }
 
 func (e *Engine) ReadFile(_ context.Context, path string, startLine, endLine int) (*ReadResult, error) {
@@ -3587,7 +4589,18 @@ func (e *Engine) ReadFile(_ context.Context, path string, startLine, endLine int
 	if err != nil {
 		return nil, err
 	}
-	return e.readDocument(doc, startLine, endLine), nil
+	return e.readDocumentVerified(doc, startLine, endLine)
+}
+
+func (e *Engine) readDocumentVerified(doc *Document, startLine, endLine int) (*ReadResult, error) {
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return nil, err
+	}
+	res := e.readDocument(doc, startLine, endLine)
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 func (e *Engine) readDocument(doc *Document, startLine, endLine int) *ReadResult {
@@ -3653,6 +4666,9 @@ func (e *Engine) EditFile(ctx context.Context, req EditRequest) (*EditResult, er
 		return nil, err
 	}
 	defer release()
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return nil, err
+	}
 	if doc.Meta().BinaryFile {
 		return nil, fmt.Errorf("cannot edit binary file %s", doc.GetRelPath())
 	}
@@ -3671,6 +4687,9 @@ func (e *Engine) EditFile(ctx context.Context, req EditRequest) (*EditResult, er
 	}
 	cp, err := e.captureAgentEdits(ctx, doc.AbsPath)
 	if err != nil {
+		return nil, err
+	}
+	if err := e.verifyLiveDocument(doc); err != nil {
 		return nil, err
 	}
 	doc.Buffer.EditRemote(edit)
@@ -3697,9 +4716,39 @@ func (e *Engine) SaveFile(ctx context.Context, path string) error {
 	if e.IsExternalPath(path) {
 		return ErrReadOnlyExternal
 	}
+	abs, _, err := e.ResolvePath(path)
+	if err != nil {
+		return err
+	}
+	// Check cached document BEFORE CheckWorkspaceFileWrite (which evicts drifted
+	// docs) so a drifted dirty document is quarantined into detachedDocs and
+	// SaveFile reports an explicit conflict rather than silently saving the new repo.
+	e.mu.RLock()
+	cached := e.docs[abs]
+	var cachedOrig DocumentOrigin
+	var cachedVer uint64
+	if cached != nil {
+		cached.mu.Lock()
+		cachedOrig = cached.origin
+		cached.mu.Unlock()
+		if cached.Buffer != nil {
+			cachedVer = cached.Buffer.Version()
+		}
+	}
+	e.mu.RUnlock()
+	if cached != nil {
+		if cached.IsDetached() || e.verifyDocumentOrigin(cachedOrig, abs) != nil {
+			_, wasDirty := e.evictDriftedDocument(abs, cached, cachedOrig, cachedVer)
+			if wasDirty {
+				return fmt.Errorf("%w: unsaved document %s was detached because its workspace root changed", ErrDocumentOriginDrifted, cached.GetRelPath())
+			}
+		}
+	}
+
 	if err := e.CheckWorkspaceFileWrite(path); err != nil {
 		return err
 	}
+
 	doc, err := e.GetOrOpenDocument(path)
 	if err != nil {
 		return err
@@ -3718,6 +4767,110 @@ func (e *Engine) SaveFile(ctx context.Context, path string) error {
 	return nil
 }
 
+// SaveFileWithOrigin saves path only if the currently open document matches
+// expected's OpenGeneration and physical RootIdentity. If the document was
+// evicted, replaced by a newer open generation, or its root drifted, any stale
+// dirty buffer is quarantined into DetachedDirtyDocuments and an explicit
+// ErrDocumentOriginDrifted error is returned without writing to disk.
+func (e *Engine) SaveFileWithOrigin(ctx context.Context, path string, expected DocumentOrigin) error {
+	if e.IsExternalPath(path) {
+		return ErrReadOnlyExternal
+	}
+	abs, _, err := e.ResolvePath(path)
+	if err != nil {
+		return err
+	}
+	if expected.HasRoot {
+		if err := e.VerifyRootIdentity(expected.Root); err != nil {
+			e.evictIfDriftedAtPath(abs)
+			return fmt.Errorf("%w: %w", ErrDocumentOriginDrifted, err)
+		}
+		if err := e.VerifyPathInRootIdentity(abs, expected.Root); err != nil {
+			e.evictIfDriftedAtPath(abs)
+			return fmt.Errorf("%w: %w", ErrDocumentOriginDrifted, err)
+		}
+	}
+
+	e.mu.RLock()
+	doc := e.docs[abs]
+	var curOrig DocumentOrigin
+	var curVer uint64
+	if doc != nil {
+		doc.mu.Lock()
+		curOrig = doc.origin
+		doc.mu.Unlock()
+		if doc.Buffer != nil {
+			curVer = doc.Buffer.Version()
+		}
+	}
+	e.mu.RUnlock()
+
+	if doc == nil {
+		return fmt.Errorf("%w: expected open document %s is no longer open", ErrDocumentOriginDrifted, abs)
+	}
+	if doc.IsDetached() {
+		return ErrDocumentDetached
+	}
+	if expected.OpenGeneration != 0 && curOrig.OpenGeneration != expected.OpenGeneration {
+		return fmt.Errorf("%w: open document generation mismatch for %s (%d != %d)", ErrDocumentOriginDrifted, abs, curOrig.OpenGeneration, expected.OpenGeneration)
+	}
+	if expected.HasRoot {
+		if !curOrig.HasRoot {
+			e.evictDriftedDocument(abs, doc, curOrig, curVer)
+			return fmt.Errorf("%w: open document %s lacks workspace root identity", ErrDocumentOriginDrifted, abs)
+		}
+		match := false
+		if expected.Root.registered && curOrig.Root.registered {
+			match = strictRegisteredRootMatch(e, curOrig.Root, expected.Root)
+		} else {
+			match = curOrig.Root.SamePhysicalRoot(expected.Root)
+		}
+		if !match {
+			if e.verifyDocumentOrigin(curOrig, abs) != nil {
+				e.evictDriftedDocument(abs, doc, curOrig, curVer)
+			}
+			return fmt.Errorf("%w: open document %s belongs to a different physical root", ErrDocumentOriginDrifted, abs)
+		}
+	}
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return err
+	}
+	if err := e.CheckWorkspaceFileWrite(path); err != nil {
+		return err
+	}
+	if doc.ExternalReadOnly {
+		return ErrReadOnlyExternal
+	}
+	cp, err := e.reserveCheckpointPaths(ctx, doc.AbsPath)
+	if err != nil {
+		return err
+	}
+	if err := e.saveDocumentInTurn(doc, cp); err != nil {
+		return err
+	}
+	e.notifyChange()
+	return nil
+}
+
+func (e *Engine) evictIfDriftedAtPath(abs string) {
+	e.mu.RLock()
+	doc := e.docs[abs]
+	var orig DocumentOrigin
+	var ver uint64
+	if doc != nil {
+		doc.mu.Lock()
+		orig = doc.origin
+		doc.mu.Unlock()
+		if doc.Buffer != nil {
+			ver = doc.Buffer.Version()
+		}
+	}
+	e.mu.RUnlock()
+	if doc != nil && (doc.IsDetached() || e.verifyDocumentOrigin(orig, abs) != nil) {
+		e.evictDriftedDocument(abs, doc, orig, ver)
+	}
+}
+
 func (e *Engine) saveDocument(doc *Document) error {
 	return e.saveDocumentInTurn(doc, nil)
 }
@@ -3734,6 +4887,9 @@ func (e *Engine) saveDocumentInTurn(doc *Document, cp *TurnCheckpoint) error {
 		return err
 	}
 	defer release()
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return err
+	}
 	if doc.sourceStale.Load() {
 		return fmt.Errorf("%w: reopen the file before saving", ErrEditorFileConflict)
 	}
@@ -3747,9 +4903,32 @@ func (e *Engine) saveDocumentInTurn(doc *Document, cp *TurnCheckpoint) error {
 		return err
 	}
 	data := []byte(sb.String())
-	if err := os.WriteFile(doc.AbsPath, data, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", doc.GetRelPath(), err)
+
+	// Short exclusive critical section for final origin verification and disk write.
+	unlockMut, err := e.lockFSMutation(context.Background())
+	if err != nil {
+		return err
 	}
+	if err := e.verifyLiveDocument(doc); err != nil {
+		unlockMut()
+		return err
+	}
+	if err := e.CheckWorkspaceFileWrite(doc.AbsPath); err != nil {
+		unlockMut()
+		return err
+	}
+	orig := doc.Origin()
+	var writeErr error
+	if orig.HasRoot && !orig.externalSymlinkTarget {
+		writeErr = writeFileInVerifiedRoot(orig.Root, doc.AbsPath, data)
+	} else {
+		writeErr = os.WriteFile(doc.AbsPath, data, 0o644)
+	}
+	unlockMut()
+	if writeErr != nil {
+		return fmt.Errorf("write %s: %w", doc.GetRelPath(), writeErr)
+	}
+
 	e.recordCheckpointSave(cp, doc.AbsPath, data)
 	savedClean := false
 	if doc.Buffer.Version() == savedVer {
@@ -4056,7 +5235,7 @@ func (e *Engine) invalidateEditorConfigCache() {
 // Results are cached briefly (and invalidated on .editorconfig saves/watcher
 // events) so repeated lookups never hammer the filesystem.
 func (e *Engine) EditorConfigFor(absPath string) EditorConfig {
-	if strings.TrimSpace(absPath) == "" {
+	if isEmptyEnginePath(absPath) {
 		return EditorConfig{}
 	}
 	if !filepath.IsAbs(absPath) {
@@ -4064,7 +5243,7 @@ func (e *Engine) EditorConfigFor(absPath string) EditorConfig {
 			absPath = resolved
 		}
 	}
-	cleanAbs := filepath.Clean(absPath)
+	cleanAbs := safeCleanEnginePath(absPath)
 	root := e.RootDirForPath(cleanAbs)
 
 	e.editorCfgMu.Lock()
@@ -4153,6 +5332,9 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 		return nil, err
 	}
 	defer release()
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return nil, err
+	}
 	if doc.Meta().BinaryFile {
 		return nil, fmt.Errorf("cannot format binary file %s", doc.GetRelPath())
 	}
@@ -4175,11 +5357,18 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 			captured = true
 		}
 	}
-	replaceText := func(src, out string) {
-		if out != src {
-			beforeChange()
-			doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
+	var driftErr error
+	replaceText := func(src, out string) bool {
+		if out == src {
+			return true
 		}
+		if err := e.verifyLiveDocument(doc); err != nil {
+			driftErr = err
+			return false
+		}
+		beforeChange()
+		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
+		return true
 	}
 
 	ec := e.EditorConfigFor(doc.AbsPath)
@@ -4213,6 +5402,10 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 			return false
 		}
 		if len(edits) > 0 {
+			if err := e.verifyLiveDocument(doc); err != nil {
+				driftErr = err
+				return false
+			}
 			bufEdits := make([]editor.Edit, 0, len(edits))
 			for _, ed := range edits {
 				bufEdits = append(bufEdits, editor.Edit{
@@ -4244,11 +5437,16 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 		usedTool = "none"
 	case "auto":
 		formatted = runLSPFormat()
+		if driftErr != nil {
+			return nil, driftErr
+		}
 		if !formatted {
 			src := doc.Buffer.String()
 			out, tool, fErr := FormatWithExternalTool(ctx, docRoot, doc.AbsPath, src)
 			if fErr == nil {
-				replaceText(src, out)
+				if !replaceText(src, out) {
+					return nil, driftErr
+				}
 				formatted = true
 				usedTool = tool
 			} else if !errors.Is(fErr, ErrNoFormatter) {
@@ -4259,6 +5457,9 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 		}
 	case "lsp", "gopls":
 		formatted = runLSPFormat()
+		if driftErr != nil {
+			return nil, driftErr
+		}
 		if !formatted {
 			if group == "go" {
 				src := doc.Buffer.String()
@@ -4266,7 +5467,9 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 				if fErr != nil {
 					return nil, fErr
 				}
-				replaceText(src, out)
+				if !replaceText(src, out) {
+					return nil, driftErr
+				}
 				formatted = true
 				usedTool = tool
 			} else if !ec.HasNormalization() {
@@ -4286,7 +5489,9 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 		if fErr != nil {
 			return nil, fErr
 		}
-		replaceText(src, out)
+		if !replaceText(src, out) {
+			return nil, driftErr
+		}
 		formatted = true
 		usedTool = tool
 	}
@@ -4296,9 +5501,14 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 		textNormCfg.EndOfLine = ""
 		if textNormCfg.HasNormalization() {
 			cur := doc.Buffer.String()
-			replaceText(cur, textNormCfg.ApplyNormalization(cur))
+			if !replaceText(cur, textNormCfg.ApplyNormalization(cur)) {
+				return nil, driftErr
+			}
 		}
 		if eol := ec.LineEndingString(); eol != "" && (doc.Buffer.LineEnding() != eol || doc.Buffer.MixedLineEndings()) {
+			if err := e.verifyLiveDocument(doc); err != nil {
+				return nil, err
+			}
 			beforeChange()
 			doc.Buffer.SetLineEnding(eol)
 		}
@@ -4695,7 +5905,7 @@ func (e *Engine) usesModReadonly() bool {
 }
 
 func (e *Engine) usesModReadonlyInDir(dir string) bool {
-	if strings.TrimSpace(dir) == "" || sameDirPath(dir, e.rootDir) {
+	if isEmptyEnginePath(dir) || sameDirPath(dir, e.rootDir) {
 		return e.usesModReadonly()
 	}
 	e.lspMu.RLock()
@@ -4980,13 +6190,18 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	}
 	isAttachOrRemote := cfg.Mode == "attach" || cfg.Mode == "remote" || cfg.ProcessID > 0
 	launchRoot := e.rootDir
-	if wd := strings.TrimSpace(cfg.WorkDir); wd != "" {
+	if !isEmptyEnginePath(cfg.WorkDir) {
+		wd := cfg.WorkDir
 		if r, err := e.ResolveWorkspaceRoot(wd); err == nil {
 			launchRoot = r.Dir
 			if sameDirPath(r.Dir, wd) || strings.EqualFold(r.Name, strings.TrimSuffix(filepath.ToSlash(wd), "/")) {
 				cfg.WorkDir = r.Dir
 				if !isAttachOrRemote {
-					cfg.Program = stripRootPrefixFromPkg(r, strings.TrimSpace(cfg.Program))
+					localProg, pErr := resolvePkgInTargetRoot(r, strings.TrimSpace(cfg.Program))
+					if pErr != nil {
+						return nil, pErr
+					}
+					cfg.Program = localProg
 				}
 			} else if !filepath.IsAbs(wd) {
 				if absWD, _, rErr := e.ResolvePath(wd); rErr == nil {
@@ -5643,9 +6858,795 @@ func (e *Engine) DebugSetExceptionFilters(ctx context.Context, filters []string)
 	return e.DebugState(ctx)
 }
 
+type openDocRef struct {
+	absPath string
+	doc     *Document
+}
+
+// isEmptyEnginePath reports whether p is empty or consists solely of whitespace
+// that does not refer to an actual filesystem entry. Legitimate filesystem
+// paths with leading or trailing spaces (such as ".../project ") are preserved.
+func isEmptyEnginePath(p string) bool {
+	if p == "" {
+		return true
+	}
+	if strings.TrimSpace(p) == "" {
+		_, err := os.Lstat(p)
+		return err != nil
+	}
+	return false
+}
+
+func containsEngineDotDot(p string) bool {
+	for start := 0; start < len(p); {
+		for start < len(p) && (os.IsPathSeparator(p[start]) || p[start] == '/') {
+			start++
+		}
+		end := start
+		for end < len(p) && !os.IsPathSeparator(p[end]) && p[end] != '/' {
+			end++
+		}
+		if end > start && p[start:end] == ".." {
+			return true
+		}
+		start = end
+	}
+	return false
+}
+
+func makeAbsRawEnginePath(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(p); vol != "" {
+			if volBase, err := filepath.Abs(vol + "."); err == nil && volBase != "" {
+				rest := p[len(vol):]
+				if strings.HasSuffix(volBase, string(filepath.Separator)) {
+					return volBase + rest
+				}
+				return volBase + string(filepath.Separator) + rest
+			}
+			return p
+		}
+		if os.IsPathSeparator(p[0]) {
+			if wd, err := os.Getwd(); err == nil && wd != "" {
+				if vol := filepath.VolumeName(wd); vol != "" {
+					return vol + p
+				}
+			}
+			return p
+		}
+	}
+	wd, err := os.Getwd()
+	if err != nil || wd == "" {
+		return p
+	}
+	if strings.HasSuffix(wd, string(filepath.Separator)) {
+		return wd + p
+	}
+	return wd + string(filepath.Separator) + p
+}
+
+func splitRawEnginePathLast(p string) (parent, base string, ok bool) {
+	volLen := len(filepath.VolumeName(p))
+	rootEnd := volLen
+	for rootEnd < len(p) && os.IsPathSeparator(p[rootEnd]) {
+		rootEnd++
+	}
+	end := len(p)
+	for end > rootEnd && os.IsPathSeparator(p[end-1]) {
+		end--
+	}
+	if end <= rootEnd {
+		return "", "", false
+	}
+	sep := end - 1
+	for sep >= rootEnd && !os.IsPathSeparator(p[sep]) {
+		sep--
+	}
+	base = p[sep+1 : end]
+	if sep < rootEnd {
+		parent = p[:rootEnd]
+	} else {
+		pEnd := sep
+		for pEnd > rootEnd && os.IsPathSeparator(p[pEnd-1]) {
+			pEnd--
+		}
+		parent = p[:pEnd]
+	}
+	if parent == "" {
+		return "", "", false
+	}
+	return parent, base, true
+}
+
+func safeCleanEnginePath(p string) string {
+	if isEmptyEnginePath(p) {
+		return ""
+	}
+	if !containsEngineDotDot(p) {
+		return filepath.Clean(p)
+	}
+	if resolved, ok := canonicalizePathWithAncestors(p); ok && resolved != "" {
+		return resolved
+	}
+	return p
+}
+
+func verifyPhysicalEngineDirMatch(requestedDir, execDir string) (os.FileInfo, error) {
+	execInfo, err := os.Stat(execDir)
+	if err != nil {
+		return nil, err
+	}
+	if !execInfo.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", execDir)
+	}
+	if !isEmptyEnginePath(requestedDir) {
+		reqInfo, reqErr := os.Stat(requestedDir)
+		if reqErr != nil {
+			return nil, fmt.Errorf("stat requested directory %q: %w", requestedDir, reqErr)
+		}
+		if !reqInfo.IsDir() || !os.SameFile(reqInfo, execInfo) {
+			return nil, fmt.Errorf("resolved directory %q does not match physical identity of %q", execDir, requestedDir)
+		}
+	}
+	return execInfo, nil
+}
+
+// engineDirIdentityPin wraps the shared gitidentity.GitExecutionIdentity while
+// preserving direct field compatibility for internal engine callers.
+type engineDirIdentityPin struct {
+	rawDir           string
+	startCanonPath   string
+	startRawInfo     os.FileInfo
+	startCanonInfo   os.FileInfo
+	checkGitIdentity bool
+	execID           gitidentity.GitExecutionIdentity
+}
+
+func enginePinFromExecutionIdentity(id gitidentity.GitExecutionIdentity) engineDirIdentityPin {
+	if !id.Active() {
+		return engineDirIdentityPin{}
+	}
+	return engineDirIdentityPin{
+		rawDir:           id.RawDir(),
+		startCanonPath:   id.CanonDir(),
+		startRawInfo:     id.RawDirInfo(),
+		startCanonInfo:   id.CanonDirInfo(),
+		checkGitIdentity: id.HasGit(),
+		execID:           id,
+	}
+}
+
+func (p engineDirIdentityPin) normalizedExecID() gitidentity.GitExecutionIdentity {
+	if p.execID.Active() {
+		if !isEmptyEnginePath(p.rawDir) && p.execID.RawDir() != p.rawDir {
+			return p.execID.WithRawDir(p.rawDir, p.startRawInfo)
+		}
+		return p.execID
+	}
+	if p.startCanonInfo == nil || isEmptyEnginePath(p.startCanonPath) {
+		return gitidentity.GitExecutionIdentity{}
+	}
+	return gitidentity.BuildPhysicalFromInfo(p.rawDir, p.startCanonPath, p.startRawInfo, p.startCanonInfo)
+}
+
+func wrapEngineDirDriftErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, gotools.ErrDirIdentityDrifted) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", gotools.ErrDirIdentityDrifted, err)
+}
+
+func (p engineDirIdentityPin) attachWatchTargets(ctx context.Context) context.Context {
+	id := p.normalizedExecID()
+	if !id.Active() {
+		return gotools.WithTestDirWatchTarget(ctx, p.rawDir, p.startCanonPath, "")
+	}
+	idTargets := id.WatchTargets()
+	if len(idTargets) == 0 {
+		return gotools.WithTestDirWatchTarget(ctx, p.rawDir, p.startCanonPath, "")
+	}
+	var sharedVerifier func() error
+	targets := make([]gotools.DirWatchTarget, 0, len(idTargets))
+	for _, wt := range idTargets {
+		if wt.Role == gitidentity.WatchRoleSharedReftable {
+			if sharedVerifier == nil {
+				sharedVerifier = id.NewSharedReftableVerifier()
+			}
+			targets = append(targets, gotools.DirWatchTarget{
+				GitHeadPath:  wt.Path,
+				Role:         gotools.WatchRoleSharedReftable,
+				VerifyShared: sharedVerifier,
+			})
+			continue
+		}
+		targets = append(targets, gotools.DirWatchTarget{
+			RawDir:      wt.RawDir,
+			CanonDir:    wt.CanonDir,
+			GitHeadPath: wt.Path,
+			Role:        gotools.WatchRoleCritical,
+		})
+	}
+	return gotools.WithTestDirWatchTargets(ctx, targets...)
+}
+
+func hasEngineGitRepoMetadata(canonDir string) bool {
+	return gitidentity.HasRepoEntry(canonDir)
+}
+
+func (p engineDirIdentityPin) withGitIdentity(expectedGitDir, expectedBranch string, expectedDetached bool, wtInstanceID string, requireRootDotGit bool) (engineDirIdentityPin, error) {
+	if err := p.verify(); err != nil {
+		return engineDirIdentityPin{}, err
+	}
+	phys := p.normalizedExecID().PhysicalOnly()
+	id, err := gitidentity.FromPhysicalWithGit(
+		phys,
+		gitidentity.StageExecution,
+		expectedGitDir,
+		expectedBranch,
+		expectedDetached,
+		"",
+		wtInstanceID,
+		requireRootDotGit,
+	)
+	if err != nil {
+		return engineDirIdentityPin{}, wrapEngineDirDriftErr(err)
+	}
+	return enginePinFromExecutionIdentity(id), nil
+}
+
+func captureEngineDirIdentityPin(rawDir, execDir string) (engineDirIdentityPin, error) {
+	canonInfo, err := verifyPhysicalEngineDirMatch(rawDir, execDir)
+	if err != nil {
+		return engineDirIdentityPin{}, err
+	}
+	startCanonPath := execDir
+	if resolved, ok := canonicalizePathWithAncestors(execDir); ok && !isEmptyEnginePath(resolved) {
+		startCanonPath = resolved
+	}
+	var rawInfo os.FileInfo
+	if !isEmptyEnginePath(rawDir) {
+		var rawErr error
+		rawInfo, rawErr = os.Stat(rawDir)
+		if rawErr != nil {
+			return engineDirIdentityPin{}, fmt.Errorf("stat requested directory %q: %w", rawDir, rawErr)
+		}
+		if !rawInfo.IsDir() || !os.SameFile(rawInfo, canonInfo) {
+			return engineDirIdentityPin{}, fmt.Errorf("resolved directory %q does not match physical identity of %q", startCanonPath, rawDir)
+		}
+		if resolvedRaw, ok := canonicalizePathWithAncestors(rawDir); !ok || resolvedRaw != startCanonPath {
+			return engineDirIdentityPin{}, fmt.Errorf("canonical path of %q (%q) does not match %q", rawDir, resolvedRaw, startCanonPath)
+		}
+	}
+	id := gitidentity.BuildPhysicalFromInfo(rawDir, startCanonPath, rawInfo, canonInfo)
+	return enginePinFromExecutionIdentity(id), nil
+}
+
+// captureEngineExecutionPin captures both the physical directory identity and
+// (when execDir belongs to a Git repository) the shared GitExecutionIdentity
+// at StageExecution (preserving detached HEAD commit OID freeze).
+func captureEngineExecutionPin(rawDir, execDir string) (engineDirIdentityPin, error) {
+	pin, err := captureEngineDirIdentityPin(rawDir, execDir)
+	if err != nil {
+		return engineDirIdentityPin{}, err
+	}
+	if hasEngineGitRepoMetadata(pin.startCanonPath) {
+		gitPin, gitErr := pin.withGitIdentity("", "", false, "", false)
+		if gitErr != nil {
+			return engineDirIdentityPin{}, gitErr
+		}
+		return gitPin, nil
+	}
+	return pin, nil
+}
+
+type testDirPinContextKey struct{}
+
+// WithTestDirExecutionIdentity attaches a shared gitidentity.GitExecutionIdentity
+// to ctx so Engine.RunTests, RunTestsInRoot, RunTestsWithTempSnapshot,
+// RunGoCheck, RunProfile, RunProfileDiff, and RunBenchmarkSnapshot enforce that
+// exact immutable identity (including frozen detached HEAD OID and reftable
+// baselines).
+func WithTestDirExecutionIdentity(ctx context.Context, id gitidentity.GitExecutionIdentity) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !id.Active() {
+		return ctx
+	}
+	return context.WithValue(ctx, testDirPinContextKey{}, enginePinFromExecutionIdentity(id))
+}
+
+// WithTestDirPin attaches a pre-captured physical directory identity pin to ctx
+// so Engine.RunTests, RunTestsInRoot, RunTestsWithTempSnapshot, RunGoCheck, and
+// RunProfile verify against that immutable baseline instead of re-capturing a
+// fresh pin on a potentially replaced directory.
+func WithTestDirPin(ctx context.Context, rawDir, canonDir string, rawInfo, canonInfo os.FileInfo) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if canonInfo == nil || isEmptyEnginePath(canonDir) {
+		return ctx
+	}
+	id := gitidentity.BuildPhysicalFromInfo(rawDir, canonDir, rawInfo, canonInfo)
+	return context.WithValue(ctx, testDirPinContextKey{}, enginePinFromExecutionIdentity(id))
+}
+
+// WithTestDirPinWithGit attaches a pre-captured physical directory AND Git
+// directory/branch/detached/worktree-instance identity pin to ctx so
+// Engine.RunTests, RunTestsInRoot, RunTestsWithTempSnapshot, RunGoCheck, and
+// RunProfile enforce both physical directory and Git branch/worktree/detached-OID
+// identity against that immutable baseline.
+func WithTestDirPinWithGit(
+	ctx context.Context,
+	rawDir, canonDir string,
+	rawInfo, canonInfo os.FileInfo,
+	gitDir, expectedBranch string,
+	expectedDetached bool,
+	wtInstanceID string,
+) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if canonInfo == nil || isEmptyEnginePath(canonDir) {
+		return ctx
+	}
+	phys := gitidentity.BuildPhysicalFromInfo(rawDir, canonDir, rawInfo, canonInfo)
+	pin := enginePinFromExecutionIdentity(phys)
+	wantGit := !isEmptyEnginePath(gitDir) || strings.TrimSpace(expectedBranch) != "" || expectedDetached || strings.TrimSpace(wtInstanceID) != ""
+	if wantGit {
+		if gitPin, err := pin.withGitIdentity(gitDir, expectedBranch, expectedDetached, wtInstanceID, false); err == nil {
+			pin = gitPin
+		} else {
+			failedID := gitidentity.BuildFailedClosedGitIdentity(
+				phys,
+				gitidentity.StageExecution,
+				gitDir,
+				expectedBranch,
+				expectedDetached,
+				"",
+				wtInstanceID,
+				err,
+			)
+			pin = enginePinFromExecutionIdentity(failedID)
+		}
+	}
+	return context.WithValue(ctx, testDirPinContextKey{}, pin)
+}
+
+func testDirPinFromContext(ctx context.Context) (engineDirIdentityPin, bool) {
+	if ctx == nil {
+		return engineDirIdentityPin{}, false
+	}
+	pin, ok := ctx.Value(testDirPinContextKey{}).(engineDirIdentityPin)
+	if !ok || pin.startCanonInfo == nil || isEmptyEnginePath(pin.startCanonPath) {
+		return engineDirIdentityPin{}, false
+	}
+	return pin, true
+}
+
+func (p engineDirIdentityPin) verify() error {
+	id := p.normalizedExecID()
+	if !id.Active() {
+		return fmt.Errorf("%w: missing baseline physical directory identity", gotools.ErrDirIdentityDrifted)
+	}
+	if err := id.Verify(); err != nil {
+		return wrapEngineDirDriftErr(err)
+	}
+	return nil
+}
+
+func (p engineDirIdentityPin) verifyTarget(requestedDir, execDir string) error {
+	if err := p.verify(); err != nil {
+		return err
+	}
+	id := p.normalizedExecID()
+	if !isEmptyEnginePath(execDir) {
+		if err := id.VerifyTargetDir(execDir); err != nil {
+			return wrapEngineDirDriftErr(err)
+		}
+	}
+	if !isEmptyEnginePath(requestedDir) {
+		if err := id.VerifyTargetDir(requestedDir); err != nil {
+			return wrapEngineDirDriftErr(err)
+		}
+	}
+	return nil
+}
+
+func buildDirDriftTestReport(verifyMode string, driftErr error) *gotools.TestReport {
+	msg := fmt.Sprintf("测试启动前目标物理目录已变更，结果已失效: %v", driftErr)
+	return &gotools.TestReport{
+		VerifyMode:         verifyMode,
+		SnapshotIncomplete: true,
+		SnapshotWarnings:   []string{msg},
+		BuildErr:           msg,
+		ExitErr:            msg,
+	}
+}
+
+func (e *Engine) invalidateLastTestsIfDrifted() {
+	e.toolsMu.RLock()
+	rep := e.lastTests
+	pin := e.lastTestsPin
+	rootPin := e.rootDirPin
+	e.toolsMu.RUnlock()
+	if rep == nil {
+		return
+	}
+	checkPin := pin
+	if checkPin == nil {
+		checkPin = rootPin
+	}
+	if checkPin != nil && checkPin.verify() != nil {
+		e.toolsMu.Lock()
+		if e.lastTests == rep && e.lastTestsPin == pin {
+			e.lastTests = nil
+			e.lastTestsPin = nil
+		}
+		e.toolsMu.Unlock()
+	}
+}
+
+func (e *Engine) invalidateLastProfileIfDrifted() {
+	e.toolsMu.RLock()
+	rep := e.lastProfile
+	pin := e.lastProfilePin
+	rootPin := e.rootDirPin
+	e.toolsMu.RUnlock()
+	if rep == nil {
+		return
+	}
+	checkPin := pin
+	if checkPin == nil {
+		checkPin = rootPin
+	}
+	if checkPin != nil && checkPin.verify() != nil {
+		e.toolsMu.Lock()
+		if e.lastProfile == rep && e.lastProfilePin == pin {
+			e.lastProfile = nil
+			e.lastProfilePin = nil
+		}
+		e.toolsMu.Unlock()
+	}
+}
+
+// canonicalizePathWithAncestors resolves symlinks along p without trimming
+// significant whitespace or lexically collapsing "<symlink>/.." before symlink
+// resolution. If p does not yet exist on disk (e.g., an unsaved newly created
+// buffer), it walks up to the deepest existing ancestor, resolves symlinks
+// there, and reattaches the remaining raw path segments. Broken symlinks fail
+// closed (returning ok=false) rather than pretending to be nonexistent files.
+func canonicalizePathWithAncestors(p string) (string, bool) {
+	if isEmptyEnginePath(p) {
+		return "", false
+	}
+	raw := makeAbsRawEnginePath(p)
+	if resolved, err := filepath.EvalSymlinks(raw); err == nil && !isEmptyEnginePath(resolved) {
+		return filepath.Clean(resolved), true
+	}
+	var tail []string
+	cur := raw
+	for {
+		if fi, lErr := os.Lstat(cur); lErr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return raw, false
+		}
+		parent, base, ok := splitRawEnginePathLast(cur)
+		if !ok || base == ".." {
+			if containsEngineDotDot(raw) {
+				return raw, false
+			}
+			return filepath.Clean(raw), false
+		}
+		tail = append(tail, base)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil && !isEmptyEnginePath(resolved) {
+			if info, stErr := os.Stat(resolved); stErr == nil && !info.IsDir() {
+				return raw, false
+			}
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), true
+		}
+	}
+}
+
+func (e *Engine) normalizeTargetDir(dir string) (string, string, bool) {
+	targetDir := dir
+	if isEmptyEnginePath(targetDir) && e != nil {
+		targetDir = e.rootDir
+	}
+	if isEmptyEnginePath(targetDir) {
+		return "", "", false
+	}
+	rawAbs := makeAbsRawEnginePath(targetDir)
+	if resolved, ok := canonicalizePathWithAncestors(rawAbs); ok {
+		if containsEngineDotDot(rawAbs) {
+			return resolved, resolved, true
+		}
+		return filepath.Clean(rawAbs), resolved, true
+	}
+	if containsEngineDotDot(rawAbs) {
+		return rawAbs, "", false
+	}
+	return filepath.Clean(rawAbs), "", false
+}
+
+func relPathUnderTargetDir(targetDir, resolvedTargetDir string, hasResolved bool, absPath string) (string, bool) {
+	if targetDir == "" || absPath == "" {
+		return "", false
+	}
+	if hasResolved {
+		if resolvedAbs, ok := canonicalizePathWithAncestors(absPath); ok {
+			if rel, within := pathWithinDir(resolvedTargetDir, resolvedAbs); within && rel != "" {
+				return rel, true
+			}
+			return "", false
+		}
+	}
+	if rel, ok := pathWithinDir(targetDir, absPath); ok && rel != "" {
+		return rel, true
+	}
+	return "", false
+}
+
+func (e *Engine) snapshotOpenDocRefs() []openDocRef {
+	if e == nil {
+		return nil
+	}
+	type cand struct {
+		absPath string
+		doc     *Document
+		origin  DocumentOrigin
+		ver     uint64
+	}
+	e.mu.RLock()
+	cands := make([]cand, 0, len(e.docs))
+	for abs, d := range e.docs {
+		if d == nil || d.Buffer == nil || d.ExternalReadOnly || d.VirtualURI != "" || abs == "" {
+			continue
+		}
+		d.mu.Lock()
+		orig := d.origin
+		d.mu.Unlock()
+		cands = append(cands, cand{
+			absPath: abs,
+			doc:     d,
+			origin:  orig,
+			ver:     d.Buffer.Version(),
+		})
+	}
+	e.mu.RUnlock()
+
+	refs := make([]openDocRef, 0, len(cands))
+	for _, c := range cands {
+		if c.doc.IsDetached() || e.verifyDocumentOrigin(c.origin, c.absPath) != nil {
+			e.evictDriftedDocument(c.absPath, c.doc, c.origin, c.ver)
+			continue
+		}
+		refs = append(refs, openDocRef{absPath: c.absPath, doc: c.doc})
+	}
+	return refs
+}
+
+// DirtyFilesInDir returns metadata for all open in-memory documents under dir
+// that currently have unsaved modifications, sorted by relative path.
+func (e *Engine) DirtyFilesInDir(dir string) []DirtyBufferInfo {
+	targetDir, resolvedDir, hasResolved := e.normalizeTargetDir(dir)
+	if targetDir == "" {
+		return nil
+	}
+	refs := e.snapshotOpenDocRefs()
+	var out []DirtyBufferInfo
+	for _, ref := range refs {
+		if !ref.doc.Buffer.Modified() {
+			continue
+		}
+		rel, ok := relPathUnderTargetDir(targetDir, resolvedDir, hasResolved, ref.absPath)
+		if !ok {
+			continue
+		}
+		out = append(out, DirtyBufferInfo{
+			AbsPath: ref.absPath,
+			RelPath: rel,
+			Version: ref.doc.Buffer.Version(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RelPath != out[j].RelPath {
+			return out[i].RelPath < out[j].RelPath
+		}
+		return out[i].AbsPath < out[j].AbsPath
+	})
+	return out
+}
+
+// BufferVersionsInDir returns a snapshot of relPath -> Buffer.Version() for
+// open workspace documents under dir.
+func (e *Engine) BufferVersionsInDir(dir string) map[string]uint64 {
+	targetDir, resolvedDir, hasResolved := e.normalizeTargetDir(dir)
+	if targetDir == "" {
+		return nil
+	}
+	refs := e.snapshotOpenDocRefs()
+	out := make(map[string]uint64)
+	for _, ref := range refs {
+		rel, ok := relPathUnderTargetDir(targetDir, resolvedDir, hasResolved, ref.absPath)
+		if !ok {
+			continue
+		}
+		out[rel] = ref.doc.Buffer.Version()
+	}
+	return out
+}
+
+func (e *Engine) snapshotDirtyBuffersInDir(dir string) ([]DirtyBufferInfo, map[string][]byte) {
+	infos, contents, _ := e.snapshotDirtyBuffersInDirWithWarnings(dir)
+	return infos, contents
+}
+
+func (e *Engine) snapshotDirtyBuffersInDirWithWarnings(dir string) ([]DirtyBufferInfo, map[string][]byte, []string) {
+	targetDir, resolvedDir, hasResolved := e.normalizeTargetDir(dir)
+	if targetDir == "" {
+		return nil, nil, nil
+	}
+	refs := e.snapshotOpenDocRefs()
+	var infos []DirtyBufferInfo
+	contents := make(map[string][]byte)
+	var warnings []string
+	for _, ref := range refs {
+		if !ref.doc.Buffer.Modified() || ref.doc.Meta().BinaryFile {
+			continue
+		}
+		rel, ok := relPathUnderTargetDir(targetDir, resolvedDir, hasResolved, ref.absPath)
+		if !ok {
+			continue
+		}
+		snap := ref.doc.Buffer.Snapshot()
+		var buf bytes.Buffer
+		if _, err := snap.WriteTo(&buf); err != nil {
+			warnings = append(warnings, fmt.Sprintf("读取未保存缓冲区 %s 失败: %v", rel, err))
+			continue
+		}
+		infos = append(infos, DirtyBufferInfo{
+			AbsPath: ref.absPath,
+			RelPath: rel,
+			Version: snap.Version(),
+		})
+		contents[rel] = buf.Bytes()
+	}
+	sort.Slice(infos, func(i, j int) bool {
+		if infos[i].RelPath != infos[j].RelPath {
+			return infos[i].RelPath < infos[j].RelPath
+		}
+		return infos[i].AbsPath < infos[j].AbsPath
+	})
+	return infos, contents, warnings
+}
+
+// DirtyBufferContentsInDir returns relPath -> current in-memory buffer text
+// for all unsaved open documents under dir.
+func (e *Engine) DirtyBufferContentsInDir(dir string) map[string][]byte {
+	_, contents := e.snapshotDirtyBuffersInDir(dir)
+	return contents
+}
+
+func applyDirtyMetadata(rep *gotools.TestReport, mode string, dirty []DirtyBufferInfo, allVersions map[string]uint64) {
+	if rep == nil {
+		return
+	}
+	rep.VerifyMode = mode
+	if len(dirty) == 0 {
+		rep.DirtyBuffers = nil
+	} else {
+		paths := make([]string, 0, len(dirty))
+		for _, d := range dirty {
+			paths = append(paths, d.RelPath)
+		}
+		rep.DirtyBuffers = paths
+	}
+	if len(allVersions) > 0 {
+		versions := make(map[string]uint64, len(allVersions))
+		for k, v := range allVersions {
+			versions[k] = v
+		}
+		rep.BufferVersions = versions
+	} else if len(dirty) > 0 {
+		versions := make(map[string]uint64, len(dirty))
+		for _, d := range dirty {
+			versions[d.RelPath] = d.Version
+		}
+		rep.BufferVersions = versions
+	} else {
+		rep.BufferVersions = nil
+	}
+}
+
+func bufferVersionMapsEqual(a, b map[string]uint64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || vb != va {
+			return false
+		}
+	}
+	return true
+}
+
+func dirtyBufferListsEqual(a, b []DirtyBufferInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].RelPath != b[i].RelPath || a[i].Version != b[i].Version {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeDirtyBufferInfos(pre, post []DirtyBufferInfo) []DirtyBufferInfo {
+	if len(pre) == 0 && len(post) == 0 {
+		return nil
+	}
+	byRel := make(map[string]DirtyBufferInfo, len(pre)+len(post))
+	for _, d := range pre {
+		byRel[d.RelPath] = d
+	}
+	for _, d := range post {
+		byRel[d.RelPath] = d
+	}
+	out := make([]DirtyBufferInfo, 0, len(byRel))
+	for _, d := range byRel {
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RelPath != out[j].RelPath {
+			return out[i].RelPath < out[j].RelPath
+		}
+		return out[i].AbsPath < out[j].AbsPath
+	})
+	return out
+}
+
 // RunTests executes `go test -json` in the resolved workspace root (supporting
 // req.Root or "<rootName>/<pkg>" prefixes in multi-root mode) and caches the report.
 func (e *Engine) RunTests(ctx context.Context, req gotools.TestRequest) (*gotools.TestReport, error) {
+	if isEmptyEnginePath(req.Package) && len(req.Packages) > 0 {
+		var (
+			target WorkspaceRoot
+			err    error
+		)
+		resolvedPkgs := make([]string, 0, len(req.Packages))
+		for i, rawPkg := range req.Packages {
+			if i == 0 {
+				var localPkg string
+				target, localPkg, err = e.ResolveRootAndPackage(req.Root, rawPkg)
+				if err != nil {
+					return nil, err
+				}
+				resolvedPkgs = append(resolvedPkgs, localPkg)
+			} else {
+				localPkg, pErr := resolvePkgInTargetRoot(target, rawPkg)
+				if pErr != nil {
+					return nil, pErr
+				}
+				resolvedPkgs = append(resolvedPkgs, localPkg)
+			}
+		}
+		req.Root = ""
+		req.Packages = resolvedPkgs
+		return e.RunTestsInRoot(ctx, target.Dir, req)
+	}
 	target, localPkg, err := e.ResolveRootAndPackage(req.Root, req.Package)
 	if err != nil {
 		return nil, err
@@ -5657,67 +7658,988 @@ func (e *Engine) RunTests(ctx context.Context, req gotools.TestRequest) (*gotool
 
 // RunTestsInRoot executes `go test -json` in rootDir (falling back to primary rootDir) and caches the report.
 func (e *Engine) RunTestsInRoot(ctx context.Context, rootDir string, req gotools.TestRequest) (*gotools.TestReport, error) {
-	targetDir := strings.TrimSpace(rootDir)
-	if targetDir == "" {
+	targetDir := rootDir
+	if isEmptyEnginePath(targetDir) && !isEmptyEnginePath(req.Root) {
+		target, localPkg, err := e.ResolveRootAndPackage(req.Root, req.Package)
+		if err != nil {
+			return nil, err
+		}
+		targetDir = target.Dir
+		req.Root = ""
+		req.Package = localPkg
+	}
+	if isEmptyEnginePath(targetDir) {
 		targetDir = e.rootDir
 	}
-	if !req.ModReadonly && e.usesModReadonlyInDir(targetDir) {
+	normDir, resolvedDir, hasResolved := e.normalizeTargetDir(targetDir)
+	execDir := normDir
+	if hasResolved && resolvedDir != "" {
+		execDir = resolvedDir
+	}
+	var dirPin engineDirIdentityPin
+	if ctxPin, hasPin := testDirPinFromContext(ctx); hasPin {
+		if err := ctxPin.verifyTarget(targetDir, execDir); err != nil {
+			e.invalidateLastTestsIfDrifted()
+			return buildDirDriftTestReport("disk", err), fmt.Errorf("verify test root %q: %w", targetDir, err)
+		}
+		dirPin = ctxPin
+		if isEmptyEnginePath(dirPin.rawDir) && !isEmptyEnginePath(targetDir) {
+			if reqInfo, statErr := os.Stat(targetDir); statErr == nil && reqInfo.IsDir() && os.SameFile(dirPin.startCanonInfo, reqInfo) {
+				dirPin.rawDir = targetDir
+				dirPin.startRawInfo = reqInfo
+			}
+		}
+		if !dirPin.checkGitIdentity && hasEngineGitRepoMetadata(dirPin.startCanonPath) {
+			if gitPin, gitErr := dirPin.withGitIdentity("", "", false, "", false); gitErr == nil {
+				dirPin = gitPin
+			}
+		}
+	} else {
+		var err error
+		dirPin, err = captureEngineExecutionPin(targetDir, execDir)
+		if err != nil {
+			return nil, fmt.Errorf("verify test root %q: %w", targetDir, err)
+		}
+	}
+	if !req.ModReadonly && e.usesModReadonlyInDir(execDir) {
 		req.ModReadonly = true
 	}
-	rep, err := gotools.RunTests(ctx, targetDir, req)
-	if err != nil {
-		return nil, err
+	preVersions := e.BufferVersionsInDir(execDir)
+	preDirty := e.DirtyFilesInDir(execDir)
+	if preRunErr := dirPin.verify(); preRunErr != nil {
+		e.invalidateLastTestsIfDrifted()
+		return buildDirDriftTestReport("disk", preRunErr), preRunErr
 	}
+	runCtx := gotools.WithTestDirIdentityGuard(ctx, dirPin.verify)
+	runCtx = dirPin.attachWatchTargets(runCtx)
+	rep, err := gotools.RunTests(runCtx, execDir, req)
+	postVersions := e.BufferVersionsInDir(execDir)
+	postDirty := e.DirtyFilesInDir(execDir)
+	postDirErr := dirPin.verify()
+	if rep != nil {
+		mergedDirty := mergeDirtyBufferInfos(preDirty, postDirty)
+		applyDirtyMetadata(rep, "disk", mergedDirty, postVersions)
+		if !maps.Equal(preVersions, postVersions) || !dirtyBufferListsEqual(preDirty, postDirty) || (len(postDirty) > 0 && len(preDirty) == 0) {
+			rep.SnapshotIncomplete = true
+			rep.SnapshotWarnings = append(rep.SnapshotWarnings, "测试执行期间 Live 缓冲区发生了未保存修改，结果已失效")
+		}
+		if postDirErr != nil {
+			msg := fmt.Sprintf("测试执行期间目标物理目录已变更，结果已失效: %v", postDirErr)
+			rep.SnapshotIncomplete = true
+			if !slices.Contains(rep.SnapshotWarnings, msg) {
+				rep.SnapshotWarnings = append(rep.SnapshotWarnings, msg)
+			}
+			if strings.TrimSpace(rep.BuildErr) == "" {
+				rep.BuildErr = msg
+			}
+		}
+	}
+	if err != nil {
+		if errors.Is(err, gotools.ErrDirIdentityDrifted) || postDirErr != nil {
+			e.invalidateLastTestsIfDrifted()
+		}
+		return rep, err
+	}
+	if postDirErr != nil {
+		e.invalidateLastTestsIfDrifted()
+		if rep == nil {
+			return nil, postDirErr
+		}
+		return rep, postDirErr
+	}
+	pinCopy := dirPin
 	e.toolsMu.Lock()
+	if cacheDriftErr := pinCopy.verify(); cacheDriftErr != nil {
+		e.toolsMu.Unlock()
+		e.invalidateLastTestsIfDrifted()
+		if rep != nil {
+			msg := fmt.Sprintf("测试执行期间目标物理目录已变更，结果已失效: %v", cacheDriftErr)
+			rep.SnapshotIncomplete = true
+			if !slices.Contains(rep.SnapshotWarnings, msg) {
+				rep.SnapshotWarnings = append(rep.SnapshotWarnings, msg)
+			}
+			if strings.TrimSpace(rep.BuildErr) == "" {
+				rep.BuildErr = msg
+			}
+		}
+		return rep, cacheDriftErr
+	}
 	e.lastTests = rep
+	e.lastTestsPin = &pinCopy
 	e.toolsMu.Unlock()
 	e.notifyChange()
 	return rep, nil
 }
 
-// LastTestReport returns the most recent test run report.
-func (e *Engine) LastTestReport() *gotools.TestReport {
-	e.toolsMu.RLock()
-	defer e.toolsMu.RUnlock()
-	return e.lastTests
+// RunTestsInRootPackages executes `go test -json` in rootDir targeting the
+// validated package arguments (defaulting to []string{"./..."} when empty).
+func (e *Engine) RunTestsInRootPackages(ctx context.Context, rootDir string, pkgArgs []string, race bool) (*gotools.TestReport, error) {
+	pkgs, err := gotools.NormalizeTestPackageArgs(pkgArgs)
+	if err != nil {
+		return nil, err
+	}
+	return e.RunTestsInRoot(ctx, rootDir, gotools.TestRequest{
+		Packages: pkgs,
+		Race:     race,
+	})
 }
 
-// SetLastTestReport stores rep as the cached test report and notifies observers.
-func (e *Engine) SetLastTestReport(rep *gotools.TestReport) {
+// RunTestsInRootCommand parses a configured `go test` command string (preserving
+// allowlisted flags and rejecting unsupported flags or shell syntax) and executes
+// `go test -json` in rootDir against disk.
+func (e *Engine) RunTestsInRootCommand(ctx context.Context, rootDir string, cmd string, race bool) (*gotools.TestReport, error) {
+	flags, pkgs, cmdRace, err := gotools.ParseGoTestCommand(cmd)
+	if err != nil {
+		return nil, err
+	}
+	return e.RunTestsInRoot(ctx, rootDir, gotools.TestRequest{
+		Packages:   pkgs,
+		ExtraFlags: flags,
+		Race:       race || cmdRace,
+	})
+}
+
+var (
+	maxTestSnapshotFiles     = 50000
+	maxTestSnapshotFileBytes = int64(32 << 20)  // 32 MiB per non-Go file
+	maxTestSnapshotTotal     = int64(512 << 20) // 512 MiB total snapshot cap
+)
+
+const maxSnapshotWarnings = 50
+
+type snapshotWarningCollector struct {
+	incomplete bool
+	warnings   []string
+	omitted    int
+}
+
+func (c *snapshotWarningCollector) add(msg string) {
+	c.incomplete = true
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	if len(c.warnings) < maxSnapshotWarnings {
+		c.warnings = append(c.warnings, msg)
+	} else {
+		c.omitted++
+	}
+}
+
+func (c *snapshotWarningCollector) addCritical(msg string) {
+	c.incomplete = true
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	c.warnings = append(c.warnings, msg)
+}
+
+func (c *snapshotWarningCollector) finalize() (bool, []string) {
+	if !c.incomplete {
+		return false, nil
+	}
+	out := append([]string(nil), c.warnings...)
+	if c.omitted > 0 {
+		out = append(out, fmt.Sprintf("另有 %d 项临时快照完整性警告已省略", c.omitted))
+	}
+	return true, out
+}
+
+func formatSnapshotSize(n int64) string {
+	if n >= 1<<20 {
+		return fmt.Sprintf("%d MiB", n/(1<<20))
+	}
+	if n >= 1<<10 {
+		return fmt.Sprintf("%d KiB", n/(1<<10))
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
+func buildIncompleteSnapshotErrorReport(dirty []DirtyBufferInfo, preVersions map[string]uint64, warn *snapshotWarningCollector, err error) *gotools.TestReport {
+	incomplete, warnings := warn.finalize()
+	rep := &gotools.TestReport{
+		SnapshotIncomplete: incomplete,
+		SnapshotWarnings:   warnings,
+	}
+	if err != nil {
+		rep.BuildErr = err.Error()
+		rep.ExitErr = err.Error()
+	}
+	applyDirtyMetadata(rep, "temp_snapshot", dirty, preVersions)
+	return rep
+}
+
+func hasTestdataAncestor(relSlash string) bool {
+	parts := strings.Split(relSlash, "/")
+	for i := 0; i < len(parts)-1; i++ {
+		if parts[i] == "testdata" {
+			return true
+		}
+	}
+	return false
+}
+
+func isEssentialGoSnapshotFile(name string) bool {
+	return strings.HasSuffix(name, ".go") || name == "go.mod" || name == "go.sum" || name == "go.work" || name == "go.work.sum"
+}
+
+func copyWorkspaceForTestSnapshot(
+	ctx context.Context,
+	srcDir, dstDir string,
+	skipRel map[string][]byte,
+	initialFiles int,
+	initialBytes int64,
+	warn *snapshotWarningCollector,
+) (int, int64, error) {
+	copiedFiles := initialFiles
+	copiedBytes := initialBytes
+	copyBuf := make([]byte, 32*1024)
+
+	err := filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if walkErr != nil {
+			if path == srcDir {
+				return walkErr
+			}
+			relErrPath := path
+			if r, rErr := filepath.Rel(srcDir, path); rErr == nil {
+				relErrPath = filepath.ToSlash(r)
+			}
+			warn.add(fmt.Sprintf("跳过无法遍历的路径 %s: %v", relErrPath, walkErr))
+			return nil
+		}
+		rel, err := filepath.Rel(srcDir, path)
+		if err != nil {
+			warn.add(fmt.Sprintf("跳过无法计算相对路径的文件 %s: %v", path, err))
+			return nil
+		}
+		if rel == "." {
+			return nil
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			warn.add(fmt.Sprintf("跳过超出快照根目录的路径 %s", path))
+			return nil
+		}
+		if sameDirPath(path, dstDir) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			// Only VCS `.git` metadata outside `testdata` ancestors may be skipped
+			// cleanly. Every other directory (including fixtures under `testdata/venv`,
+			// `fixtures/venv`, `node_modules`, `dist`, etc.) is copied subject to the
+			// per-file / total snapshot caps so temp snapshots never silently omit
+			// non-Go test fixtures or embedded assets.
+			if d.Name() == ".git" && !hasTestdataAncestor(relSlash) {
+				return fs.SkipDir
+			}
+			if mkErr := os.MkdirAll(filepath.Join(dstDir, rel), 0o755); mkErr != nil {
+				warn.add(fmt.Sprintf("创建快照目录 %s 失败: %v", relSlash, mkErr))
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			warn.add(fmt.Sprintf("跳过非常规文件或符号链接 %s (%s)", relSlash, d.Type().String()))
+			return nil
+		}
+		if _, overridden := skipRel[relSlash]; overridden {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			warn.add(fmt.Sprintf("无法读取文件元信息 %s: %v", relSlash, err))
+			return nil
+		}
+		essential := isEssentialGoSnapshotFile(d.Name())
+		if info.Size() > maxTestSnapshotFileBytes && !essential {
+			warn.add(fmt.Sprintf("跳过超大文件 %s (%s > %s 上限)", relSlash, formatSnapshotSize(info.Size()), formatSnapshotSize(maxTestSnapshotFileBytes)))
+			return nil
+		}
+		if copiedFiles+1 > maxTestSnapshotFiles {
+			limitErr := fmt.Errorf("workspace exceeds temp test snapshot file limit (%d)", maxTestSnapshotFiles)
+			warn.addCritical(fmt.Sprintf("临时快照文件数超过上限 (%d)，停止复制于 %s", maxTestSnapshotFiles, relSlash))
+			return limitErr
+		}
+		if copiedBytes+info.Size() > maxTestSnapshotTotal {
+			limitErr := fmt.Errorf("workspace exceeds temp test snapshot size limit (%s)", formatSnapshotSize(maxTestSnapshotTotal))
+			warn.addCritical(fmt.Sprintf("临时快照总大小超过上限 (%s)，停止复制于 %s", formatSnapshotSize(maxTestSnapshotTotal), relSlash))
+			return limitErr
+		}
+
+		srcFile, err := os.Open(path)
+		if err != nil {
+			warn.add(fmt.Sprintf("跳过无法打开的文件 %s: %v", relSlash, err))
+			return nil
+		}
+
+		dstPath := filepath.Join(dstDir, rel)
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+			_ = srcFile.Close()
+			warn.add(fmt.Sprintf("创建目录 %s 失败: %v", relSlash, err))
+			return nil
+		}
+		perm := (info.Mode().Perm() & 0o777) | 0o200
+		if perm == 0o200 {
+			perm = 0o644
+		}
+		dstFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		if err != nil {
+			_ = srcFile.Close()
+			warn.add(fmt.Sprintf("创建快照文件 %s 失败: %v", relSlash, err))
+			return nil
+		}
+
+		remaining := maxTestSnapshotTotal - copiedBytes
+		readCap := remaining
+		if !essential && maxTestSnapshotFileBytes < readCap {
+			readCap = maxTestSnapshotFileBytes
+		}
+		written, copyErr := io.CopyBuffer(dstFile, io.LimitReader(srcFile, readCap+1), copyBuf)
+		closeSrcErr := srcFile.Close()
+		closeDstErr := dstFile.Close()
+
+		if copyErr != nil {
+			_ = os.Remove(dstPath)
+			warn.add(fmt.Sprintf("复制文件 %s 失败: %v", relSlash, copyErr))
+			return nil
+		}
+		if closeSrcErr != nil {
+			_ = os.Remove(dstPath)
+			warn.add(fmt.Sprintf("关闭源文件 %s 失败: %v", relSlash, closeSrcErr))
+			return nil
+		}
+		if closeDstErr != nil {
+			_ = os.Remove(dstPath)
+			warn.add(fmt.Sprintf("写入快照文件 %s 失败: %v", relSlash, closeDstErr))
+			return nil
+		}
+		if written > readCap {
+			_ = os.Remove(dstPath)
+			if !essential && written > maxTestSnapshotFileBytes {
+				warn.add(fmt.Sprintf("跳过超大文件 %s (> %s 上限)", relSlash, formatSnapshotSize(maxTestSnapshotFileBytes)))
+				return nil
+			}
+			limitErr := fmt.Errorf("workspace exceeds temp test snapshot size limit (%s)", formatSnapshotSize(maxTestSnapshotTotal))
+			warn.addCritical(fmt.Sprintf("临时快照总大小超过上限 (%s)，停止复制于 %s", formatSnapshotSize(maxTestSnapshotTotal), relSlash))
+			return limitErr
+		}
+
+		copiedFiles++
+		copiedBytes += written
+		return nil
+	})
+	return copiedFiles, copiedBytes, err
+}
+
+// RunTestsWithTempSnapshot copies rootDir into a temporary directory, overlays
+// any unsaved in-memory buffers without modifying real files on disk, runs
+// `go test -json` inside the snapshot, and cleans up the snapshot on return.
+func (e *Engine) RunTestsWithTempSnapshot(ctx context.Context, rootDir string, req gotools.TestRequest) (*gotools.TestReport, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	targetDir := rootDir
+	if isEmptyEnginePath(targetDir) && !isEmptyEnginePath(req.Root) {
+		target, localPkg, err := e.ResolveRootAndPackage(req.Root, req.Package)
+		if err != nil {
+			return nil, err
+		}
+		targetDir = target.Dir
+		req.Root = ""
+		req.Package = localPkg
+	}
+	if isEmptyEnginePath(targetDir) {
+		targetDir = e.rootDir
+	}
+
+	if len(req.Packages) > 0 {
+		pkgs, err := gotools.NormalizeTestPackageArgs(req.Packages)
+		if err != nil {
+			return nil, err
+		}
+		req.Packages = pkgs
+	} else if strings.TrimSpace(req.Package) != "" {
+		pkg, err := gotools.ValidateTestPackageArg(req.Package)
+		if err != nil {
+			return nil, err
+		}
+		req.Package = pkg
+	}
+	if len(req.ExtraFlags) > 0 {
+		extraFlags, extraRace, err := gotools.ValidateTestExtraFlags(req.ExtraFlags)
+		if err != nil {
+			return nil, err
+		}
+		req.ExtraFlags = extraFlags
+		if extraRace {
+			req.Race = true
+		}
+	}
+
+	normDir, resolvedDir, hasResolved := e.normalizeTargetDir(targetDir)
+	walkDir := normDir
+	if hasResolved && resolvedDir != "" {
+		walkDir = resolvedDir
+	}
+	var dirPin engineDirIdentityPin
+	if ctxPin, hasPin := testDirPinFromContext(ctx); hasPin {
+		if err := ctxPin.verifyTarget(targetDir, walkDir); err != nil {
+			e.invalidateLastTestsIfDrifted()
+			return buildDirDriftTestReport("temp_snapshot", err), fmt.Errorf("verify temp test snapshot root %s: %w", targetDir, err)
+		}
+		dirPin = ctxPin
+		if isEmptyEnginePath(dirPin.rawDir) && !isEmptyEnginePath(targetDir) {
+			if reqInfo, statErr := os.Stat(targetDir); statErr == nil && reqInfo.IsDir() && os.SameFile(dirPin.startCanonInfo, reqInfo) {
+				dirPin.rawDir = targetDir
+				dirPin.startRawInfo = reqInfo
+			}
+		}
+		if !dirPin.checkGitIdentity && hasEngineGitRepoMetadata(dirPin.startCanonPath) {
+			if gitPin, gitErr := dirPin.withGitIdentity("", "", false, "", false); gitErr == nil {
+				dirPin = gitPin
+			}
+		}
+	} else {
+		var statErr error
+		dirPin, statErr = captureEngineExecutionPin(targetDir, walkDir)
+		if statErr != nil {
+			return nil, fmt.Errorf("stat temp test snapshot root %s: %w", targetDir, statErr)
+		}
+	}
+
+	if !req.ModReadonly && e.usesModReadonlyInDir(walkDir) {
+		req.ModReadonly = true
+	}
+
+	var warn snapshotWarningCollector
+	preVersions := e.BufferVersionsInDir(walkDir)
+	dirtyInfos, dirtyContents, dirtySnapWarnings := e.snapshotDirtyBuffersInDirWithWarnings(walkDir)
+	for _, w := range dirtySnapWarnings {
+		warn.add(w)
+	}
+	midRunChanged := false
+	for _, d := range dirtyInfos {
+		if v, ok := preVersions[d.RelPath]; !ok || v != d.Version {
+			midRunChanged = true
+			break
+		}
+	}
+
+	overlayKeys := make([]string, 0, len(dirtyContents))
+	for rel := range dirtyContents {
+		overlayKeys = append(overlayKeys, rel)
+	}
+	sort.Strings(overlayKeys)
+
+	validOverlayKeys := make([]string, 0, len(overlayKeys))
+	validOverlayMap := make(map[string][]byte, len(overlayKeys))
+	var overlayFiles int
+	var overlayBytes int64
+	for _, relSlash := range overlayKeys {
+		cleanRel := filepath.Clean(filepath.FromSlash(relSlash))
+		if cleanRel == "." || cleanRel == ".." || filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+			warn.add(fmt.Sprintf("跳过非法相对路径的未保存缓冲区 %s", relSlash))
+			continue
+		}
+		data := dirtyContents[relSlash]
+		if overlayFiles+1 > maxTestSnapshotFiles {
+			limitErr := fmt.Errorf("workspace exceeds temp test snapshot file limit (%d)", maxTestSnapshotFiles)
+			warn.addCritical(fmt.Sprintf("未保存缓冲区数量超过临时快照上限 (%d): %s", maxTestSnapshotFiles, relSlash))
+			return buildIncompleteSnapshotErrorReport(dirtyInfos, preVersions, &warn, limitErr), limitErr
+		}
+		if overlayBytes+int64(len(data)) > maxTestSnapshotTotal {
+			limitErr := fmt.Errorf("workspace exceeds temp test snapshot size limit (%s)", formatSnapshotSize(maxTestSnapshotTotal))
+			warn.addCritical(fmt.Sprintf("未保存缓冲区大小超过临时快照上限 (%s): %s", formatSnapshotSize(maxTestSnapshotTotal), relSlash))
+			return buildIncompleteSnapshotErrorReport(dirtyInfos, preVersions, &warn, limitErr), limitErr
+		}
+		overlayFiles++
+		overlayBytes += int64(len(data))
+		validOverlayKeys = append(validOverlayKeys, relSlash)
+		validOverlayMap[relSlash] = data
+	}
+
+	if preCopyErr := dirPin.verify(); preCopyErr != nil {
+		warn.addCritical(fmt.Sprintf("临时快照复制前目标物理目录已变更，已中止测试: %v", preCopyErr))
+		e.invalidateLastTestsIfDrifted()
+		return buildIncompleteSnapshotErrorReport(dirtyInfos, preVersions, &warn, preCopyErr), preCopyErr
+	}
+
+	snapDir, err := os.MkdirTemp("", "gode-test-snap-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp test snapshot: %w", err)
+	}
+	defer os.RemoveAll(snapDir)
+
+	if _, _, err := copyWorkspaceForTestSnapshot(ctx, walkDir, snapDir, validOverlayMap, overlayFiles, overlayBytes, &warn); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		warn.addCritical(err.Error())
+		return buildIncompleteSnapshotErrorReport(dirtyInfos, preVersions, &warn, err), err
+	}
+
+	for _, relSlash := range validOverlayKeys {
+		cleanRel := filepath.Clean(filepath.FromSlash(relSlash))
+		dstPath := filepath.Join(snapDir, cleanRel)
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+			wrapErr := fmt.Errorf("prepare snapshot dir for %s: %w", relSlash, err)
+			warn.addCritical(wrapErr.Error())
+			return buildIncompleteSnapshotErrorReport(dirtyInfos, preVersions, &warn, wrapErr), wrapErr
+		}
+		if err := os.WriteFile(dstPath, validOverlayMap[relSlash], 0o644); err != nil {
+			wrapErr := fmt.Errorf("overlay dirty buffer %s: %w", relSlash, err)
+			warn.addCritical(wrapErr.Error())
+			return buildIncompleteSnapshotErrorReport(dirtyInfos, preVersions, &warn, wrapErr), wrapErr
+		}
+	}
+
+	if copyDirErr := dirPin.verify(); copyDirErr != nil {
+		warn.addCritical(fmt.Sprintf("临时快照复制期间目标物理目录已变更，结果已失效: %v", copyDirErr))
+		e.invalidateLastTestsIfDrifted()
+		return buildIncompleteSnapshotErrorReport(dirtyInfos, preVersions, &warn, copyDirErr), copyDirErr
+	}
+
+	runCtx := gotools.WithTestDirIdentityGuard(ctx, dirPin.verify)
+	runCtx = dirPin.attachWatchTargets(runCtx)
+	rep, err := gotools.RunTests(runCtx, snapDir, req)
+	postVersions := e.BufferVersionsInDir(walkDir)
+	postDirty := e.DirtyFilesInDir(walkDir)
+	if midRunChanged || !bufferVersionMapsEqual(preVersions, postVersions) || !dirtyBufferListsEqual(dirtyInfos, postDirty) {
+		warn.addCritical("缓冲区在临时快照验证期间发生了变更")
+	}
+	postDirErr := dirPin.verify()
+	var postDirMsg string
+	if postDirErr != nil {
+		postDirMsg = fmt.Sprintf("测试执行期间目标物理目录已变更，结果已失效: %v", postDirErr)
+		warn.addCritical(postDirMsg)
+	}
+	if err != nil && errors.Is(err, gotools.ErrDirIdentityDrifted) {
+		warn.addCritical(err.Error())
+	}
+	incomplete, warnings := warn.finalize()
+	if rep != nil {
+		applyDirtyMetadata(rep, "temp_snapshot", dirtyInfos, preVersions)
+		if incomplete {
+			rep.SnapshotIncomplete = true
+			for _, w := range warnings {
+				if !slices.Contains(rep.SnapshotWarnings, w) {
+					rep.SnapshotWarnings = append(rep.SnapshotWarnings, w)
+				}
+			}
+		}
+		if postDirErr != nil && strings.TrimSpace(rep.BuildErr) == "" {
+			rep.BuildErr = postDirMsg
+		}
+	}
+	if err != nil {
+		if errors.Is(err, gotools.ErrDirIdentityDrifted) || postDirErr != nil {
+			e.invalidateLastTestsIfDrifted()
+		}
+		return rep, err
+	}
+	if postDirErr != nil {
+		e.invalidateLastTestsIfDrifted()
+		if rep == nil {
+			return nil, postDirErr
+		}
+		return rep, postDirErr
+	}
+	pinCopy := dirPin
 	e.toolsMu.Lock()
+	if cacheDriftErr := pinCopy.verify(); cacheDriftErr != nil {
+		e.toolsMu.Unlock()
+		e.invalidateLastTestsIfDrifted()
+		if rep != nil {
+			msg := fmt.Sprintf("测试执行期间目标物理目录已变更，结果已失效: %v", cacheDriftErr)
+			rep.SnapshotIncomplete = true
+			if !slices.Contains(rep.SnapshotWarnings, msg) {
+				rep.SnapshotWarnings = append(rep.SnapshotWarnings, msg)
+			}
+			if strings.TrimSpace(rep.BuildErr) == "" {
+				rep.BuildErr = msg
+			}
+		}
+		return rep, cacheDriftErr
+	}
 	e.lastTests = rep
+	e.lastTestsPin = &pinCopy
+	e.toolsMu.Unlock()
+	e.notifyChange()
+	return rep, nil
+}
+
+// RunTestsWithTempSnapshotPackages copies rootDir into a temporary snapshot,
+// overlays dirty buffers, and runs `go test -json` targeting the validated
+// package arguments (defaulting to []string{"./..."} when empty).
+func (e *Engine) RunTestsWithTempSnapshotPackages(ctx context.Context, rootDir string, pkgArgs []string, race bool) (*gotools.TestReport, error) {
+	pkgs, err := gotools.NormalizeTestPackageArgs(pkgArgs)
+	if err != nil {
+		return nil, err
+	}
+	return e.RunTestsWithTempSnapshot(ctx, rootDir, gotools.TestRequest{
+		Packages: pkgs,
+		Race:     race,
+	})
+}
+
+// RunTestsWithTempSnapshotCommand parses a configured `go test` command string
+// (preserving allowlisted flags and rejecting unsupported flags or shell syntax),
+// copies rootDir into a temporary snapshot with dirty-buffer overlays, and runs
+// `go test -json` inside the snapshot.
+func (e *Engine) RunTestsWithTempSnapshotCommand(ctx context.Context, rootDir string, cmd string, race bool) (*gotools.TestReport, error) {
+	flags, pkgs, cmdRace, err := gotools.ParseGoTestCommand(cmd)
+	if err != nil {
+		return nil, err
+	}
+	return e.RunTestsWithTempSnapshot(ctx, rootDir, gotools.TestRequest{
+		Packages:   pkgs,
+		ExtraFlags: flags,
+		Race:       race || cmdRace,
+	})
+}
+
+// LastTestReport returns the most recent test run report if its pinned physical
+// directory identity is still valid; if the underlying physical directory has
+// drifted, the stale cached report is cleared and nil is returned.
+func (e *Engine) LastTestReport() *gotools.TestReport {
+	e.toolsMu.RLock()
+	rep := e.lastTests
+	pin := e.lastTestsPin
+	rootPin := e.rootDirPin
+	e.toolsMu.RUnlock()
+	if rep == nil {
+		return nil
+	}
+	checkPin := pin
+	if checkPin == nil {
+		checkPin = rootPin
+	}
+	if checkPin != nil && checkPin.verify() != nil {
+		e.toolsMu.Lock()
+		if e.lastTests == rep && e.lastTestsPin == pin {
+			e.lastTests = nil
+			e.lastTestsPin = nil
+		}
+		e.toolsMu.Unlock()
+		return nil
+	}
+	return rep
+}
+
+// SetLastTestReport stores rep as the cached test report and notifies observers,
+// refusing to cache (and invalidating any existing cache) if the workspace
+// physical directory identity has drifted.
+func (e *Engine) SetLastTestReport(rep *gotools.TestReport) {
+	if rep == nil {
+		e.InvalidateLastTestReport()
+		return
+	}
+	e.toolsMu.RLock()
+	curRep := e.lastTests
+	curPin := e.lastTestsPin
+	rootPin := e.rootDirPin
+	e.toolsMu.RUnlock()
+
+	var pinToUse *engineDirIdentityPin
+	if curRep == rep && curPin != nil {
+		pinToUse = curPin
+	} else if curPin != nil && curPin.verify() != nil {
+		if rootPin != nil && rootPin.verify() != nil {
+			e.InvalidateLastTestReport()
+			return
+		}
+		pinToUse = rootPin
+	} else if rootPin != nil {
+		pinToUse = rootPin
+	}
+	if pinToUse != nil && pinToUse.verify() != nil {
+		e.InvalidateLastTestReport()
+		return
+	}
+	var pinCopy *engineDirIdentityPin
+	if pinToUse != nil {
+		p := *pinToUse
+		if !p.checkGitIdentity && hasEngineGitRepoMetadata(p.startCanonPath) {
+			if gitPin, gitErr := p.withGitIdentity("", "", false, "", false); gitErr == nil {
+				p = gitPin
+			}
+		}
+		pinCopy = &p
+	}
+	e.toolsMu.Lock()
+	if pinCopy != nil && pinCopy.verify() != nil {
+		e.lastTests = nil
+		e.lastTestsPin = nil
+		e.toolsMu.Unlock()
+		e.notifyChange()
+		return
+	}
+	e.lastTests = rep
+	e.lastTestsPin = pinCopy
 	e.toolsMu.Unlock()
 	e.notifyChange()
 }
 
-// RunProfile captures a CPU/Mem pprof report in the resolved workspace root and caches it for the GUI.
+// SetLastTestReportWithExecutionIdentity verifies id (including physical dir,
+// .git metadata, worktree instance, branch, and frozen detached HEAD OID)
+// before storing rep in the test cache. If id has already drifted, it clears
+// the cached report and returns false.
+func (e *Engine) SetLastTestReportWithExecutionIdentity(rep *gotools.TestReport, id gitidentity.GitExecutionIdentity) bool {
+	if rep == nil {
+		e.InvalidateLastTestReport()
+		return true
+	}
+	if !id.Active() {
+		e.InvalidateLastTestReport()
+		return false
+	}
+	pin := enginePinFromExecutionIdentity(id)
+	if pin.verify() != nil {
+		e.InvalidateLastTestReport()
+		return false
+	}
+	if !pin.checkGitIdentity && hasEngineGitRepoMetadata(pin.startCanonPath) {
+		gitPin, gitErr := pin.withGitIdentity("", "", false, "", false)
+		if gitErr != nil {
+			e.InvalidateLastTestReport()
+			return false
+		}
+		pin = gitPin
+	}
+	pinCopy := pin
+	e.toolsMu.Lock()
+	if pinCopy.verify() != nil {
+		e.lastTests = nil
+		e.lastTestsPin = nil
+		e.toolsMu.Unlock()
+		e.notifyChange()
+		return false
+	}
+	e.lastTests = rep
+	e.lastTestsPin = &pinCopy
+	e.toolsMu.Unlock()
+	e.notifyChange()
+	return true
+}
+
+// SetLastTestReportWithGitPin verifies both the pre-captured physical directory
+// identity and the Git directory/branch/detached/worktree-instance identity
+// before storing rep in the test cache. If the pin has already drifted, it
+// clears the cached report and returns false. Subsequent LastTestReport() calls
+// re-verify both physical directory and Git branch/worktree/detached-OID
+// identity and clear the cache on drift.
+func (e *Engine) SetLastTestReportWithGitPin(
+	rep *gotools.TestReport,
+	rawDir, canonDir string,
+	rawInfo, canonInfo os.FileInfo,
+	gitDir, expectedBranch string,
+	expectedDetached bool,
+	wtInstanceID string,
+) bool {
+	if rep == nil {
+		e.InvalidateLastTestReport()
+		return true
+	}
+	if canonInfo == nil || isEmptyEnginePath(canonDir) {
+		e.InvalidateLastTestReport()
+		return false
+	}
+	phys := gitidentity.BuildPhysicalFromInfo(rawDir, canonDir, rawInfo, canonInfo)
+	pin := enginePinFromExecutionIdentity(phys)
+	if pin.verify() != nil {
+		e.InvalidateLastTestReport()
+		return false
+	}
+	wantGit := !isEmptyEnginePath(gitDir) || strings.TrimSpace(expectedBranch) != "" || expectedDetached || strings.TrimSpace(wtInstanceID) != ""
+	if wantGit {
+		gitPin, gitErr := pin.withGitIdentity(gitDir, expectedBranch, expectedDetached, wtInstanceID, false)
+		if gitErr != nil {
+			e.InvalidateLastTestReport()
+			return false
+		}
+		pin = gitPin
+	} else if hasEngineGitRepoMetadata(pin.startCanonPath) {
+		gitPin, gitErr := pin.withGitIdentity("", "", false, "", false)
+		if gitErr != nil {
+			e.InvalidateLastTestReport()
+			return false
+		}
+		pin = gitPin
+	}
+	return e.SetLastTestReportWithExecutionIdentity(rep, pin.normalizedExecID())
+}
+
+// SetLastTestReportWithPin verifies the pre-captured physical directory pin
+// (and automatically pins Git branch/HEAD identity when canonDir is a Git repo)
+// before storing rep in the test cache. If the pin has already drifted, it
+// clears the cached report and returns false.
+func (e *Engine) SetLastTestReportWithPin(rep *gotools.TestReport, rawDir, canonDir string, rawInfo, canonInfo os.FileInfo) bool {
+	return e.SetLastTestReportWithGitPin(rep, rawDir, canonDir, rawInfo, canonInfo, "", "", false, "")
+}
+
+// SetLastTestsWithPin is an alias for SetLastTestReportWithPin.
+func (e *Engine) SetLastTestsWithPin(rep *gotools.TestReport, rawDir, canonDir string, rawInfo, canonInfo os.FileInfo) bool {
+	return e.SetLastTestReportWithPin(rep, rawDir, canonDir, rawInfo, canonInfo)
+}
+
+// InvalidateLastTestReport clears the cached test report and notifies observers.
+func (e *Engine) InvalidateLastTestReport() {
+	e.toolsMu.Lock()
+	changed := e.lastTests != nil || e.lastTestsPin != nil
+	e.lastTests = nil
+	e.lastTestsPin = nil
+	e.toolsMu.Unlock()
+	if changed {
+		e.notifyChange()
+	}
+}
+
+// InvalidateLastTests is an alias for InvalidateLastTestReport.
+func (e *Engine) InvalidateLastTests() {
+	e.InvalidateLastTestReport()
+}
+
+// RunProfile captures a CPU/Mem pprof report in the resolved workspace root
+// with physical directory & Git identity pinning, kernel event watching, and
+// process-group cleanup, caching the report only if the pin remains valid.
 func (e *Engine) RunProfile(ctx context.Context, req gotools.ProfileRequest) (*gotools.ProfileReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	target, localPkg, err := e.ResolveRootAndPackage(req.Root, req.Package)
 	if err != nil {
 		return nil, err
 	}
 	req.Root = ""
 	req.Package = localPkg
-	if !req.ModReadonly && e.usesModReadonlyInDir(target.Dir) {
+
+	normDir, resolvedDir, hasResolved := e.normalizeTargetDir(target.Dir)
+	execDir := normDir
+	if hasResolved && resolvedDir != "" {
+		execDir = resolvedDir
+	}
+
+	var dirPin engineDirIdentityPin
+	if ctxPin, hasPin := testDirPinFromContext(ctx); hasPin {
+		if err := ctxPin.verifyTarget(target.Dir, execDir); err != nil {
+			e.invalidateLastProfileIfDrifted()
+			return nil, fmt.Errorf("verify profile root %q: %w", target.Dir, err)
+		}
+		dirPin = ctxPin
+		if isEmptyEnginePath(dirPin.rawDir) && !isEmptyEnginePath(target.Dir) {
+			if reqInfo, statErr := os.Stat(target.Dir); statErr == nil && reqInfo.IsDir() && os.SameFile(dirPin.startCanonInfo, reqInfo) {
+				dirPin.rawDir = target.Dir
+				dirPin.startRawInfo = reqInfo
+			}
+		}
+		if !dirPin.checkGitIdentity && hasEngineGitRepoMetadata(dirPin.startCanonPath) {
+			if gitPin, gitErr := dirPin.withGitIdentity("", "", false, "", false); gitErr == nil {
+				dirPin = gitPin
+			}
+		}
+	} else {
+		var pinErr error
+		dirPin, pinErr = captureEngineExecutionPin(target.Dir, execDir)
+		if pinErr != nil {
+			return nil, fmt.Errorf("verify profile root %q: %w", target.Dir, pinErr)
+		}
+	}
+	if preErr := dirPin.verify(); preErr != nil {
+		e.invalidateLastProfileIfDrifted()
+		return nil, preErr
+	}
+	if !req.ModReadonly && e.usesModReadonlyInDir(execDir) {
 		req.ModReadonly = true
 	}
-	rep, err := gotools.RunProfile(ctx, target.Dir, req)
+
+	runCtx := gotools.WithTestDirIdentityGuard(ctx, dirPin.verify)
+	runCtx = dirPin.attachWatchTargets(runCtx)
+	rep, err := gotools.RunProfile(runCtx, execDir, req)
+	postDirErr := dirPin.verify()
 	if err != nil {
+		if errors.Is(err, gotools.ErrDirIdentityDrifted) || postDirErr != nil {
+			e.invalidateLastProfileIfDrifted()
+			if postDirErr != nil && !errors.Is(err, gotools.ErrDirIdentityDrifted) {
+				return nil, fmt.Errorf("%w: %v", postDirErr, err)
+			}
+		}
 		return nil, err
 	}
+	if postDirErr != nil {
+		e.invalidateLastProfileIfDrifted()
+		if rep != nil && rep.ProfilePath != "" && strings.TrimSpace(req.URL) == "" {
+			_ = os.Remove(rep.ProfilePath)
+		}
+		return nil, postDirErr
+	}
+
+	pinCopy := dirPin
 	e.toolsMu.Lock()
+	if cacheDriftErr := pinCopy.verify(); cacheDriftErr != nil {
+		e.toolsMu.Unlock()
+		e.invalidateLastProfileIfDrifted()
+		if rep != nil && rep.ProfilePath != "" && strings.TrimSpace(req.URL) == "" {
+			_ = os.Remove(rep.ProfilePath)
+		}
+		return nil, cacheDriftErr
+	}
 	e.lastProfile = rep
-	e.appendProfileHistoryLocked(rep)
+	e.lastProfilePin = &pinCopy
+	e.appendProfileHistoryWithPinLocked(rep, &pinCopy)
 	e.toolsMu.Unlock()
 	e.notifyChange()
 	return rep, nil
 }
 
-// LastProfileReport returns the most recent pprof hotspot report.
+func profileReportFileValid(rep *gotools.ProfileReport) bool {
+	if rep == nil {
+		return false
+	}
+	p := rep.ProfilePath
+	if p == "" {
+		return true
+	}
+	if strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") {
+		return true
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir() && st.Size() > 0
+}
+
+// LastProfileReport returns the most recent pprof hotspot report if its pinned
+// physical directory, Git identity, and backing snapshot file are still valid;
+// on drift or missing snapshot file, the stale cached report is cleared and nil
+// is returned.
 func (e *Engine) LastProfileReport() *gotools.ProfileReport {
 	e.toolsMu.RLock()
-	defer e.toolsMu.RUnlock()
-	return e.lastProfile
+	rep := e.lastProfile
+	pin := e.lastProfilePin
+	rootPin := e.rootDirPin
+	e.toolsMu.RUnlock()
+	if rep == nil {
+		return nil
+	}
+	checkPin := pin
+	if checkPin == nil {
+		checkPin = rootPin
+	}
+	if (checkPin != nil && checkPin.verify() != nil) || !profileReportFileValid(rep) {
+		e.toolsMu.Lock()
+		if e.lastProfile == rep && e.lastProfilePin == pin {
+			e.lastProfile = nil
+			e.lastProfilePin = nil
+		}
+		e.toolsMu.Unlock()
+		return nil
+	}
+	return rep
 }
 
 // --- Helpers ---
@@ -5745,10 +8667,10 @@ const (
 )
 
 func readLinePreview(absPath string, zeroLine int) string {
-	if zeroLine < 0 || strings.TrimSpace(absPath) == "" {
+	if zeroLine < 0 || isEmptyEnginePath(absPath) {
 		return ""
 	}
-	lines, _ := readClosedFileLinesUpTo(filepath.Clean(absPath), zeroLine+1)
+	lines, _ := readClosedFileLinesUpTo(safeCleanEnginePath(absPath), zeroLine+1)
 	if zeroLine >= len(lines) {
 		return ""
 	}
@@ -5764,15 +8686,13 @@ func (e *Engine) readLinePreviewCached(cache map[string][]string, absPath string
 }
 
 func (e *Engine) readRawLineCached(cache map[string][]string, absPath string, zeroLine int) (string, bool) {
-	if zeroLine < 0 || strings.TrimSpace(absPath) == "" {
+	if zeroLine < 0 || isEmptyEnginePath(absPath) {
 		return "", false
 	}
-	clean := filepath.Clean(absPath)
+	clean := safeCleanEnginePath(absPath)
 
 	// Open documents: read ONLY the single target line from the rope snapshot.
-	e.mu.RLock()
-	doc, isOpen := e.docs[clean]
-	e.mu.RUnlock()
+	doc, isOpen := e.verifyCachedDocForPath(clean)
 	if isOpen && doc != nil && doc.Buffer != nil {
 		if doc.Meta().BinaryFile {
 			return "", false

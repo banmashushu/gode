@@ -4,15 +4,42 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
+
+	"gode/internal/engine"
 )
 
 // Run read-only repository inspection on the request goroutine without
 // holding the broker lock. A cancellation or revocation can still win.
 func (b *ApprovalBroker) prepareCommand(w *approvalWaiter) (bool, error) {
 	req := w.req
-	grant := verifiedCommandGrant(w.ctx, req)
-	if grant != nil && b.grantAllowed != nil && !b.grantAllowed(req) {
-		grant = nil
+	b.mu.Lock()
+	verifyRootFn := b.verifyRootIdentity
+	wantTargetRoots := slices.Clone(w.targetRoots)
+	b.mu.Unlock()
+	var curSnap AuthoritySnapshot
+	var hasSnap bool
+	var curAuthKey string
+	if w.hasAuthSnap || w.authKey != "" {
+		curSnap, hasSnap, curAuthKey = b.currentAuthority(req.SessionID)
+	}
+	planOK := true
+	if req.ValidatePlan != nil {
+		planOK = req.ValidatePlan(w.ctx)
+	}
+	targetsOK := true
+	if len(wantTargetRoots) > 0 && !verifyRootIdentities(verifyRootFn, wantTargetRoots) {
+		targetsOK = false
+	}
+	if targetsOK && req.VerifyTargets != nil && !req.VerifyTargets(w.ctx) {
+		targetsOK = false
+	}
+	var grant *CommandGrant
+	if planOK && targetsOK {
+		grant = verifiedCommandGrant(w.ctx, req)
+		if grant != nil && b.grantAllowed != nil && !b.grantAllowed(req) {
+			grant = nil
+		}
 	}
 	b.mu.Lock()
 	q := b.pendingBySess[req.SessionID]
@@ -26,11 +53,20 @@ func (b *ApprovalBroker) prepareCommand(w *approvalWaiter) (bool, error) {
 		b.notify()
 		return false, err
 	}
-	if grant != nil && b.matchLocked(req.SessionID, *grant) {
+	routeValid := w.epoch == b.sessionEpoch[req.SessionID] &&
+		(!w.hasAuthSnap || !hasSnap || w.authSnap.RouteEqual(curSnap)) &&
+		(w.hasAuthSnap || curAuthKey == "" || w.authKey == "" || curAuthKey == w.authKey)
+	scopeValid := w.scopeEpoch == b.scopeEpoch[req.SessionID] &&
+		(!w.hasAuthSnap || !hasSnap || w.authSnap.ScopeEqual(curSnap))
+	grantValid := routeValid && scopeValid && planOK && targetsOK
+	if grantValid && grant != nil && b.matchLocked(req.SessionID, *grant, wantTargetRoots) {
 		b.removeLocked(req.SessionID, q, 0)
 		b.mu.Unlock()
 		b.notify()
 		return true, nil
+	}
+	if !grantValid {
+		grant = nil
 	}
 	w.req.Grant = grant
 	w.prepare = nil
@@ -38,17 +74,35 @@ func (b *ApprovalBroker) prepareCommand(w *approvalWaiter) (bool, error) {
 	return false, nil
 }
 
-func (b *ApprovalBroker) matchLocked(session string, g CommandGrant) bool {
-	return slices.ContainsFunc(b.grants[session], func(current CommandGrant) bool { return current.same(g) })
+func (b *ApprovalBroker) matchLocked(session string, g CommandGrant, targetRoots []engine.RootIdentity) bool {
+	return slices.ContainsFunc(b.grants[session], func(current CommandGrant) bool {
+		if !current.same(g) {
+			return false
+		}
+		if b.grantTargetRoots == nil {
+			return len(targetRoots) == 0
+		}
+		savedRoots := b.grantTargetRoots[session][current.ID]
+		return rootIdentitiesMatch(savedRoots, targetRoots)
+	})
 }
 
-func (b *ApprovalBroker) rememberLocked(session string, g CommandGrant) {
-	if b.matchLocked(session, g) {
+func (b *ApprovalBroker) rememberLocked(session string, g CommandGrant, targetRoots []engine.RootIdentity) {
+	if b.matchLocked(session, g, targetRoots) {
 		return
 	}
 	b.seq++
 	g.ID = fmt.Sprintf("grant-%d", b.seq)
 	b.grants[session] = append(b.grants[session], g)
+	if len(targetRoots) > 0 {
+		if b.grantTargetRoots == nil {
+			b.grantTargetRoots = make(map[string]map[string][]engine.RootIdentity)
+		}
+		if b.grantTargetRoots[session] == nil {
+			b.grantTargetRoots[session] = make(map[string][]engine.RootIdentity)
+		}
+		b.grantTargetRoots[session][g.ID] = slices.Clone(targetRoots)
+	}
 }
 
 // RememberCommand handles only the displayed request. Revalidate the branch,
@@ -70,32 +124,168 @@ func (b *ApprovalBroker) confirmCommand(session, id string, dec ApprovalDecision
 		b.mu.Unlock()
 		return false
 	}
-	w, epoch := q[0], b.grantEpoch[session]
+	w, epoch, sessEpoch := q[0], b.grantEpoch[session], b.sessionEpoch[session]
+	if w.epoch != sessEpoch {
+		b.removeLocked(session, q, 0)
+		select {
+		case w.ch <- DecisionDeny:
+		default:
+		}
+		b.mu.Unlock()
+		b.notify()
+		return false
+	}
+	if dec == DecisionAllowSession && w.scopeEpoch != b.scopeEpoch[session] {
+		b.removeLocked(session, q, 0)
+		b.clearReusableGrantsLocked(session)
+		select {
+		case w.ch <- DecisionDeny:
+		default:
+		}
+		b.mu.Unlock()
+		b.notify()
+		return false
+	}
 	req := w.req.clone()
+	wantScopeEpoch := w.scopeEpoch
+	wantAuthSnap := w.authSnap
+	wantHasSnap := w.hasAuthSnap
+	wantAuthKey := w.authKey
+	wantTargetRoots := slices.Clone(w.targetRoots)
+	validatePlan := w.req.ValidatePlan
+	verifyTargets := w.req.VerifyTargets
+	verifyRootFn := b.verifyRootIdentity
 	b.mu.Unlock()
 	if includePair && !req.Grant.IsGitWrite() {
 		return false
 	}
-	fresh := verifiedCommandGrant(w.ctx, req)
-	if fresh != nil && b.grantAllowed != nil && !b.grantAllowed(req) {
-		fresh = nil
+	var curSnap AuthoritySnapshot
+	var hasSnap bool
+	var curAuthKey string
+	if wantHasSnap || wantAuthKey != "" {
+		curSnap, hasSnap, curAuthKey = b.currentAuthority(session)
+	}
+	planOK := true
+	if validatePlan != nil {
+		planOK = validatePlan(w.ctx)
+	}
+	targetsOK := true
+	if len(wantTargetRoots) > 0 && !verifyRootIdentities(verifyRootFn, wantTargetRoots) {
+		targetsOK = false
+	}
+	if targetsOK && verifyTargets != nil && !verifyTargets(w.ctx) {
+		targetsOK = false
+	}
+	var fresh *CommandGrant
+	if planOK && targetsOK {
+		fresh = verifiedCommandGrant(w.ctx, req)
+		if fresh != nil && b.grantAllowed != nil && !b.grantAllowed(req) {
+			fresh = nil
+		}
 	}
 	b.mu.Lock()
 	q = b.pendingBySess[session]
-	if len(q) == 0 || q[0] != w || w.req.ID != id || w.ctx.Err() != nil || epoch != b.grantEpoch[session] {
+	if len(q) == 0 || q[0] != w || w.req.ID != id || w.ctx.Err() != nil {
 		b.mu.Unlock()
 		return false
+	}
+	routeDrifted := sessEpoch != b.sessionEpoch[session] ||
+		w.epoch != b.sessionEpoch[session] ||
+		(wantHasSnap && hasSnap && !wantAuthSnap.RouteEqual(curSnap)) ||
+		(!wantHasSnap && curAuthKey != "" && wantAuthKey != "" && curAuthKey != wantAuthKey)
+	if routeDrifted {
+		b.removeLocked(session, q, 0)
+		b.clearReusableGrantsLocked(session)
+		if b.grantEpoch == nil {
+			b.grantEpoch = make(map[string]uint64)
+		}
+		b.grantEpoch[session]++
+		if b.scopeEpoch == nil {
+			b.scopeEpoch = make(map[string]uint64)
+		}
+		b.scopeEpoch[session]++
+		if b.sessionEpoch == nil {
+			b.sessionEpoch = make(map[string]uint64)
+		}
+		b.sessionEpoch[session]++
+		select {
+		case w.ch <- DecisionDeny:
+		default:
+		}
+		b.mu.Unlock()
+		b.notify()
+		return false
+	}
+	scopeDrifted := w.scopeEpoch != b.scopeEpoch[session] ||
+		wantScopeEpoch != b.scopeEpoch[session] ||
+		(wantHasSnap && hasSnap && !wantAuthSnap.ScopeEqual(curSnap))
+	if dec == DecisionAllowSession && scopeDrifted {
+		b.removeLocked(session, q, 0)
+		b.clearReusableGrantsLocked(session)
+		if b.grantEpoch == nil {
+			b.grantEpoch = make(map[string]uint64)
+		}
+		b.grantEpoch[session]++
+		if b.scopeEpoch == nil {
+			b.scopeEpoch = make(map[string]uint64)
+		}
+		if b.scopeEpoch[session] == wantScopeEpoch {
+			b.scopeEpoch[session]++
+		}
+		select {
+		case w.ch <- DecisionDeny:
+		default:
+		}
+		b.mu.Unlock()
+		b.notify()
+		return false
+	}
+	if !planOK || !targetsOK {
+		b.removeLocked(session, q, 0)
+		if !targetsOK {
+			b.clearReusableGrantsLocked(session)
+			if b.grantEpoch == nil {
+				b.grantEpoch = make(map[string]uint64)
+			}
+			b.grantEpoch[session]++
+		}
+		select {
+		case w.ch <- DecisionDeny:
+		default:
+		}
+		b.mu.Unlock()
+		b.notify()
+		return false
+	}
+	if epoch != b.grantEpoch[session] {
+		b.mu.Unlock()
+		return false
+	}
+	if scopeDrifted {
+		b.clearReusableGrantsLocked(session)
+		if b.grantEpoch == nil {
+			b.grantEpoch = make(map[string]uint64)
+		}
+		b.grantEpoch[session]++
+		if b.scopeEpoch == nil {
+			b.scopeEpoch = make(map[string]uint64)
+		}
+		if b.scopeEpoch[session] == wantScopeEpoch {
+			b.scopeEpoch[session]++
+		}
 	}
 	if fresh == nil || !fresh.same(*req.Grant) {
 		b.seq++
 		w.req.ID = fmt.Sprintf("appr-%d", b.seq)
 		w.req.Grant = fresh
+		w.req.Snoozed = false
+		w.req.SnoozedUntil = time.Time{}
 		b.mu.Unlock()
 		b.notify()
 		return false
 	}
 	if dec == DecisionAllowSession {
-		b.rememberLocked(session, *fresh)
+		b.rememberLocked(session, *fresh, wantTargetRoots)
 	}
 	if dec == DecisionAllowSession && includePair {
 		other := *fresh
@@ -104,7 +294,7 @@ func (b *ApprovalBroker) confirmCommand(session, id string, dec ApprovalDecision
 		} else {
 			other.Kind = GrantGitAdd
 		}
-		b.rememberLocked(session, other)
+		b.rememberLocked(session, other, wantTargetRoots)
 	}
 	b.removeLocked(session, q, 0)
 	w.ch <- DecisionAllowOnce
@@ -158,6 +348,9 @@ func (b *ApprovalBroker) RevokeCommandGrant(session, id string) bool {
 		return false
 	}
 	b.grants[session] = slices.Delete(rules, i, i+1)
+	if b.grantTargetRoots != nil && b.grantTargetRoots[session] != nil {
+		delete(b.grantTargetRoots[session], id)
+	}
 	b.grantEpoch[session]++
 	b.mu.Unlock()
 	b.notify()
@@ -171,6 +364,7 @@ func (b *ApprovalBroker) RevokeCommandGrants(session string) {
 	b.mu.Lock()
 	had := len(b.grants[session]) > 0
 	delete(b.grants, session)
+	delete(b.grantTargetRoots, session)
 	b.grantEpoch[session]++
 	b.mu.Unlock()
 	if had {
@@ -178,8 +372,9 @@ func (b *ApprovalBroker) RevokeCommandGrants(session string) {
 	}
 }
 
-// A command from a previous provider or a detached root must never inherit
-// permissions just because its display name or directory alias was reused.
+// A command from a previous provider, a detached root, or a root attached
+// after the active turn was admitted must never inherit permissions just
+// because its display name or directory alias was reused.
 func (m *Manager) commandGrantAllowed(p PendingApproval) bool {
 	m.mu.RLock()
 	rt := m.sessions[p.SessionID]
@@ -188,6 +383,37 @@ func (m *Manager) commandGrantAllowed(p PendingApproval) bool {
 	m.mu.RUnlock()
 	if !valid || m.eng == nil || p.Command == nil {
 		return false
+	}
+	activeScope, hasActiveScope := m.ActiveTurnScopeBinding(p.SessionID)
+	if hasActiveScope && activeScope.Captured {
+		if activeScope.EngineRef != nil && activeScope.EngineRef != m.eng {
+			return false
+		}
+		for _, tr := range p.TargetRoots {
+			if err := activeScope.AuthorizeVisibleTarget(tr); err != nil {
+				return false
+			}
+			if err := m.eng.VerifyRootIdentity(tr); err != nil {
+				return false
+			}
+		}
+		var targetMounted, launchMounted bool
+		for _, root := range activeScope.VisibleRoots() {
+			if err := m.eng.VerifyRootIdentity(root); err != nil {
+				continue
+			}
+			dir := realCommandPath(root.RawDir)
+			if dir == "" {
+				dir = realCommandPath(root.CanonDir)
+			}
+			if root.RootID == p.Command.Project && dir == p.Command.workspaceRoot {
+				targetMounted = true
+			}
+			if localTo(dir, p.Command.launchPath) {
+				launchMounted = true
+			}
+		}
+		return targetMounted && launchMounted
 	}
 	var targetMounted, launchMounted bool
 	for _, root := range m.eng.WorkspaceRoots() {

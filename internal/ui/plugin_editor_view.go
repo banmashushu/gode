@@ -221,6 +221,15 @@ func (a *App) fileEditorToolbar(c *ui.Context, p theme.Palette, t *editorTab, pa
 			if ready && e.session.Renderer() == "webview" && m.Item(a.tr("重新加载离线页面", "Reload Offline Page")).Disabled(e.busy || e.views[pane].pageDraft()).Chosen() {
 				e.views[pane].closeWebPage()
 			}
+			if target, ok := alternateRendererKind(e.session); ready && ok {
+				switchLabel := a.tr("切换为原生渲染", "Switch to Native Renderer")
+				if target == "webview" {
+					switchLabel = a.tr("切换为 WebView 渲染", "Switch to WebView Renderer")
+				}
+				if m.Item(switchLabel).Disabled(e.modified() || e.busy).Chosen() {
+					a.switchFileEditorRenderer(t, target)
+				}
+			}
 			if m.Item(a.tr("使用内置编辑器", "Use Built-in Editor")).Disabled(e.modified() || e.busy).Chosen() {
 				a.chooseFileEditor(t.doc.AbsPath, "builtin", false, "")
 			}
@@ -270,6 +279,14 @@ func (a *App) fileEditorToolbar(c *ui.Context, p theme.Palette, t *editorTab, pa
 		}
 		ui.Box(c).Grow(1)
 		if ready {
+			disabled := e.busy || e.modified()
+			disabledTip := ""
+			if e.modified() {
+				disabledTip = a.tr("请先保存或放弃修改后再切换渲染模式", "Save or discard changes before switching renderer")
+			}
+			a.surfaceRendererSwitchBtn(c, p, e.session, disabled, disabledTip, func(kind string) {
+				a.switchFileEditorRenderer(t, kind)
+			})
 			a.surfaceTitleActions(c, e, pane, "editor.title")
 		}
 		if e.reloading {
@@ -435,4 +452,18 @@ func (a *App) confirmEditorDiscard(t *editorTab, done func()) {
 			})
 		}
 	}()
+}
+
+func (a *App) switchFileEditorRenderer(t *editorTab, kind string) {
+	if t == nil || t.surface == nil {
+		return
+	}
+	e := t.surface
+	if e.busy || e.modified() {
+		a.fileEditorNotice(t, fmt.Errorf("%s", a.tr("请先保存或放弃修改后再切换渲染模式。", "Save or discard changes before switching renderer.")))
+		return
+	}
+	qid := e.plugin.QualifiedID()
+	a.setProviderRendererOverride(qid, kind)
+	a.chooseFileEditor(t.doc.AbsPath, qid, e.readOnly, "")
 }

@@ -38,7 +38,7 @@ func (e *Engine) PrepareRenameAtOffset(ctx context.Context, doc *Document, offse
 			return "", err
 		}
 	}
-	if !e.isCurrentDoc(doc) {
+	if err := e.verifyLiveDocument(doc); err != nil {
 		return "", context.Canceled
 	}
 	syncState := e.docLSPSyncState(doc)
@@ -103,7 +103,7 @@ func (e *Engine) RenameAtOffset(ctx context.Context, doc *Document, offset int, 
 			return nil, err
 		}
 	}
-	if !e.isCurrentDoc(doc) {
+	if err := e.verifyLiveDocument(doc); err != nil {
 		return nil, context.Canceled
 	}
 	syncState := e.docLSPSyncState(doc)
@@ -157,7 +157,7 @@ func (e *Engine) CodeActionsForRange(ctx context.Context, doc *Document, startOf
 			return nil, err
 		}
 	}
-	if !e.isCurrentDoc(doc) {
+	if err := e.verifyLiveDocument(doc); err != nil {
 		return nil, context.Canceled
 	}
 	syncState := e.docLSPSyncState(doc)
@@ -291,11 +291,17 @@ func (e *Engine) OrganizeImports(ctx context.Context, doc *Document) (bool, erro
 	if doc == nil {
 		return false, nil
 	}
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return false, err
+	}
 	release, err := e.reserveSourceWrite(doc.AbsPath)
 	if err != nil {
 		return false, err
 	}
 	defer release()
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return false, err
+	}
 	client := e.getLSPForDoc(doc)
 	if client == nil {
 		return false, nil
@@ -332,11 +338,10 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 	if len(fileEdits) == 0 {
 		return nil, nil
 	}
-	// Check all destinations before a multi-file edit changes any buffers or files.
+	// Check all destinations and freeze every target's DocumentOrigin BEFORE
+	// modifying any open buffer or disk file.
 	checkTargetSync := func(absPath string) error {
-		e.mu.RLock()
-		targetDoc := e.docs[absPath]
-		e.mu.RUnlock()
+		targetDoc, _ := e.verifyCachedDocForPath(absPath)
 		if targetDoc != nil && e.docLSPSyncState(targetDoc) == lspSyncUnsyncedLarge {
 			if targetDoc.Meta().BinaryFile {
 				return fmt.Errorf("refusing workspace edit: binary file %s cannot be edited by LSP", targetDoc.GetRelPath())
@@ -349,8 +354,21 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		}
 		return nil
 	}
-	paths := make([]string, 0, len(fileEdits))
+	type editTarget struct {
+		uri     string
+		absPath string
+		origin  DocumentOrigin
+		edits   []lsp.TextEdit
+	}
+	uris := make([]string, 0, len(fileEdits))
 	for uri := range fileEdits {
+		uris = append(uris, uri)
+	}
+	sort.Strings(uris)
+
+	targets := make([]editTarget, 0, len(uris))
+	paths := make([]string, 0, len(uris))
+	for _, uri := range uris {
 		absPath := filepath.Clean(lsp.URIToPath(uri))
 		if err := e.CheckWorkspaceFileWrite(absPath); err != nil {
 			return nil, fmt.Errorf("refusing workspace edit (%s): %w", uri, err)
@@ -358,6 +376,24 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		if err := checkTargetSync(absPath); err != nil {
 			return nil, err
 		}
+		origin, oErr := e.captureDocumentOrigin(absPath)
+		if oErr != nil {
+			return nil, fmt.Errorf("refusing workspace edit (%s): %w", uri, oErr)
+		}
+		if err := e.verifyDocumentOrigin(origin, absPath); err != nil {
+			return nil, fmt.Errorf("refusing workspace edit (%s): %w", uri, err)
+		}
+		if origin.HasRoot && !origin.hasLinkRoot {
+			if err := e.VerifyOpenDocumentRoot(absPath, origin.Root); err != nil {
+				return nil, fmt.Errorf("refusing workspace edit (%s): %w", uri, err)
+			}
+		}
+		targets = append(targets, editTarget{
+			uri:     uri,
+			absPath: absPath,
+			origin:  origin,
+			edits:   fileEdits[uri],
+		})
 		paths = append(paths, absPath)
 	}
 	release, err := e.reserveSourceWrite(paths...)
@@ -365,9 +401,12 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		return nil, err
 	}
 	defer release()
-	for _, absPath := range paths {
-		if err := checkTargetSync(absPath); err != nil {
+	for _, t := range targets {
+		if err := checkTargetSync(t.absPath); err != nil {
 			return nil, err
+		}
+		if err := e.verifyDocumentOrigin(t.origin, t.absPath); err != nil {
+			return nil, fmt.Errorf("refusing workspace edit (%s): %w", t.uri, err)
 		}
 	}
 	cp, err := e.reserveCheckpointPaths(ctx, paths...)
@@ -375,18 +414,30 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		return nil, err
 	}
 	var touched []string
-	for uri, edits := range fileEdits {
-		absPath := filepath.Clean(lsp.URIToPath(uri))
+	for _, t := range targets {
+		absPath := t.absPath
+		if err := e.verifyDocumentOrigin(t.origin, absPath); err != nil {
+			return touched, fmt.Errorf("refusing workspace edit (%s): %w", t.uri, err)
+		}
+		if err := e.CheckWorkspaceFileWrite(absPath); err != nil {
+			return touched, fmt.Errorf("refusing workspace edit (%s): %w", t.uri, err)
+		}
 		if cp != nil {
 			e.captureSnapshot(cp, absPath)
 		}
-		e.mu.RLock()
-		doc, isOpen := e.docs[absPath]
-		e.mu.RUnlock()
+		doc, isOpen := e.verifyCachedDocForPath(absPath)
 
 		if isOpen {
+			if t.origin.HasRoot && !t.origin.hasLinkRoot {
+				if err := e.VerifyOpenDocumentRoot(absPath, t.origin.Root); err != nil {
+					return touched, fmt.Errorf("refusing workspace edit (%s): %w", t.uri, err)
+				}
+			}
+			if err := e.verifyLiveDocument(doc); err != nil {
+				return touched, fmt.Errorf("refusing workspace edit (%s): %w", t.uri, err)
+			}
 			before := doc.Buffer.Version()
-			applyLSPEditsToBuffer(doc.Buffer, edits)
+			applyLSPEditsToBuffer(doc.Buffer, t.edits)
 			if cp != nil && doc.Buffer.Version() != before {
 				e.markTurnEdit(absPath, cp)
 			}
@@ -395,16 +446,37 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 			continue
 		}
 
-		// Closed file: apply edits in-memory on a temporary buffer and write back to disk.
+		// Closed file: apply edits in-memory on a temporary buffer and write back
+		// through a verified workspace root handle under fsMutMu.
 		data, err := os.ReadFile(absPath)
 		if err != nil {
 			return touched, fmt.Errorf("read %s: %w", absPath, err)
 		}
 		tmpBuf := editor.NewBuffer(string(data))
-		applyLSPEditsToBuffer(tmpBuf, edits)
+		applyLSPEditsToBuffer(tmpBuf, t.edits)
 		updated := []byte(tmpBuf.String())
-		if err := os.WriteFile(absPath, updated, 0o644); err != nil {
-			return touched, fmt.Errorf("write %s: %w", absPath, err)
+
+		unlockMut, err := e.lockFSMutation(ctx)
+		if err != nil {
+			return touched, err
+		}
+		if err := e.verifyDocumentOrigin(t.origin, absPath); err != nil {
+			unlockMut()
+			return touched, fmt.Errorf("refusing workspace edit (%s): %w", t.uri, err)
+		}
+		if err := e.CheckWorkspaceFileWrite(absPath); err != nil {
+			unlockMut()
+			return touched, fmt.Errorf("refusing workspace edit (%s): %w", t.uri, err)
+		}
+		var writeErr error
+		if t.origin.HasRoot && !t.origin.externalSymlinkTarget {
+			writeErr = writeFileInVerifiedRoot(t.origin.Root, absPath, updated)
+		} else {
+			writeErr = os.WriteFile(absPath, updated, 0o644)
+		}
+		unlockMut()
+		if writeErr != nil {
+			return touched, fmt.Errorf("write %s: %w", absPath, writeErr)
 		}
 		e.recordCheckpointSave(cp, absPath, updated)
 		if cp != nil && !bytes.Equal(data, updated) {
@@ -513,11 +585,17 @@ func (e *Engine) ApplyCompletionAutoImport(ctx context.Context, doc *Document, l
 	if doc == nil || label == "" {
 		return false, nil
 	}
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return false, err
+	}
 	release, err := e.reserveSourceWrite(doc.AbsPath)
 	if err != nil {
 		return false, err
 	}
 	defer release()
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return false, err
+	}
 	e.mu.RLock()
 	cached := e.compCache[doc.AbsPath]
 	var matched *lsp.CompletionItem
@@ -552,6 +630,9 @@ func (e *Engine) ApplyCompletionAutoImport(ctx context.Context, doc *Document, l
 	}
 	if len(edits) == 0 {
 		return false, nil
+	}
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return false, err
 	}
 	applyLSPEditsToBuffer(doc.Buffer, edits)
 	e.syncDocToLSP(doc)
@@ -642,7 +723,7 @@ func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offs
 			return nil, err
 		}
 	}
-	if !e.isCurrentDoc(doc) {
+	if err := e.verifyLiveDocument(doc); err != nil {
 		return nil, context.Canceled
 	}
 	pos := offsetToLSPPosSnapshot(doc.Buffer.Snapshot(), offset)

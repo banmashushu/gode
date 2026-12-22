@@ -15,9 +15,8 @@ func (a *App) startScheduleConversation(c *ui.Context) {
 	a.ai.popover = ""
 	prefix := a.tr("请帮我在 Gode 创建定时任务：", "Help me create a scheduled task in Gode: ")
 	if !strings.HasPrefix(a.ai.input, prefix) {
-		a.ai.input = prefix + a.ai.input
+		a.prependComposerTextProgrammatic(prefix, ComposerEditProgram)
 	}
-	a.ai.lastObservedInput = a.ai.input
 	a.ai.composer.Focus(c)
 }
 

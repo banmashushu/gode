@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -502,7 +503,13 @@ func (b *ACPBackend) ReloadMCP(ctx context.Context, sessionID string) (string, e
 	var promptResult struct {
 		StopReason string `json:"stopReason"`
 	}
-	cancelAcked, callErr := proc.client.callWithCancel(callCtx, "session/prompt", map[string]any{
+	reloadGate := func() error {
+		if b.SessionProcID(sessionID) != proc.procID || proc.client.isClosed() {
+			return errors.New("当前 Codex ACP 会话进程已变更")
+		}
+		return nil
+	}
+	cancelAcked, callErr := proc.client.callWithCancelAndGate(callCtx, "session/prompt", map[string]any{
 		"sessionId": proc.acpSessionID,
 		"prompt": []map[string]any{
 			{
@@ -516,7 +523,7 @@ func (b *ACPBackend) ReloadMCP(ctx context.Context, sessionID string) (string, e
 		return proc.client.notifyCtx(cancelWriteCtx, "session/cancel", map[string]any{
 			"sessionId": proc.acpSessionID,
 		})
-	}, acpReloadCancelGrace)
+	}, acpReloadCancelGrace, reloadGate)
 	if callErr != nil {
 		if callCtx.Err() != nil {
 			if !cancelAcked || proc.client.isClosed() {
@@ -671,11 +678,37 @@ func (b *ACPBackend) Close() {
 // RunTurn executes one streaming ACP turn over JSON-RPC 2.0 stdio, attaching
 // Gode's MCP server and routing `session/request_permission` through ApprovalBroker.
 func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Event)) error {
+	// Opt into exact transport-boundary tracking at the very start of RunTurn
+	// (before binary checks, spawn, initialize, or session/new|load) so pre-handoff
+	// failures, drift, and stops stay GuaranteedUnsent and roll back cleanly (P0-1/P1-2).
+	req.dispatch.MarkTracked()
+	checkPreHandoff := func() error {
+		if err := ctx.Err(); err != nil {
+			req.dispatch.MarkAborted(err)
+			return err
+		}
+		if req.dispatch != nil {
+			if err := req.dispatch.CheckAttempt(ctx); err != nil {
+				return err
+			}
+		} else if req.guard != nil {
+			if err := req.guard.CheckTransport(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := checkPreHandoff(); err != nil {
+		return err
+	}
 	if err := req.checkScheduledNativeMCP(); err != nil {
+		req.dispatch.MarkAborted(err)
 		return err
 	}
 	if strings.TrimSpace(b.Info.Path) == "" {
-		return fmt.Errorf("%s 可执行路径为空", b.Info.Name)
+		err := fmt.Errorf("%s 可执行路径为空", b.Info.Name)
+		req.dispatch.MarkAborted(err)
+		return err
 	}
 
 	var (
@@ -685,20 +718,39 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		err           error
 	)
 	for attempt := 0; attempt < 2; attempt++ {
+		if err := checkPreHandoff(); err != nil {
+			return err
+		}
 		proc, reusedSession, err = b.ensureSessionProc(ctx, req)
 		if err != nil {
-			b.recordProbeError(err)
+			if !isRouteAbortError(err) {
+				b.recordProbeError(err)
+			}
+			req.dispatch.MarkAborted(err)
 			return err
+		}
+		if gErr := checkPreHandoff(); gErr != nil {
+			b.dropSessionProc(req.SessionID, proc)
+			return gErr
 		}
 		opDone, err = proc.acquireTurnOp(ctx)
 		if err == nil {
+			if gErr := checkPreHandoff(); gErr != nil {
+				proc.releaseTurnOp(opDone, nil)
+				b.dropSessionProc(req.SessionID, proc)
+				return gErr
+			}
 			if !proc.client.isClosed() {
 				break
 			}
 			proc.releaseTurnOp(opDone, nil)
 			err = proc.client.closedError()
 		}
-		if ctx.Err() != nil || attempt == 1 {
+		if ctx.Err() != nil || isRouteAbortError(err) || attempt == 1 {
+			req.dispatch.MarkAborted(err)
+			if isRouteAbortError(err) {
+				b.dropSessionProc(req.SessionID, proc)
+			}
 			return err
 		}
 		b.dropSessionProc(req.SessionID, proc)
@@ -715,20 +767,19 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		req.bindReviewSource(proc.reviewSource)
 	}
 
-	// Emit init metadata (session ID + detected model + any cached commands).
-	cmds := proc.takePendingCommands()
-	if len(cmds) == 0 {
-		cmds = b.CachedSlashCommands()
+	if err := checkPreHandoff(); err != nil {
+		b.dropSessionProc(req.SessionID, proc)
+		return err
 	}
-	emit(Event{
-		Kind:          EventSessionInit,
-		CLISessionID:  proc.acpSessionID,
-		Model:         proc.currentModel,
-		SlashCommands: cmds,
-		MCPProcID:     proc.procID,
-	})
-
 	if err := b.applyTurnConfig(ctx, proc, req); err != nil {
+		req.dispatch.MarkAborted(err)
+		if isRouteAbortError(err) {
+			b.dropSessionProc(req.SessionID, proc)
+		}
+		return err
+	}
+	if err := checkPreHandoff(); err != nil {
+		b.dropSessionProc(req.SessionID, proc)
 		return err
 	}
 
@@ -747,7 +798,15 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 	var imageBlocks []map[string]any
 	for _, att := range req.Attachments {
 		if att.Kind == "image" {
+			if err := checkPreHandoff(); err != nil {
+				b.dropSessionProc(req.SessionID, proc)
+				return err
+			}
 			if mime, b64, err := LoadImageAttachmentBase64(att); err == nil && b64 != "" {
+				if err := checkPreHandoff(); err != nil {
+					b.dropSessionProc(req.SessionID, proc)
+					return err
+				}
 				imageBlocks = append(imageBlocks, map[string]any{
 					"type":     "image",
 					"data":     b64,
@@ -767,12 +826,17 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		instructions = req.scheduleInstructions()
 	}
 	if req.canDelegate() {
-		instructions += "\nFor multi-step work, publish a concrete plan in the user's language via your native planning tool. Keep its step statuses current. When native subagents are available, use them for independent investigations or explicit delegation requests. Wait for their results, verify them and summarize. Preserve the current sandbox and approvals."
+		instructions += "\nFor any multi-step task (2+ steps, including reading or comparing docs, Slack/Jira/log checks, multi-repo investigation, drafting specs/plans, or implementing and testing code), publish a concise 1-sentence intro/explanation and 2-5 concrete checklist items in the user's language via your planning tool (or mcp__gode__update_plan) before starting, and keep each step's status current as you progress. When native subagents are available, use them for independent investigations or explicit delegation requests. Wait for their results, verify them and summarize. Preserve the current sandbox and approvals."
 		if req.Approval != ApprovalReadOnly {
 			instructions += " Assign each editing worker distinct files and serialize dependent edits."
 		} else {
 			instructions += " Delegate read-only analysis only."
 		}
+	} else if req.Mode == ModePlan && !req.interactiveAt.IsZero() && !req.DisableTools && req.schedulePermission == "" {
+		instructions += "\nFor any multi-step investigation or plan (2+ steps), publish a concise 1-sentence intro/explanation and 2-5 concrete checklist items in the user's language via your planning tool (or mcp__gode__update_plan) before starting and keep their statuses current."
+	}
+	if req.Mode == ModeAgent && req.wantsPlanProposal() {
+		instructions += "\n" + planProposalInstructions()
 	}
 	if instructions != "" {
 		promptText = "<ide_instructions>\n" + instructions + "\n</ide_instructions>\n\n" + promptText
@@ -783,6 +847,24 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		"text": promptText,
 	})
 	promptBlocks = append(promptBlocks, imageBlocks...)
+
+	if err := checkPreHandoff(); err != nil {
+		b.dropSessionProc(req.SessionID, proc)
+		return err
+	}
+
+	// Emit init metadata (session ID + detected model + any cached commands).
+	cmds := proc.takePendingCommands()
+	if len(cmds) == 0 {
+		cmds = b.CachedSlashCommands()
+	}
+	emit(Event{
+		Kind:          EventSessionInit,
+		CLISessionID:  proc.acpSessionID,
+		Model:         proc.currentModel,
+		SlashCommands: cmds,
+		MCPProcID:     proc.procID,
+	})
 
 	turn = &acpTurnState{
 		ctx:                turnCtx,
@@ -809,12 +891,33 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		} `json:"usage"`
 	}
 
-	callErr := proc.client.call(ctx, "session/prompt", map[string]any{
+	// Final egress gate executed AFTER writeGate acquisition and JSON marshaling,
+	// immediately before writing the user's session/prompt payload to stdin.
+	promptBeforeWrite := func() error {
+		if req.dispatch != nil {
+			if _, err := req.dispatch.TryHandoff(ctx); err != nil {
+				return err
+			}
+		} else if req.guard != nil {
+			if err := req.guard.CheckTransport(); err != nil {
+				return err
+			}
+		}
+		proc.markUsedTurn()
+		return nil
+	}
+
+	_, callErr := proc.client.callWithCancelAndGate(ctx, "session/prompt", map[string]any{
 		"sessionId": proc.acpSessionID,
 		"prompt":    promptBlocks,
-	}, &promptResult)
+	}, &promptResult, nil, 0, promptBeforeWrite)
 
 	if callErr != nil {
+		if req.dispatch != nil && req.dispatch.GuaranteedUnsent() {
+			req.dispatch.MarkAborted(callErr)
+			b.dropSessionProc(req.SessionID, proc)
+			return callErr
+		}
 		if ctx.Err() != nil {
 			cancelWriteCtx, cancelWrite := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			_ = proc.client.notifyCtx(cancelWriteCtx, "session/cancel", map[string]any{
@@ -833,6 +936,7 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		}
 		return fmt.Errorf("%s 执行失败: %w", b.Info.Name, callErr)
 	}
+	req.dispatch.MarkConfirmed()
 
 	// No request may outlive its prompt, even on an orderly end_turn.
 	endTurn()
@@ -856,28 +960,55 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 }
 
 func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*acpSessionProc, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if req.guard != nil {
+		if err := req.guard.CheckTransport(); err != nil {
+			return nil, false, err
+		}
+	}
+	reqSID := strings.TrimSpace(req.CLISessionID)
+	if req.CLISessionEpoch != req.ContextEpoch {
+		reqSID = ""
+	}
 	b.mu.Lock()
 	if b.procs == nil {
 		b.procs = make(map[string]*acpSessionProc)
 	}
 	existing := b.procs[req.SessionID]
 	var warm *acpSessionProc
-	// Claim the pre-warmed proc if we don't have a live session proc and aren't resuming a specific external CLISessionID.
-	if existing == nil && strings.TrimSpace(req.CLISessionID) == "" && b.warmProc != nil &&
-		!b.warmProc.client.isClosed() && b.warmProc.matchesWorkspace(req) {
+	// Claim the pre-warmed proc only if it has never processed a turn and we
+	// don't have a live session proc or an explicit external CLISessionID to resume.
+	if existing == nil && reqSID == "" && b.warmProc != nil &&
+		!b.warmProc.client.isClosed() && !b.warmProc.isUsedTurn() && b.warmProc.matchesWorkspace(req) {
 		warm = b.warmProc
 		b.warmProc = nil
+		warm.setContextEpoch(req.ContextEpoch)
 		b.procs[req.SessionID] = warm
 	}
 	b.mu.Unlock()
 
 	if warm != nil {
+		if req.guard != nil {
+			if err := req.guard.CheckTransport(); err != nil {
+				b.dropSessionProc(req.SessionID, warm)
+				return nil, false, err
+			}
+		}
 		return warm, false, nil
 	}
 
-	if existing != nil && !existing.client.isClosed() && existing.matchesWorkspace(req) && !req.ForkCLISession {
-		if req.CLISessionID == "" || req.CLISessionID == existing.acpSessionID {
-			return existing, true, nil
+	if existing != nil && !existing.client.isClosed() && existing.matchesWorkspace(req) && !req.ForkCLISession &&
+		existing.getContextEpoch() == req.ContextEpoch {
+		if (reqSID != "" && reqSID == existing.acpSessionID) || (reqSID == "" && (!existing.isUsedTurn() || req.ContextEpoch == 0)) {
+			if req.guard != nil {
+				if err := req.guard.CheckTransport(); err != nil {
+					b.dropSessionProc(req.SessionID, existing)
+					return nil, false, err
+				}
+			}
+			return existing, existing.isUsedTurn(), nil
 		}
 	}
 	if existing != nil {
@@ -887,6 +1018,15 @@ func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*a
 	proc, err := b.spawnAndInitProc(ctx, req)
 	if err != nil {
 		return nil, false, err
+	}
+	if req.guard != nil {
+		if gErr := req.guard.CheckTransport(); gErr != nil {
+			proc.close()
+			return nil, false, gErr
+		}
+	}
+	if proc.resumedViaLoad {
+		proc.markUsedTurn()
 	}
 
 	b.mu.Lock()
@@ -928,6 +1068,18 @@ func (b *ACPBackend) dropSessionProc(sessionID string, proc *acpSessionProc) {
 }
 
 func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*acpSessionProc, error) {
+	checkGuard := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if req.guard != nil {
+			return req.guard.CheckTransport()
+		}
+		return nil
+	}
+	if err := checkGuard(); err != nil {
+		return nil, err
+	}
 	if !req.requireMCPAttach && !req.DisableTools && !b.suggestionsOnly {
 		req.reviewSource = rand.Text()
 	}
@@ -938,6 +1090,7 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 		primaryRoot:      req.PrimaryRoot,
 		requireMCPAttach: req.requireMCPAttach,
 		mcpRoot:          req.mcpToolRoot(),
+		contextEpoch:     req.ContextEpoch,
 	}
 
 	client, err := startACPStdioClient(b.Info.Path, b.Info.Args, b.Info.Env, req.PrimaryRoot, proc.handleNotify, proc.bindRequest)
@@ -973,7 +1126,14 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 		},
 	}, &initRes); err != nil {
 		client.close()
+		if isRouteAbortError(err) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%s ACP initialize 失败: %w", b.Info.Name, err)
+	}
+	if err := checkGuard(); err != nil {
+		client.close()
+		return nil, err
 	}
 	proc.canLoadSession = initRes.AgentCapabilities.LoadSession
 	proc.agentName = initRes.AgentInfo.Title
@@ -1016,6 +1176,9 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 
 	callWithMCPFallback := func(method string, baseParams map[string]any, out *acpSessionCreateResult) (string, error) {
 		tryWith := func(servers []map[string]any) error {
+			if err := checkGuard(); err != nil {
+				return err
+			}
 			params := make(map[string]any, len(baseParams)+1)
 			for k, v := range baseParams {
 				params[k] = v
@@ -1025,30 +1188,47 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 			} else {
 				params["mcpServers"] = servers
 			}
-			return client.call(initCtx, method, params, out)
+			err := client.call(initCtx, method, params, out)
+			if err != nil {
+				return err
+			}
+			return checkGuard()
 		}
 		if len(primaryMCP) > 0 {
-			if err := tryWith(primaryMCP); err == nil || req.requireMCPAttach {
+			if err := tryWith(primaryMCP); err == nil || req.requireMCPAttach || isRouteAbortError(err) {
 				return primaryKind, err
 			}
 		}
 		if len(stdioMCP) > 0 && primaryKind != "stdio" {
-			if err := tryWith(stdioMCP); err == nil {
-				return "stdio", nil
+			if err := tryWith(stdioMCP); err == nil || isRouteAbortError(err) {
+				return "stdio", err
 			}
 		}
 		err := tryWith(nil)
 		return "", err
 	}
 
-	// Try session/load if resuming an existing ACP/Codex session and the agent supports it.
-	if sid := strings.TrimSpace(req.CLISessionID); sid != "" && proc.canLoadSession && !req.ForkCLISession {
+	// Try session/load if resuming an existing ACP/Codex session belonging to
+	// the exact same ContextEpoch and the agent supports it.
+	if sid := strings.TrimSpace(req.CLISessionID); sid != "" && req.CLISessionEpoch == req.ContextEpoch && proc.canLoadSession && !req.ForkCLISession {
+		if err := checkGuard(); err != nil {
+			client.close()
+			return nil, err
+		}
 		var loadRes acpSessionCreateResult
 		transport, loadErr := callWithMCPFallback("session/load", map[string]any{
 			"sessionId": sid,
 			"cwd":       acpEffectiveCwd(req.PrimaryRoot),
 		}, &loadRes)
+		if loadErr != nil && isRouteAbortError(loadErr) {
+			client.close()
+			return nil, loadErr
+		}
 		if loadErr == nil {
+			if err := checkGuard(); err != nil {
+				client.close()
+				return nil, err
+			}
 			proc.acpSessionID = sid
 			if loadRes.SessionID != "" {
 				proc.acpSessionID = loadRes.SessionID
@@ -1061,13 +1241,24 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 	}
 
 	// The same transport policy applies to both a resumed session and a new one.
+	if err := checkGuard(); err != nil {
+		client.close()
+		return nil, err
+	}
 	var newRes acpSessionCreateResult
 	transport, newErr := callWithMCPFallback("session/new", map[string]any{
 		"cwd": acpEffectiveCwd(req.PrimaryRoot),
 	}, &newRes)
 	if newErr != nil {
 		client.close()
+		if isRouteAbortError(newErr) {
+			return nil, newErr
+		}
 		return nil, fmt.Errorf("%s 创建 ACP 会话失败: %w", b.Info.Name, newErr)
+	}
+	if err := checkGuard(); err != nil {
+		client.close()
+		return nil, err
 	}
 	if strings.TrimSpace(newRes.SessionID) == "" {
 		client.close()
@@ -1080,6 +1271,11 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 }
 
 func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, req TurnRequest) error {
+	if req.guard != nil {
+		if err := req.guard.CheckTransport(); err != nil {
+			return err
+		}
+	}
 	cfgCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -1560,10 +1756,36 @@ type acpSessionProc struct {
 	lastFastTier     string
 
 	mu              sync.Mutex
+	contextEpoch    uint64
+	usedTurn        bool
 	opBusy          bool
 	opDone          chan struct{}
 	activeTurn      *acpTurnState
 	pendingCommands []string
+}
+
+func (p *acpSessionProc) getContextEpoch() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.contextEpoch
+}
+
+func (p *acpSessionProc) setContextEpoch(epoch uint64) {
+	p.mu.Lock()
+	p.contextEpoch = epoch
+	p.mu.Unlock()
+}
+
+func (p *acpSessionProc) isUsedTurn() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.usedTurn
+}
+
+func (p *acpSessionProc) markUsedTurn() {
+	p.mu.Lock()
+	p.usedTurn = true
+	p.mu.Unlock()
 }
 
 func (p *acpSessionProc) matchesWorkspace(req TurnRequest) bool {
@@ -1763,6 +1985,10 @@ type acpToolTracker struct {
 	startedAt        time.Time
 	started          bool
 	done             bool
+	planApplied      bool
+	planAppliedInput string
+	planBaseSteps    []PlanStep
+	planBaseIntro    string
 }
 
 type acpTurnState struct {
@@ -1780,6 +2006,8 @@ type acpTurnState struct {
 	mu         sync.Mutex
 	tools      map[string]*acpToolTracker
 	childCalls map[string]string // provider agent ID -> spawning tool call
+	planSteps  []PlanStep
+	planIntro  string
 }
 
 func (t *acpTurnState) handleUpdate(kind string, raw json.RawMessage) {
@@ -1798,8 +2026,15 @@ func (t *acpTurnState) handleUpdate(kind string, raw json.RawMessage) {
 		t.handleToolUpdate(raw)
 
 	case "plan":
-		if steps, ok := ParsePlanStepsFromJSON(raw); ok {
-			t.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
+		t.mu.Lock()
+		steps, intro, ok := ApplyPlanUpdateJSON(t.planSteps, t.planIntro, raw)
+		if ok {
+			t.planSteps = slices.Clone(steps)
+			t.planIntro = intro
+		}
+		t.mu.Unlock()
+		if ok {
+			t.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps, PlanIntro: intro})
 		}
 
 	case "usage_update":
@@ -1949,7 +2184,29 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 				toolKind: tr.kind, InputJSON: tr.inputJSON, outputSet: hasOutput, Output: extractACPToolOutput(p.RawOutput, p.Content)}
 		}
 	}
-	inputJSON := tr.inputJSON
+	var planEv *Event
+	if IsPlanToolName(toolName) && tr.inputJSON != "" && (doneEv == nil || !doneEv.IsError) {
+		if !tr.planApplied || tr.planAppliedInput != tr.inputJSON {
+			baseSteps := t.planSteps
+			baseIntro := t.planIntro
+			if tr.planApplied {
+				baseSteps = tr.planBaseSteps
+				baseIntro = tr.planBaseIntro
+			}
+			if steps, intro, ok := ApplyPlanUpdateJSON(baseSteps, baseIntro, []byte(tr.inputJSON)); ok {
+				if !tr.planApplied {
+					tr.planBaseSteps = slices.Clone(t.planSteps)
+					tr.planBaseIntro = t.planIntro
+					tr.planApplied = true
+				}
+				tr.planAppliedInput = tr.inputJSON
+				t.planSteps = slices.Clone(steps)
+				t.planIntro = intro
+				ev := Event{Kind: EventPlanUpdate, PlanSteps: steps, PlanIntro: intro}
+				planEv = &ev
+			}
+		}
+	}
 	t.mu.Unlock()
 
 	for _, event := range updates {
@@ -1964,10 +2221,8 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 	if doneEv != nil {
 		t.emit(*doneEv)
 	}
-	if IsPlanToolName(toolName) && inputJSON != "" && (doneEv == nil || !doneEv.IsError) {
-		if steps, ok := ParsePlanStepsFromJSON([]byte(inputJSON)); ok {
-			t.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
-		}
+	if planEv != nil {
+		t.emit(*planEv)
 	}
 }
 
@@ -2185,6 +2440,13 @@ func (t *acpTurnState) handlePermissionRequest(reqCtx context.Context, raw json.
 	}
 	if err != nil || dec == DecisionDeny {
 		return choose(false, false)
+	}
+	if t.request.guard != nil {
+		if live, gErr := t.request.guard.LivePolicySnapshot(false); gErr != nil {
+			return acpCancelledOutcome()
+		} else if live.Initialized && (live.Deleted || live.ForceReadOnly || live.Mode == ModeAsk || live.Mode == ModePlan || live.Approval == ApprovalReadOnly) {
+			return choose(false, false)
+		}
 	}
 	return choose(true, dec == DecisionAllowSession)
 }
@@ -2410,6 +2672,10 @@ func (c *acpStdioClient) call(ctx context.Context, method string, params any, ou
 }
 
 func (c *acpStdioClient) callWithCancel(ctx context.Context, method string, params any, out any, onCancel func() error, cancelGrace time.Duration) (cancelAcked bool, err error) {
+	return c.callWithCancelAndGate(ctx, method, params, out, onCancel, cancelGrace, nil)
+}
+
+func (c *acpStdioClient) callWithCancelAndGate(ctx context.Context, method string, params any, out any, onCancel func() error, cancelGrace time.Duration, beforeWrite func() error) (cancelAcked bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2442,7 +2708,7 @@ func (c *acpStdioClient) callWithCancel(ctx context.Context, method string, para
 		"method":  method,
 		"params":  params,
 	}
-	if err := c.writeJSONCtx(ctx, req); err != nil {
+	if err := c.writeJSONCtxWithGate(ctx, req, beforeWrite); err != nil {
 		return false, err
 	}
 
@@ -2497,6 +2763,10 @@ func (c *acpStdioClient) writeJSON(v any) error {
 }
 
 func (c *acpStdioClient) writeJSONCtx(ctx context.Context, v any) error {
+	return c.writeJSONCtxWithGate(ctx, v, nil)
+}
+
+func (c *acpStdioClient) writeJSONCtxWithGate(ctx context.Context, v any, beforeWrite func() error) error {
 	if c == nil {
 		return errors.New("ACP 连接已关闭")
 	}
@@ -2523,6 +2793,15 @@ func (c *acpStdioClient) writeJSONCtx(ctx context.Context, v any) error {
 			return ctx.Err()
 		case <-c.closeCh:
 			return c.closedError()
+		}
+	}
+
+	if beforeWrite != nil {
+		if c.isClosed() {
+			return c.closedError()
+		}
+		if err := beforeWrite(); err != nil {
+			return err
 		}
 	}
 

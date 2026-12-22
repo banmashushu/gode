@@ -3,8 +3,9 @@ package ai
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
+	"os"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -105,6 +106,26 @@ func trimUTF8Suffix(s string, maxBytes int) string {
 	return s[i:]
 }
 
+// FollowUpTargetMode controls which directory ContinueScheduledRun binds the
+// new interactive follow-up conversation to.
+type FollowUpTargetMode string
+
+const (
+	// FollowUpAuto binds isolated worktree runs back to run.ExecutionRoot when
+	// it differs from opts.WorkspaceRoot, and otherwise uses opts.WorkspaceRoot.
+	FollowUpAuto FollowUpTargetMode = ""
+	// FollowUpOriginalWorktree always binds the follow-up session to
+	// run.ExecutionRoot, returning ErrWorktreeUnavailable if missing.
+	FollowUpOriginalWorktree FollowUpTargetMode = "original_worktree"
+	// FollowUpCurrentWorkspace explicitly creates the follow-up session in
+	// opts.WorkspaceRoot with prior conversation context handoff.
+	FollowUpCurrentWorkspace FollowUpTargetMode = "current_workspace"
+)
+
+// ErrWorktreeUnavailable is returned when continuing a scheduled run in its
+// original worktree but the worktree directory no longer exists.
+var ErrWorktreeUnavailable = errors.New("original worktree directory does not exist")
+
 // ScheduledRunFollowUpOptions supplies interactive workspace fallback defaults when
 // turning a historical scheduled run transcript into an interactive follow-up chat.
 type ScheduledRunFollowUpOptions struct {
@@ -114,12 +135,19 @@ type ScheduledRunFollowUpOptions struct {
 	FallbackModel    string
 	FallbackMode     AgentMode
 	FallbackApproval ApprovalPolicy
+	TargetMode       FollowUpTargetMode
+	PreserveReadOnly bool
 }
 
 // ContinueScheduledRun clones a historical scheduled run conversation into a new
-// persisted interactive chat session bound to opts.WorkspaceRoot so the user can
-// ask follow-up questions with full historical context without modifying the
-// original archived run transcript.
+// persisted interactive chat session so the user can ask follow-up questions with
+// full historical context without modifying the original archived run transcript.
+//
+// Isolated worktree runs default (FollowUpAuto) to binding back to
+// run.ExecutionRoot and preserving read-only permissions, returning
+// ErrWorktreeUnavailable rather than silently falling back to writing in the
+// main workspace. Callers can explicitly opt into opts.WorkspaceRoot via
+// TargetMode: FollowUpCurrentWorkspace.
 //
 // forkCLI is true when the follow-up session can safely use Claude CLI's native
 // `--resume <id> --fork-session` in the same canonical workspace directory;
@@ -129,19 +157,121 @@ func (m *Manager) ContinueScheduledRun(src Session, run ScheduledRun, opts Sched
 	if m == nil {
 		return nil, false, errors.New("AI manager unavailable")
 	}
-	wsRoot := strings.TrimSpace(opts.WorkspaceRoot)
-	if wsRoot == "" {
-		wsRoot = strings.TrimSpace(src.WorkspaceRoot)
+	wsRootRaw := rawFSPath(opts.WorkspaceRoot)
+	if wsRootRaw == "" {
+		wsRootRaw = rawFSPath(src.WorkspaceRoot)
 	}
-	if wsRoot == "" {
+	if wsRootRaw == "" && opts.TargetMode != FollowUpOriginalWorktree {
 		return nil, false, errors.New("workspace root is empty")
 	}
-	wsRoot = filepath.Clean(wsRoot)
+	wsRoot := ""
+	if wsRootRaw != "" {
+		wsRoot = safeCleanFSPath(wsRootRaw)
+	}
+
+	execRootRaw := rawFSPath(run.ExecutionRoot)
+	srcWsRaw := rawFSPath(src.WorkspaceRoot)
+	srcBoundWorkdirRaw := rawFSPath(src.BoundWorkdir)
+	srcBoundRepoRaw := rawFSPath(src.BoundRepoRoot)
+	srcBoundGitDirRaw := rawFSPath(src.BoundWorktreeGitDir)
+	srcMarkedWorktree := src.BoundIsWorktree ||
+		srcBoundGitDirRaw != "" ||
+		strings.TrimSpace(src.BoundWorktreeInstanceID) != "" ||
+		strings.TrimSpace(src.BoundWorktreeBranch) != "" ||
+		src.BoundWorktreeDetached
+	srcBoundIsolatedDir := (srcBoundWorkdirRaw != "" && (wsRootRaw == "" || !sameCanonicalWorkspaceDir(srcBoundWorkdirRaw, wsRootRaw))) ||
+		(srcWsRaw != "" && (wsRootRaw == "" || !sameCanonicalWorkspaceDir(srcWsRaw, wsRootRaw)) && isLinkedWorktreeMarker(srcWsRaw))
+
+	useWorktree := false
+	switch opts.TargetMode {
+	case FollowUpOriginalWorktree:
+		useWorktree = true
+	case FollowUpAuto:
+		useWorktree = srcMarkedWorktree ||
+			srcBoundIsolatedDir ||
+			(execRootRaw != "" && !sameCanonicalWorkspaceDir(execRootRaw, wsRootRaw))
+	case FollowUpCurrentWorkspace:
+		useWorktree = false
+	default:
+		return nil, false, fmt.Errorf("unknown follow-up target mode %q", opts.TargetMode)
+	}
+
+	targetRoot := wsRoot
+	boundWorkdir := ""
+	boundRepoRoot := ""
+	boundIsWorktree := false
+	boundWorktreeGitDir := ""
+	boundWorktreeInstanceID := ""
+	boundWorktreeBranch := ""
+	boundWorktreeDetached := false
+	if useWorktree {
+		if execRootRaw == "" {
+			return nil, false, ErrWorktreeUnavailable
+		}
+		if srcBoundWorkdirRaw != "" && !sameCanonicalWorkspaceDir(execRootRaw, srcBoundWorkdirRaw) {
+			return nil, false, fmt.Errorf("%w: execution root %q does not match bound workdir %q", ErrWorktreeUnavailable, execRootRaw, srcBoundWorkdirRaw)
+		}
+		info, err := os.Stat(execRootRaw)
+		if err != nil || !info.IsDir() {
+			return nil, false, ErrWorktreeUnavailable
+		}
+		cleanDir := safeCleanFSPath(execRootRaw)
+		targetRoot = cleanDir
+		boundWorkdir = cleanDir
+		if srcBoundRepoRaw != "" && !sameCanonicalWorkspaceDir(srcBoundRepoRaw, execRootRaw) {
+			boundRepoRoot = safeCleanFSPath(srcBoundRepoRaw)
+		} else if wsRootRaw != "" && !sameCanonicalWorkspaceDir(wsRootRaw, execRootRaw) {
+			boundRepoRoot = wsRoot
+		}
+		needVerify := srcMarkedWorktree ||
+			(boundRepoRoot != "" && isGitRepoRoot(boundRepoRoot)) ||
+			isLinkedWorktreeMarker(cleanDir)
+		if needVerify {
+			if strings.TrimSpace(src.BoundWorktreeInstanceID) == "" {
+				return nil, false, fmt.Errorf("%w: %s", ErrWorktreeUnavailable, legacyUnstampedWorktreeReason)
+			}
+			resolvedGitDir, actualInstID, actualBranch, err := VerifyWorktreeInstanceFull(
+				cleanDir,
+				boundRepoRoot,
+				srcBoundGitDirRaw,
+				src.BoundWorktreeInstanceID,
+				src.BoundWorktreeBranch,
+				src.BoundWorktreeDetached,
+			)
+			if err != nil {
+				return nil, false, err
+			}
+			boundIsWorktree = true
+			boundWorktreeGitDir = resolvedGitDir
+			boundWorktreeInstanceID = actualInstID
+			if src.BoundWorktreeDetached {
+				boundWorktreeDetached = true
+				boundWorktreeBranch = ""
+			} else if b := strings.TrimSpace(src.BoundWorktreeBranch); b != "" {
+				boundWorktreeBranch = b
+			} else {
+				boundWorktreeBranch = actualBranch
+				boundWorktreeDetached = strings.TrimSpace(actualBranch) == ""
+			}
+		}
+	}
 
 	cp := cloneSession(&src)
 	now := time.Now()
 	cp.ID = NewSessionID()
-	cp.WorkspaceRoot = wsRoot
+	cp.loadedCoordPath = ""
+	cp.loadedCommitSeq = 0
+	cp.loadedDeleteSeq = 0
+	cp.hasLoadedCoord = false
+	cp.WorkspaceRoot = targetRoot
+	cp.BoundWorkdir = boundWorkdir
+	cp.BoundRepoRoot = boundRepoRoot
+	cp.BoundIsWorktree = boundIsWorktree
+	cp.BoundWorktreeGitDir = boundWorktreeGitDir
+	cp.BoundWorktreeInstanceID = boundWorktreeInstanceID
+	cp.BoundWorktreeBranch = boundWorktreeBranch
+	cp.BoundWorktreeDetached = boundWorktreeDetached
+	cp.AcceptedDeliveryIDs = nil
 	cp.ScopeRoot = ""
 	cp.FollowActiveFile = false
 	cp.CreatedAt = now
@@ -179,45 +309,66 @@ func (m *Manager) ContinueScheduledRun(src Session, run ScheduledRun, opts Sched
 		cp.Model = strings.TrimSpace(opts.FallbackModel)
 	}
 
-	// Follow-up chats are interactive, so respect interactive defaults instead of
-	// locking the user into a scheduled read-only policy.
-	if opts.FallbackMode != "" {
-		cp.Mode = opts.FallbackMode
-	} else if cp.Mode == "" {
-		cp.Mode = ModeAgent
-	}
-	if opts.FallbackApproval != "" {
-		cp.Approval = opts.FallbackApproval
-	} else if cp.Approval == "" {
-		cp.Approval = ApprovalReview
+	// Preserve read-only intent when continuing an isolated read-only worktree
+	// run (or when explicitly requested via PreserveReadOnly) so we never
+	// silently escalate a read-only run into a writable agent.
+	srcReadOnly := src.ForceReadOnly || src.Approval == ApprovalReadOnly || src.Mode == ModeAsk || src.Mode == ModePlan
+	if opts.PreserveReadOnly || (useWorktree && srcReadOnly) {
+		if src.Mode == ModePlan || src.Mode == ModeAsk {
+			cp.Mode = src.Mode
+		} else {
+			cp.Mode = ModeAsk
+		}
+		cp.Approval = ApprovalReadOnly
+		cp.ForceReadOnly = true
+	} else {
+		cp.ForceReadOnly = false
+		if opts.FallbackMode != "" {
+			cp.Mode = opts.FallbackMode
+		} else if cp.Mode == "" {
+			cp.Mode = ModeAgent
+		}
+		if opts.FallbackApproval != "" {
+			cp.Approval = opts.FallbackApproval
+		} else if cp.Approval == "" {
+			cp.Approval = ApprovalReview
+		}
 	}
 
 	// Decide whether native CLI session resume + fork is safe.
 	// Claude CLI `--resume` only resolves sessions recorded under the matching cwd.
-	sourceRoot := strings.TrimSpace(opts.SourceRoot)
+	sourceRoot := rawFSPath(opts.SourceRoot)
 	if sourceRoot == "" {
-		if strings.TrimSpace(run.ExecutionRoot) != "" {
-			sourceRoot = run.ExecutionRoot
+		if execRootRaw != "" {
+			sourceRoot = execRootRaw
 		} else {
-			sourceRoot = src.WorkspaceRoot
+			sourceRoot = rawFSPath(src.WorkspaceRoot)
 		}
 	}
 	forkCLI := false
-	sameDir := sameCanonicalWorkspaceDir(sourceRoot, wsRoot) &&
-		(strings.TrimSpace(run.ExecutionRoot) == "" || sameCanonicalWorkspaceDir(run.ExecutionRoot, wsRoot))
-	if backend != nil && backend.Kind() == BackendClaudeCLI && strings.TrimSpace(src.CLISessionID) != "" && sameDir {
-		cp.CLISessionID = strings.TrimSpace(src.CLISessionID)
+	sameDir := !useWorktree &&
+		sameCanonicalWorkspaceDir(sourceRoot, targetRoot) &&
+		(execRootRaw == "" || sameCanonicalWorkspaceDir(execRootRaw, targetRoot))
+	srcContID, srcContEpoch, srcContValid := src.validContinuationID()
+	sameModel := sameEffectiveModel(cp.Model, src.Model)
+	if backend != nil && backend.Kind() == BackendClaudeCLI && srcContValid && sameModel && sameDir &&
+		(src.BackendKind == "" || src.BackendKind == BackendClaudeCLI) {
+		cp.ContextEpoch = src.ContextEpoch
+		cp.CLISessionID = srcContID
+		cp.CLISessionEpoch = srcContEpoch
 		forkCLI = true
 	} else {
 		cp.CLISessionID = ""
+		cp.CLISessionEpoch = 0
 	}
 
-	if err := m.store.Save(&cp); err != nil {
+	saved, err := m.store.SaveReturningProvenance(&cp)
+	if err != nil {
 		return nil, false, err
 	}
-	m.PutSession(&cp)
+	m.PutSession(saved)
 	m.notify()
-	return &cp, forkCLI, nil
+	return saved, forkCLI, nil
 }
 
 func (m *Manager) resolveFollowUpBackend(src Session, run ScheduledRun, fallbackID string) Backend {
@@ -275,13 +426,13 @@ func BuildScheduledRunContextAttachment(run ScheduledRun, workspaceRoot string, 
 	if !run.FinishedAt.IsZero() {
 		lines = append(lines, "Finished at: "+run.FinishedAt.Local().Format("2006-01-02 15:04:05"))
 	}
-	if execRoot := strings.TrimSpace(run.ExecutionRoot); execRoot != "" {
+	if execRoot := rawFSPath(run.ExecutionRoot); execRoot != "" {
 		lines = append(lines, "Run execution worktree: "+execRoot)
-		if ws := strings.TrimSpace(workspaceRoot); ws != "" && !sameCanonicalWorkspaceDir(execRoot, ws) {
+		if ws := rawFSPath(workspaceRoot); ws != "" && !sameCanonicalWorkspaceDir(execRoot, ws) {
 			lines = append(lines, "Current IDE workspace: "+ws)
 		}
 	}
-	if active := strings.TrimSpace(activeRelPath); active != "" {
+	if active := rawFSPath(activeRelPath); active != "" {
 		lines = append(lines, "Current active editor file: "+active)
 	}
 	if summary := strings.TrimSpace(run.Summary); summary != "" {
@@ -298,8 +449,24 @@ func BuildScheduledRunContextAttachment(run ScheduledRun, workspaceRoot string, 
 }
 
 func sameCanonicalWorkspaceDir(a, b string) bool {
-	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
-	if a == "" || b == "" {
+	if isEmptyFSPath(a) || isEmptyFSPath(b) {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		if ia.IsDir() && ib.IsDir() {
+			return os.SameFile(ia, ib)
+		}
+		if ia.IsDir() != ib.IsDir() {
+			return false
+		}
+	}
+	if (errA == nil && (errors.Is(errB, os.ErrNotExist) || errors.Is(errB, syscall.ENOTDIR))) ||
+		(errB == nil && (errors.Is(errA, os.ErrNotExist) || errors.Is(errA, syscall.ENOTDIR))) {
 		return false
 	}
 	ca := canonicalSchedulePath(a)

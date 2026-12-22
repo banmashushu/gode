@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/ai"
 	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/lsp"
@@ -986,52 +987,59 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			// Winc Rightmost Quick Panel Icon Cluster: AI Agent (✨) / Git Log (🕒) / Terminal (>_) / Settings (⚙)
 			ui.Row(c.Key("sb-quick-cluster")).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 				aiRunning := a.ai.mgr != nil && a.ai.mgr.AnyRunning()
-				pending := a.ai.mgr.AnyPendingApproval()
-				aiPending := pending != nil
-				commandPending := aiPending && pending.Command != nil
+				var pending *ai.PendingApproval
+				var pendingQ *ai.PendingQuestion
+				if a.ai.mgr != nil {
+					pending = a.ai.mgr.AnyPendingApproval()
+					pendingQ = a.ai.mgr.AnyPendingQuestion()
+				}
+				aiPending := pending != nil || pendingQ != nil
 				aiBtn := ui.Row(c.Key("sb-btn-ai")).Height(24).Padding(0, 7).Gap(4).AlignItems(ui.Center).
 					Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
 					Tooltip(a.withShortcutHint(a.tr("展开/收起内置 AI Agent 侧栏", "Toggle Built-in AI Agent Sidebar"), keymap.ActionToggleAI))
-				if commandPending {
-					aiBtn.Background(p.Warning.Alpha(.18)).Tooltip(a.tr("查看待审批命令", "Review pending command"))
+				if pending != nil {
+					tip := a.tr("查看待审批操作", "Review pending approval")
+					if pending.Command != nil {
+						tip = a.tr("查看待审批命令", "Review pending command")
+					}
+					aiBtn.Background(p.Warning.Alpha(.18)).Tooltip(tip)
+				} else if pendingQ != nil {
+					aiBtn.Background(p.Warning.Alpha(.18)).Tooltip(a.tr("查看 AI 待回答问题", "Answer pending AI question"))
 				} else if a.ai.show {
 					aiBtn.Background(p.AIViolet.Alpha(0.18))
-				} else if aiPending {
-					aiBtn.Background(p.Warning.Alpha(0.18))
 				} else if aiBtn.Hovered() {
 					aiBtn.Background(p.Hover)
 				}
 				aiBtn.Children(func() {
-					if aiRunning && !commandPending {
+					if aiPending {
+						theme.DrawIcon(c, theme.IconAI, 11.5, p.Warning)
+					} else if aiRunning {
 						loading.Arc(c, loading.Options{Size: 11, Color: p.AIViolet})
 					} else {
 						icCol := p.TextMuted
-						if a.ai.show || aiPending {
+						if a.ai.show {
 							icCol = p.AIViolet
-						}
-						if aiPending {
-							icCol = p.Warning
 						}
 						theme.DrawIcon(c, theme.IconAI, 11.5, icCol)
 					}
-					lblCol := p.TextMuted
-					if a.ai.show {
-						lblCol = p.AIViolet
-					} else if aiPending {
-						lblCol = p.Warning
-					}
-					if commandPending {
+					switch {
+					case pending != nil:
 						ui.Text(c, a.tr("待审批", "Review")).FontSize(11).Bold().TextColor(p.Warning).SingleLine()
-					} else {
+					case pendingQ != nil:
+						ui.Text(c, a.tr("待回答", "Input")).FontSize(11).Bold().TextColor(p.Warning).SingleLine()
+					default:
+						lblCol := p.TextMuted
+						if a.ai.show {
+							lblCol = p.AIViolet
+						}
 						ui.Text(c, "AI").FontSize(11).Bold().TextColor(lblCol).SingleLine()
-					}
-					if aiPending && !commandPending {
-						ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Warning).Shrink(0)
 					}
 				})
 				if aiBtn.Clicked() {
-					if commandPending {
+					if pending != nil {
 						a.showCommandApproval(pending)
+					} else if pendingQ != nil {
+						a.showPendingQuestion(pendingQ)
 					} else {
 						a.toggleAISidebar(c)
 					}

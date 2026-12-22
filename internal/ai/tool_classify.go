@@ -209,7 +209,24 @@ func ClassifyTool(rawName, inputJSON string) ToolMeta {
 		return ToolMeta{CanonicalName: canon, Category: "debug", Verb: "调试操作", Target: strArg("program", "action", "expression"), ReadOnly: false}
 
 	case "git_stage":
-		return ToolMeta{CanonicalName: canon, Category: "git_write", Verb: "暂存变更", Target: strArg("root"), ReadOnly: false}
+		target := strArg("root")
+		if rawPaths, ok := args["paths"].([]any); ok && len(rawPaths) > 0 {
+			var shown []string
+			for _, item := range rawPaths {
+				if s, ok := item.(string); ok && s != "" {
+					shown = append(shown, s)
+				}
+			}
+			if len(shown) > 0 {
+				joined := strings.Join(shown, ", ")
+				if target != "" {
+					target = target + ": " + joined
+				} else {
+					target = joined
+				}
+			}
+		}
+		return ToolMeta{CanonicalName: canon, Category: "git_write", Verb: "暂存变更", Target: truncatePreview(target, 120), ReadOnly: false}
 	case "git_commit":
 		return ToolMeta{CanonicalName: canon, Category: "git_write", Verb: "提交 Git", Target: strArg("message"), ReadOnly: false}
 

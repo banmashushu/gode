@@ -3,6 +3,7 @@ package git
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,12 +24,20 @@ type Repo struct {
 func NewRepo(dir string) *Repo {
 	r := &Repo{root: dir}
 	if top, err := r.run(context.Background(), "rev-parse", "--show-toplevel"); err == nil {
-		top = strings.TrimSpace(top)
+		top = strings.TrimRight(top, "\r\n")
 		if top != "" {
 			r.root = top
 		}
 	}
 	return r
+}
+
+// NewRepoAtDir returns a Repo bound strictly to dir without walking upward via
+// `rev-parse --show-toplevel`. Used by GitStagePlan execution so staged paths
+// always execute at the verified canonical directory rather than jumping to an
+// ancestor repository.
+func NewRepoAtDir(dir string) *Repo {
+	return &Repo{root: dir}
 }
 
 // Root returns the repository top-level directory.
@@ -112,12 +121,9 @@ var (
 )
 
 func repoIndexLockChan(root string) chan struct{} {
-	key := filepath.Clean(strings.TrimSpace(root))
-	if abs, err := filepath.Abs(key); err == nil {
-		key = filepath.Clean(abs)
-	}
-	if realPath, err := filepath.EvalSymlinks(key); err == nil {
-		key = filepath.Clean(realPath)
+	key := CanonicalPath(root)
+	if key == "" {
+		key = root
 	}
 	repoIndexLocksMu.Lock()
 	defer repoIndexLocksMu.Unlock()
@@ -166,12 +172,26 @@ func gitSubcommand(args []string) (sub, firstArg string) {
 	return sub, firstArg
 }
 
+func hasGitAddDryRun(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--dry-run" || a == "-n" {
+			return true
+		}
+	}
+	return false
+}
+
 // isIndexWriteCommand reports whether the Git subcommand mutates .git/index
 // (and therefore requires exclusive access to .git/index.lock).
 func isIndexWriteCommand(args []string) bool {
 	sub, firstArg := gitSubcommand(args)
 	switch sub {
-	case "add", "checkout", "switch", "restore", "reset", "clean", "rm", "mv",
+	case "add":
+		return !hasGitAddDryRun(args)
+	case "checkout", "switch", "restore", "reset", "clean", "rm", "mv",
 		"commit", "merge", "rebase", "cherry-pick", "revert", "pull",
 		"apply", "am", "update-index", "read-tree", "write-tree":
 		return true
@@ -188,6 +208,8 @@ func isIndexWriteCommand(args []string) bool {
 func isReadOnlyGitCommand(args []string) bool {
 	sub, firstArg := gitSubcommand(args)
 	switch sub {
+	case "add":
+		return hasGitAddDryRun(args)
 	case "status", "diff", "log", "show", "ls-files", "rev-parse", "rev-list",
 		"for-each-ref", "blame", "symbolic-ref", "show-ref", "merge-base",
 		"cat-file", "ls-tree", "diff-tree", "check-ignore", "describe",
@@ -223,11 +245,116 @@ func isReadOnlyGitCommand(args []string) bool {
 	}
 }
 
+// IndexLockError reports a confirmed unwritten .git/index.lock conflict from
+// Git itself (either during read-only preflight or when `git add` failed to
+// acquire disk index.lock before mutating the index).
+type IndexLockError struct {
+	Err error
+}
+
+func (e *IndexLockError) Error() string {
+	if e == nil || e.Err == nil {
+		return "git index.lock conflict"
+	}
+	return e.Err.Error()
+}
+
+func (e *IndexLockError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// IsTypedIndexLockError reports whether err wraps a confirmed unwritten
+// *IndexLockError (as opposed to arbitrary guard or path text that happens to
+// mention "index.lock").
+func IsTypedIndexLockError(err error) bool {
+	var ilErr *IndexLockError
+	return errors.As(err, &ilErr)
+}
+
+// StagePhase identifies the exact execution phase at which a guarded Git stage
+// attempt failed, separating pre-start aborts from post-start failures and
+// uncertain outcomes.
+type StagePhase uint8
+
+const (
+	StagePhaseNone StagePhase = iota
+	StagePhaseLockWait
+	StagePhasePreflight
+	StagePhaseFinalize
+	StagePhaseStartFailed
+	StagePhaseIndexLock
+	StagePhaseCommandFailed
+	StagePhaseCanceledAfterStart
+)
+
+func (p StagePhase) String() string {
+	switch p {
+	case StagePhaseLockWait:
+		return "lock_wait"
+	case StagePhasePreflight:
+		return "preflight"
+	case StagePhaseFinalize:
+		return "finalize"
+	case StagePhaseStartFailed:
+		return "start_failed"
+	case StagePhaseIndexLock:
+		return "index_lock"
+	case StagePhaseCommandFailed:
+		return "command_failed"
+	case StagePhaseCanceledAfterStart:
+		return "canceled_after_start"
+	default:
+		return "none"
+	}
+}
+
+// Started reports whether the failing attempt actually launched the Git
+// subprocess via cmd.Start.
+func (p StagePhase) Started() bool {
+	return p == StagePhaseIndexLock || p == StagePhaseCommandFailed || p == StagePhaseCanceledAfterStart
+}
+
+// Uncertain reports whether the Git subprocess was started and interrupted
+// before finishing cleanly, leaving index state potentially modified.
+func (p StagePhase) Uncertain() bool {
+	return p == StagePhaseCanceledAfterStart
+}
+
+// StageError annotates an error returned by StageWithSplitGuards with exact
+// launch-phase metadata so callers can distinguish pre-start aborts, confirmed
+// unwritten index.lock exhaustion, and post-start failures/cancellations.
+type StageError struct {
+	Phase         StagePhase
+	Attempt       int
+	ProcessStarts int
+	Err           error
+}
+
+func (e *StageError) Error() string {
+	if e == nil || e.Err == nil {
+		return "git stage failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *StageError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 // IsIndexLockError reports whether err failed because Git could not acquire
 // .git/index.lock (for example, due to a stale lock file left by a crashed process).
 func IsIndexLockError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if IsTypedIndexLockError(err) {
+		return true
 	}
 	return isIndexLockConflict(err.Error())
 }
@@ -280,7 +407,89 @@ func (r *Repo) runWithStdin(ctx context.Context, stdin string, args ...string) (
 	return r.execGit(ctx, stdin, nil, args...)
 }
 
+var indexLockRetryDelays = []time.Duration{
+	60 * time.Millisecond,
+	120 * time.Millisecond,
+	200 * time.Millisecond,
+	300 * time.Millisecond,
+}
+
 func (r *Repo) execGit(ctx context.Context, stdin string, extraEnv []string, args ...string) (string, error) {
+	return r.execGitWithAttemptGuard(ctx, stdin, extraEnv, nil, args...)
+}
+
+func (r *Repo) prepareGitCmd(
+	ctx context.Context,
+	stdin string,
+	extraEnv []string,
+	readOnly, indexWrite bool,
+	args ...string,
+) (*exec.Cmd, *bytes.Buffer, *bytes.Buffer, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	env := os.Environ()
+	if len(extraEnv) > 0 {
+		env = append(env, extraEnv...)
+	}
+	if readOnly {
+		env = withEnvKV(env, "GIT_OPTIONAL_LOCKS", "0")
+	}
+
+	fullArgs := append([]string{"-C", r.root}, args...)
+	cmd := exec.CommandContext(ctx, gitPath, fullArgs...)
+	cmd.Env = env
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	configureGitCmdCancel(cmd, indexWrite)
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	return cmd, &stdout, &stderr, nil
+}
+
+func (r *Repo) execGitOnce(ctx context.Context, stdin string, extraEnv []string, readOnly, indexWrite bool, args ...string) (string, error) {
+	cmd, stdout, stderr, err := r.prepareGitCmd(ctx, stdin, extraEnv, readOnly, indexWrite, args...)
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("git %s: %v: %w", strings.Join(args, " "), err, ctxErr)
+		}
+		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	err = cmd.Wait()
+	if err == nil {
+		return stdout.String(), nil
+	}
+	msg := strings.TrimSpace(stderr.String())
+	if msg == "" {
+		msg = err.Error()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return stdout.String(), fmt.Errorf("git %s: %s: %w", strings.Join(args, " "), msg, ctxErr)
+	}
+	baseErr := fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+	if isIndexLockConflict(stderr.String()) {
+		return stdout.String(), &IndexLockError{Err: baseErr}
+	}
+	return stdout.String(), baseErr
+}
+
+func (r *Repo) execGitWithAttemptGuard(
+	ctx context.Context,
+	stdin string,
+	extraEnv []string,
+	onBeforeAttempt func(ctx context.Context, attempt int) error,
+	args ...string,
+) (string, error) {
 	if ctx == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
@@ -290,59 +499,58 @@ func (r *Repo) execGit(ctx context.Context, stdin string, extraEnv []string, arg
 	readOnly := isReadOnlyGitCommand(args)
 	indexWrite := isIndexWriteCommand(args)
 
-	if indexWrite {
-		unlock, err := acquireRepoIndexLock(ctx, r.root)
-		if err != nil {
-			return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
-		}
-		defer unlock()
-	}
-
-	env := os.Environ()
-	if len(extraEnv) > 0 {
-		env = append(env, extraEnv...)
-	}
-	if readOnly {
-		env = withEnvKV(env, "GIT_OPTIONAL_LOCKS", "0")
-	}
-
-	retryDelays := []time.Duration{60 * time.Millisecond, 120 * time.Millisecond, 200 * time.Millisecond, 300 * time.Millisecond}
 	maxAttempts := 1
 	if indexWrite {
-		maxAttempts = 1 + len(retryDelays)
+		maxAttempts = 1 + len(indexLockRetryDelays)
 	}
 
-	fullArgs := append([]string{"-C", r.root}, args...)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		cmd := exec.CommandContext(ctx, "git", fullArgs...)
-		cmd.Env = env
-		if stdin != "" {
-			cmd.Stdin = strings.NewReader(stdin)
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 		}
-		configureGitCmdCancel(cmd, indexWrite)
 
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		err := cmd.Run()
+		unlock := func() {}
+		if indexWrite {
+			var lockErr error
+			unlock, lockErr = acquireRepoIndexLock(ctx, r.root)
+			if lockErr != nil {
+				return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), lockErr)
+			}
+		}
+
+		if onBeforeAttempt != nil {
+			if guardErr := onBeforeAttempt(ctx, attempt); guardErr != nil {
+				unlock()
+				if indexWrite && attempt < len(indexLockRetryDelays) && IsTypedIndexLockError(guardErr) && ctx.Err() == nil {
+					timer := time.NewTimer(indexLockRetryDelays[attempt])
+					select {
+					case <-timer.C:
+						continue
+					case <-ctx.Done():
+						timer.Stop()
+						return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), ctx.Err())
+					}
+				}
+				return "", guardErr
+			}
+		}
+
+		stdout, err := r.execGitOnce(ctx, stdin, extraEnv, readOnly, indexWrite, args...)
+		unlock()
 		if err == nil {
-			return stdout.String(), nil
+			return stdout, nil
 		}
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		if indexWrite && attempt < len(retryDelays) && isIndexLockConflict(msg) && ctx.Err() == nil {
-			timer := time.NewTimer(retryDelays[attempt])
+		if indexWrite && attempt < len(indexLockRetryDelays) && IsTypedIndexLockError(err) && ctx.Err() == nil {
+			timer := time.NewTimer(indexLockRetryDelays[attempt])
 			select {
 			case <-timer.C:
 				continue
 			case <-ctx.Done():
 				timer.Stop()
-				return stdout.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+				return stdout, fmt.Errorf("git %s: %w", strings.Join(args, " "), ctx.Err())
 			}
 		}
-		return stdout.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+		return stdout, err
 	}
 	return "", nil
 }
@@ -353,7 +561,7 @@ func (r *Repo) gitDir(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	gd := strings.TrimSpace(out)
+	gd := strings.TrimRight(out, "\r\n")
 	if gd == "" {
 		return "", fmt.Errorf("empty git dir")
 	}
@@ -644,6 +852,348 @@ func (r *Repo) Stage(ctx context.Context, relPaths ...string) error {
 	args := append([]string{"add", "--"}, literalPathspecs(relPaths)...)
 	_, err := r.run(ctx, args...)
 	return err
+}
+
+// StageOnce runs a single `git add -- <literalPathspecs>` attempt under the
+// per-repo in-process index lock without internal index.lock retries.
+func (r *Repo) StageOnce(ctx context.Context, relPaths ...string) error {
+	if len(relPaths) == 0 {
+		return fmt.Errorf("git add: empty path list")
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+	}
+	args := append([]string{"add", "--"}, literalPathspecs(relPaths)...)
+	unlock, err := acquireRepoIndexLock(ctx, r.root)
+	if err != nil {
+		return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	defer unlock()
+	_, err = r.execGitOnce(ctx, "", nil, false, true, args...)
+	return err
+}
+
+// StageWithSplitGuards stages relPaths into the Git index using a strict
+// two-phase launch protocol under the per-repo in-process index lock:
+//  1. Acquire per-repo in-process index lock and check context cancellation.
+//  2. Run preflight(ctx, attempt) (blocking read-only validation, dry-run,
+//     post-dry-run I/O verification, watch draining, and policy checks).
+//  3. Pre-construct the exact exec.Cmd (resolving git binary via PATH, args,
+//     env, cancellation policy, and stdout/stderr buffers).
+//  4. Run finalize() (strictly in-memory, non-blocking verification right
+//     before launch — zero subprocesses, zero disk I/O, zero lock waits).
+//  5. Immediately invoke cmd.Start() followed by cmd.Wait().
+//
+// Only confirmed unwritten disk index.lock conflicts (a typed *IndexLockError
+// from preflight, or git add's own stderr reporting index.lock while ctx is
+// uncanceled) release the repo index lock, sleep cancellably, and retry from
+// step 1 with a fresh preflight and finalize. All errors are wrapped in
+// *StageError so callers can distinguish pre-start aborts from post-start
+// failures and uncertain cancellations.
+func (r *Repo) StageWithSplitGuards(
+	ctx context.Context,
+	relPaths []string,
+	preflight func(ctx context.Context, attempt int) error,
+	finalize func() error,
+) error {
+	if len(relPaths) == 0 {
+		return &StageError{
+			Phase: StagePhasePreflight,
+			Err:   fmt.Errorf("git add: empty path list"),
+		}
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+	}
+
+	args := append([]string{"add", "--"}, literalPathspecs(relPaths)...)
+	maxAttempts := 1 + len(indexLockRetryDelays)
+	processStarts := 0
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return &StageError{
+				Phase:         StagePhaseLockWait,
+				Attempt:       attempt,
+				ProcessStarts: processStarts,
+				Err:           fmt.Errorf("git %s: %w", strings.Join(args, " "), err),
+			}
+		}
+
+		unlock, lockErr := acquireRepoIndexLock(ctx, r.root)
+		if lockErr != nil {
+			return &StageError{
+				Phase:         StagePhaseLockWait,
+				Attempt:       attempt,
+				ProcessStarts: processStarts,
+				Err:           fmt.Errorf("git %s: %w", strings.Join(args, " "), lockErr),
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			unlock()
+			return &StageError{
+				Phase:         StagePhaseLockWait,
+				Attempt:       attempt,
+				ProcessStarts: processStarts,
+				Err:           fmt.Errorf("git %s: %w", strings.Join(args, " "), err),
+			}
+		}
+
+		if preflight != nil {
+			if preErr := preflight(ctx, attempt); preErr != nil {
+				unlock()
+				if attempt < len(indexLockRetryDelays) && IsTypedIndexLockError(preErr) && ctx.Err() == nil {
+					timer := time.NewTimer(indexLockRetryDelays[attempt])
+					select {
+					case <-timer.C:
+						continue
+					case <-ctx.Done():
+						timer.Stop()
+						return &StageError{
+							Phase:         StagePhaseLockWait,
+							Attempt:       attempt,
+							ProcessStarts: processStarts,
+							Err:           fmt.Errorf("git %s: %w", strings.Join(args, " "), ctx.Err()),
+						}
+					}
+				}
+				return &StageError{
+					Phase:         StagePhasePreflight,
+					Attempt:       attempt,
+					ProcessStarts: processStarts,
+					Err:           preErr,
+				}
+			}
+		}
+
+		// Pre-construct the exact command (PATH lookup, env, args, cancel policy,
+		// output buffers) BEFORE running the non-blocking finalize check so
+		// cmd.Start() executes immediately after finalize() returns nil.
+		cmd, _, stderr, prepErr := r.prepareGitCmd(ctx, "", nil, false, true, args...)
+		if prepErr != nil {
+			unlock()
+			phase := StagePhaseStartFailed
+			if ctx.Err() != nil {
+				phase = StagePhaseFinalize
+			}
+			return &StageError{
+				Phase:         phase,
+				Attempt:       attempt,
+				ProcessStarts: processStarts,
+				Err:           prepErr,
+			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			unlock()
+			return &StageError{
+				Phase:         StagePhaseFinalize,
+				Attempt:       attempt,
+				ProcessStarts: processStarts,
+				Err:           fmt.Errorf("git %s: %w", strings.Join(args, " "), err),
+			}
+		}
+		if finalize != nil {
+			if finErr := finalize(); finErr != nil {
+				unlock()
+				return &StageError{
+					Phase:         StagePhaseFinalize,
+					Attempt:       attempt,
+					ProcessStarts: processStarts,
+					Err:           finErr,
+				}
+			}
+		}
+
+		// Single launch point immediately following strictly non-blocking finalize.
+		if startErr := cmd.Start(); startErr != nil {
+			unlock()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return &StageError{
+					Phase:         StagePhaseStartFailed,
+					Attempt:       attempt,
+					ProcessStarts: processStarts,
+					Err:           fmt.Errorf("git %s: %v: %w", strings.Join(args, " "), startErr, ctxErr),
+				}
+			}
+			return &StageError{
+				Phase:         StagePhaseStartFailed,
+				Attempt:       attempt,
+				ProcessStarts: processStarts,
+				Err:           fmt.Errorf("git %s: %w", strings.Join(args, " "), startErr),
+			}
+		}
+		processStarts++
+
+		waitErr := cmd.Wait()
+		unlock()
+		if waitErr == nil {
+			return nil
+		}
+
+		rawStderr := stderr.String()
+		msg := strings.TrimSpace(rawStderr)
+		if msg == "" {
+			msg = waitErr.Error()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return &StageError{
+				Phase:         StagePhaseCanceledAfterStart,
+				Attempt:       attempt,
+				ProcessStarts: processStarts,
+				Err:           fmt.Errorf("git %s: %s: %w", strings.Join(args, " "), msg, ctxErr),
+			}
+		}
+		if isIndexLockConflict(rawStderr) {
+			lockErr := &IndexLockError{Err: fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)}
+			if attempt < len(indexLockRetryDelays) {
+				timer := time.NewTimer(indexLockRetryDelays[attempt])
+				select {
+				case <-timer.C:
+					continue
+				case <-ctx.Done():
+					timer.Stop()
+					return &StageError{
+						Phase:         StagePhaseLockWait,
+						Attempt:       attempt,
+						ProcessStarts: processStarts,
+						Err:           fmt.Errorf("git %s: %w", strings.Join(args, " "), ctx.Err()),
+					}
+				}
+			}
+			return &StageError{
+				Phase:         StagePhaseIndexLock,
+				Attempt:       attempt,
+				ProcessStarts: processStarts,
+				Err:           lockErr,
+			}
+		}
+		return &StageError{
+			Phase:         StagePhaseCommandFailed,
+			Attempt:       attempt,
+			ProcessStarts: processStarts,
+			Err:           fmt.Errorf("git %s: %s", strings.Join(args, " "), msg),
+		}
+	}
+	return nil
+}
+
+// StageWithAttemptGuard stages relPaths into the Git index with cancellable
+// index.lock retry backoff, invoking onBeforeAttempt AFTER acquiring the
+// per-repo in-process index lock and BEFORE EVERY `git add` attempt (attempt 0
+// and every retry after backoff). It delegates to StageWithSplitGuards.
+//
+// Because onBeforeAttempt executes while the per-repo in-process index lock is
+// held, callers MUST NOT invoke Repo.Stage or any other index-writing Repo
+// method on the same repository inside onBeforeAttempt. Read-only helpers such
+// as DryRunStage and IndexedEntriesMatch do not acquire the per-repo index lock.
+func (r *Repo) StageWithAttemptGuard(ctx context.Context, relPaths []string, onBeforeAttempt func(ctx context.Context, attempt int) error) error {
+	return r.StageWithSplitGuards(ctx, relPaths, onBeforeAttempt, nil)
+}
+
+// DryRunStage performs a read-only `git add --dry-run -- <literalPathspecs>`
+// pre-flight validation (with GIT_OPTIONAL_LOCKS=0 and without acquiring the
+// in-process per-repo index lock, so it is safe to call from a StageWithAttemptGuard
+// verification callback without re-entering the index lock).
+func (r *Repo) DryRunStage(ctx context.Context, relPaths ...string) error {
+	if len(relPaths) == 0 {
+		return fmt.Errorf("git add --dry-run: empty path list")
+	}
+	args := append([]string{"add", "--dry-run", "--"}, literalPathspecs(relPaths)...)
+	_, err := r.run(ctx, args...)
+	return err
+}
+
+// HasIndexEntry reports whether relPath (interpreted strictly as a literal
+// repository-relative path without glob expansion or whitespace trimming)
+// currently exists in the Git index, including deleted files, symlinks, or
+// deleted directory descendants.
+func (r *Repo) HasIndexEntry(ctx context.Context, relPath string) (bool, error) {
+	if relPath == "" {
+		return false, nil
+	}
+	matched, err := r.IndexedEntriesMatch(ctx, []string{relPath})
+	if err != nil {
+		return false, err
+	}
+	return matched[relPath], nil
+}
+
+// IndexedEntriesMatch batch-queries the Git index using literalPathspecs for
+// all relPaths in a single read-only `git ls-files --stage -z` invocation,
+// returning a map from each input relPath to whether an exact entry OR a
+// descendant entry beneath that directory exists in the Git index. Real Git
+// errors (e.g. corrupt index, missing repo, canceled context) are always
+// returned rather than conflated with "not found in index".
+func (r *Repo) IndexedEntriesMatch(ctx context.Context, relPaths []string) (map[string]bool, error) {
+	res := make(map[string]bool, len(relPaths))
+	if len(relPaths) == 0 {
+		return res, nil
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+	}
+	// Normalize slashes for pathspec lookup while preserving significant spaces.
+	type queryEntry struct {
+		raw  string
+		norm string // slash-separated without trailing '/'
+	}
+	queries := make([]queryEntry, 0, len(relPaths))
+	specs := make([]string, 0, len(relPaths))
+	for _, raw := range relPaths {
+		if raw == "" {
+			continue
+		}
+		norm := strings.TrimSuffix(filepath.ToSlash(raw), "/")
+		if norm == "" {
+			continue
+		}
+		queries = append(queries, queryEntry{raw: raw, norm: norm})
+		specs = append(specs, literalPathspec(norm))
+	}
+	if len(specs) == 0 {
+		return res, nil
+	}
+	args := append([]string{"ls-files", "--stage", "-z", "--"}, specs...)
+	out, err := r.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return res, nil
+	}
+	for out != "" {
+		rec, rest, ok := strings.Cut(out, "\x00")
+		if !ok {
+			rec = out
+			out = ""
+		} else {
+			out = rest
+		}
+		if rec == "" {
+			continue
+		}
+		_, name, hasTab := strings.Cut(rec, "\t")
+		if !hasTab || name == "" {
+			continue
+		}
+		name = filepath.ToSlash(name)
+		for _, q := range queries {
+			if res[q.raw] {
+				continue
+			}
+			if name == q.norm || strings.HasPrefix(name, q.norm+"/") {
+				res[q.raw] = true
+			}
+		}
+	}
+	return res, nil
 }
 
 func (r *Repo) StageAll(ctx context.Context) error {

@@ -289,6 +289,8 @@ type PluginRegistryConfig struct {
 // local development plugin directories, and marketplace registry sources.
 type PluginSettings struct {
 	EditorDefaults      map[string]string            `json:"editor_defaults,omitempty"`
+	RendererPreference  string                       `json:"renderer_preference,omitempty"` // "" / "plugin" (default), "native", or "webview"
+	RendererOverrides   map[string]string            `json:"renderer_overrides,omitempty"`  // "<pluginID>/<providerID>" -> "native" | "webview"
 	Disabled            map[string]bool              `json:"disabled,omitempty"`
 	Configs             map[string]map[string]string `json:"configs,omitempty"`
 	SecretRefs          map[string]map[string]string `json:"secret_refs,omitempty"`
@@ -761,6 +763,22 @@ func Load(path string) Settings {
 	}
 	if cfg.Plugins.DefaultWorkflowMode == "" {
 		cfg.Plugins.DefaultWorkflowMode = "branch"
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Plugins.RendererPreference)) {
+	case "native", "webview":
+		cfg.Plugins.RendererPreference = strings.ToLower(strings.TrimSpace(cfg.Plugins.RendererPreference))
+	default:
+		cfg.Plugins.RendererPreference = ""
+	}
+	if len(cfg.Plugins.RendererOverrides) > 0 {
+		clean := make(map[string]string, len(cfg.Plugins.RendererOverrides))
+		for k, v := range cfg.Plugins.RendererOverrides {
+			v = strings.ToLower(strings.TrimSpace(v))
+			if k != "" && (v == "native" || v == "webview") {
+				clean[k] = v
+			}
+		}
+		cfg.Plugins.RendererOverrides = clean
 	}
 	if len(cfg.Plugins.Registries) == 0 {
 		cfg.Plugins.Registries = DefaultPluginSettings().Registries
@@ -1892,6 +1910,13 @@ func (s Settings) BuildLSPConfigsForWorkspace(rootDir string) []lsp.ServerConfig
 			}
 			if scoped := s.ScopedDirsForWorkspace(rootDir); len(scoped) > 0 {
 				cfg.ScopedDirs = scoped
+			}
+			if goEnv := s.GoToolchainEnv(); len(goEnv) > 0 {
+				cfg.Env = goEnv
+			}
+		} else if key == "java" {
+			if javaEnv := s.MavenToolchainEnv(); len(javaEnv) > 0 {
+				cfg.Env = javaEnv
 			}
 		}
 		byKey[key] = cfg

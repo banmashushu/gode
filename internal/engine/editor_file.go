@@ -26,6 +26,8 @@ var (
 type EditorFile struct {
 	engine                    *Engine
 	doc                       *Document
+	origin                    DocumentOrigin
+	openGen                   uint64
 	path, target, kind, mount string
 	readOnly                  bool
 
@@ -174,10 +176,14 @@ func (e *Engine) AcquireEditorFile(doc *Document, kind string, readOnly bool) (*
 	if doc == nil || doc.Buffer == nil || doc.Original == nil || doc.ExternalReadOnly || doc.VirtualURI != "" {
 		return nil, ErrReadOnlyExternal
 	}
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return nil, ErrEditorFileConflict
+	}
 	if err := validateEditorData(kind, nil); err != nil {
 		return nil, err
 	}
-	f := &EditorFile{engine: e, doc: doc, path: doc.AbsPath, kind: kind, readOnly: readOnly}
+	origin := doc.Origin()
+	f := &EditorFile{engine: e, doc: doc, origin: origin, openGen: origin.OpenGeneration, path: doc.AbsPath, kind: kind, readOnly: readOnly}
 	t, err := e.resolveEditorTarget(f.path, false)
 	if err != nil {
 		return nil, err
@@ -242,7 +248,7 @@ func (f *EditorFile) active(write bool) error {
 	e.servicesMu.Lock()
 	closed := e.shuttingDown
 	e.servicesMu.Unlock()
-	if closed || current != f.doc || f.doc.AbsPath != f.path {
+	if closed || current != f.doc || f.doc.IsDetached() || f.doc.AbsPath != f.path || (f.openGen != 0 && f.doc.OpenGeneration() != f.openGen) {
 		return os.ErrClosed
 	}
 	if f.doc.ExternalReadOnly || f.doc.VirtualURI != "" {
@@ -300,6 +306,9 @@ func (f *EditorFile) mayCommit() error {
 func (f *EditorFile) checkLocked(staged *editorTarget) error {
 	if err := f.active(false); err != nil {
 		return err
+	}
+	if err := f.engine.verifyDocumentOrigin(f.origin, f.path); err != nil {
+		return fmt.Errorf("%w: %w", ErrEditorFileConflict, err)
 	}
 	t, err := f.engine.resolveEditorTarget(f.path, false)
 	if err != nil {
@@ -511,6 +520,12 @@ func (f *EditorFile) Close() {
 	// handing a clean source buffer back to the ordinary editor. The cheap
 	// metadata shortcut is only used for close, never for committing edits.
 	if f.readOnly || f.active(false) != nil {
+		return
+	}
+	if f.engine.verifyDocumentOrigin(f.origin, f.path) != nil {
+		for _, d := range f.documents() {
+			d.sourceStale.Store(true)
+		}
 		return
 	}
 	info, err := os.Stat(f.path)

@@ -247,7 +247,7 @@ func (a *App) pluginPromptFormModal(c *ui.Context, p theme.Palette) {
 				if pf.Submitting {
 					lbl = a.tr("提交中...", "Submitting...")
 				}
-				if wincPillBtn(c, p, "ppf-submit", lbl, true) && !pf.Submitting {
+				if wincPillBtnBusy(c, p, "ppf-submit", lbl, true, pf.Submitting) {
 					a.submitPluginPromptForm()
 				}
 			})

@@ -50,12 +50,12 @@ func claudeInstructions(req TurnRequest) string {
 	case ModeAsk:
 		sb.WriteString("Answer the question without modifying files or running mutating commands.")
 	case ModePlan:
-		sb.WriteString("Plan only. Do not modify files or run mutating commands. Keep TaskCreate/TaskUpdate or TodoWrite current for multi-step plans, and present a clear structured Markdown implementation plan.")
+		sb.WriteString("Plan only. Do not modify files or run mutating commands. For any multi-step investigation or plan (2+ tool calls/steps, including checking Slack/Jira/logs/docs or verifying code), call mcp__gode__update_plan IN PARALLEL with your very first tool call (never as a solo round trip) with a concise 1-sentence intro (in the user's language) and 2-5 short imperative items (marking the first item in_progress), then send {\"advance\": true} alongside the tool call starting each next step (fall back to TaskCreate/TaskUpdate only if unavailable), and present a clear structured Markdown implementation plan.")
 	default:
 		sb.WriteString("Use Gode MCP for edits to preserve unsaved buffers and checkpoint undo. Do not use shell redirection for file edits.")
 	}
 	if req.canDelegate() {
-		sb.WriteString(" For multi-step work keep TaskCreate/TaskUpdate or TodoWrite current. Use relevant skills and delegate independent work when useful or requested. Prefer matching project agents; gode-research can investigate.")
+		sb.WriteString(" For any request that edits files or runs more than one tool/command (investigations, deployments, Slack/Jira/log checks, doc comparisons, drafting specs/plans, or implementing and testing code), call mcp__gode__update_plan IN PARALLEL with your very first tool call (never as a solo round trip) with a concise 1-sentence intro (in the user's language) and 2-5 short imperative items (marking the first active item in_progress), and send {\"advance\": true} (or {\"done\": [...], \"start\": N}) alongside the tool call starting each next step (fall back to TaskCreate/TaskUpdate only if unavailable). Use relevant skills and delegate independent work when useful or requested. Prefer matching project agents; gode-research can investigate.")
 		if req.Approval != ApprovalReadOnly {
 			sb.WriteString(" Assign disjoint files to editing agents; gode-worker edits through Gode.")
 		}
@@ -69,7 +69,7 @@ func claudeInstructions(req TurnRequest) string {
 }
 
 func (b *ClaudeCLIBackend) withPromptRefresh(ctx context.Context, bin string, req TurnRequest, args []string) []string {
-	if req.CLISessionID != "" && !req.interactiveAt.IsZero() && req.schedulePermission == "" && !req.DisableTools && b.BinaryPath == "" && b.supportsPromptRefresh(ctx, bin) {
+	if req.CLISessionID != "" && req.CLISessionEpoch == req.ContextEpoch && !req.interactiveAt.IsZero() && req.schedulePermission == "" && !req.DisableTools && b.BinaryPath == "" && b.supportsPromptRefresh(ctx, bin) {
 		return append(args, "--system-prompt-snapshot", "off")
 	}
 	return args
@@ -77,12 +77,26 @@ func (b *ClaudeCLIBackend) withPromptRefresh(ctx context.Context, bin string, re
 
 // Older Claude versions reject --system-prompt-snapshot. Check once per
 // backend, only when resuming a conversation with changing IDE context.
+// Canceled probes do not poison the cached result.
 func (b *ClaudeCLIBackend) supportsPromptRefresh(ctx context.Context, bin string) bool {
-	b.promptProbe.Do(func() {
-		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		out, err := exec.CommandContext(probe, bin, "--help").Output()
-		b.refreshPrompt = err == nil && bytes.Contains(out, []byte("--system-prompt-snapshot"))
-	})
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	b.promptProbeMu.Lock()
+	defer b.promptProbeMu.Unlock()
+	if b.promptProbed {
+		return b.refreshPrompt
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probe, bin, "--help").Output()
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	b.refreshPrompt = err == nil && bytes.Contains(out, []byte("--system-prompt-snapshot"))
+	b.promptProbed = true
 	return b.refreshPrompt
 }

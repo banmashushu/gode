@@ -47,6 +47,8 @@ func (a *App) sidebarTitle(tab int) string {
 		return a.tr("依赖与构建", "Dependencies")
 	case sidebarPlugins:
 		return a.tr("插件中心", "Plugin Center")
+	case sidebarAgents:
+		return a.tr("并行任务", "Agents")
 	default:
 		return a.tr("文件", "Files")
 	}
@@ -107,7 +109,7 @@ func (a *App) activityRail(c *ui.Context, p theme.Palette) {
 		Margin(0, 0, 0, theme.IslandMargin).AlignItems(ui.Center).Clip()
 	size := float32(34)
 	if height := rail.Bounds().H; height > 0 {
-		size = max(19, min(size, (height-40)/7))
+		size = max(19, min(size, (height-40)/8))
 	}
 	visible := a.showSidebar && !(a.showGitLog && a.gitLogMax)
 	active := a.currentRailPin()
@@ -146,6 +148,9 @@ func (a *App) activityRail(c *ui.Context, p theme.Palette) {
 					ui.Box(c).Absolute().Left(-4).Width(3).Height(min(20, size-6)).Radius(2).Background(p.Accent)
 				}
 				theme.DrawIcon(c, ic, min(size-3, 18), col)
+				if key == "rail-agents" && a.hasAgentAttention() {
+					ui.Box(c).Absolute().Right(3).Top(3).Width(6).Height(6).Radius(3).Background(p.Warning)
+				}
 				if key == "rail-git" && a.gitStatus.IsRepo {
 					conflict := len(a.gitStatus.Conflicts) > 0
 					if conflict || len(a.gitStatus.Staged)+len(a.gitStatus.Unstaged) > 0 {
@@ -169,6 +174,7 @@ func (a *App) activityRail(c *ui.Context, p theme.Palette) {
 				}
 			}
 		}
+		pick(sidebarAgents, "rail-agents", theme.IconAI, a.tr("并行任务", "Agents"))
 		pick(sidebarFiles, "rail-files", theme.IconFolder, a.tr("文件资源管理器", "Files"))
 		pick(sidebarSearch, "rail-search", theme.IconSearch, a.tr("项目全文搜索", "Project Search"))
 		pick(sidebarGit, "rail-git", theme.IconGit, a.tr("变更与版本控制", "Git Changes & Pull Requests"))

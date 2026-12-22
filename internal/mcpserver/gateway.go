@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -56,11 +57,39 @@ type WindowRegistry struct {
 	mu         sync.RWMutex
 	order      []*engine.Engine
 	focusedEng *engine.Engine
+	alive      map[*engine.Engine]*atomic.Bool
 }
 
 // NewWindowRegistry creates an empty multi-window registry.
 func NewWindowRegistry() *WindowRegistry {
-	return &WindowRegistry{}
+	return &WindowRegistry{
+		alive: make(map[*engine.Engine]*atomic.Bool),
+	}
+}
+
+func (r *WindowRegistry) ensureAliveLocked(eng *engine.Engine) *atomic.Bool {
+	if r.alive == nil {
+		r.alive = make(map[*engine.Engine]*atomic.Bool)
+	}
+	flag, ok := r.alive[eng]
+	if !ok || flag == nil || !flag.Load() {
+		flag = new(atomic.Bool)
+		flag.Store(true)
+		r.alive[eng] = flag
+	}
+	return flag
+}
+
+func (r *WindowRegistry) engineAliveFlag(eng *engine.Engine) *atomic.Bool {
+	if r == nil || eng == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.alive == nil {
+		return nil
+	}
+	return r.alive[eng]
 }
 
 // Register adds eng to the registry (idempotent). The first registered window
@@ -71,6 +100,7 @@ func (r *WindowRegistry) Register(eng *engine.Engine) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.ensureAliveLocked(eng)
 	for _, existing := range r.order {
 		if existing == eng {
 			if r.focusedEng == nil {
@@ -96,6 +126,13 @@ func (r *WindowRegistry) Replace(oldEng, newEng *engine.Engine) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if oldEng != nil && oldEng != newEng {
+		if flag := r.alive[oldEng]; flag != nil {
+			flag.Store(false)
+			delete(r.alive, oldEng)
+		}
+	}
+	r.ensureAliveLocked(newEng)
 	replaced := false
 	for i, existing := range r.order {
 		if existing == oldEng {
@@ -119,6 +156,10 @@ func (r *WindowRegistry) Unregister(eng *engine.Engine) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if flag := r.alive[eng]; flag != nil {
+		flag.Store(false)
+		delete(r.alive, eng)
+	}
 	for i, existing := range r.order {
 		if existing == eng {
 			r.order = append(r.order[:i], r.order[i+1:]...)
@@ -141,6 +182,7 @@ func (r *WindowRegistry) MarkFocused(eng *engine.Engine) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.ensureAliveLocked(eng)
 	found := false
 	for _, existing := range r.order {
 		if existing == eng {
@@ -365,16 +407,38 @@ func isPathWithinDir(target, dir string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+type routedStagePlan struct {
+	eng        *engine.Engine
+	engAlive   *atomic.Bool
+	pinnedHint string
+	routeEpoch uint64
+	callerKey  string
+	expiresAt  time.Time
+}
+
+func routingStageCallerKey(ctx context.Context) string {
+	var parts []string
+	if rs := engine.ReviewSource(ctx); rs != "" {
+		parts = append(parts, "rs:"+rs)
+	}
+	if ck := engine.GitStageCallerKey(ctx); ck != "" {
+		parts = append(parts, "ck:"+ck)
+	}
+	return strings.Join(parts, "|")
+}
+
 // RoutingService implements engine.Service, engine.CodeActionApplier,
 // engine.HierarchyProvider, engine.DebugAdvancedController,
-// engine.DebugM2Controller, and engine.DepsController by dynamically routing
-// each MCP call to the matching open Gode window.
+// engine.DebugM2Controller, engine.DepsController, and engine.GitStagePlanService
+// by dynamically routing each MCP call to the matching open Gode window.
 type RoutingService struct {
 	reg         *WindowRegistry
 	fixedWindow bool
 
 	mu         sync.RWMutex
 	pinnedHint string
+	routeEpoch atomic.Uint64
+	stagePlans map[string]routedStagePlan
 }
 
 var (
@@ -384,6 +448,7 @@ var (
 	_ engine.DebugAdvancedController = (*RoutingService)(nil)
 	_ engine.DebugM2Controller       = (*RoutingService)(nil)
 	_ engine.DepsController          = (*RoutingService)(nil)
+	_ engine.GitStagePlanService     = (*RoutingService)(nil)
 )
 
 // NewRoutingService creates a dynamic multi-window engine.Service router.
@@ -394,16 +459,20 @@ func NewRoutingService(reg *WindowRegistry, initialHint string, fixedWindow bool
 		reg:         reg,
 		fixedWindow: fixedWindow,
 		pinnedHint:  strings.TrimSpace(initialHint),
+		stagePlans:  make(map[string]routedStagePlan),
 	}
 }
 
 // Select pins this session's default workspace (or clears the pin when hint is
-// empty or "auto", returning to follow-focused-window mode).
+// empty or "auto", returning to follow-focused-window mode). Changing routing
+// invalidates any previously prepared GitStagePlan handles for this session.
 func (rs *RoutingService) Select(hint string) (*engine.Engine, error) {
 	clean := strings.TrimSpace(hint)
 	if clean == "" || strings.EqualFold(clean, "auto") {
 		rs.mu.Lock()
 		rs.pinnedHint = ""
+		rs.routeEpoch.Add(1)
+		clear(rs.stagePlans)
 		rs.mu.Unlock()
 		eng := rs.reg.Focused()
 		if eng == nil {
@@ -417,6 +486,8 @@ func (rs *RoutingService) Select(hint string) (*engine.Engine, error) {
 	}
 	rs.mu.Lock()
 	rs.pinnedHint = canonicalDir(eng.RootDir())
+	rs.routeEpoch.Add(1)
+	clear(rs.stagePlans)
 	rs.mu.Unlock()
 	return eng, nil
 }
@@ -978,16 +1049,208 @@ func (rs *RoutingService) GitBlame(ctx context.Context, relPath, root string) ([
 	return eng.GitBlame(ctx, relPath, root)
 }
 
-func (rs *RoutingService) GitStage(ctx context.Context, paths []string, root string) error {
-	var absHints []string
-	if len(paths) > 0 {
-		absHints = append(absHints, paths[0])
+func (rs *RoutingService) isEngineRegistered(eng *engine.Engine) bool {
+	if rs == nil || rs.reg == nil || eng == nil {
+		return false
 	}
-	eng, err := rs.resolveRoot(root, absHints...)
+	for _, cur := range rs.reg.snapshotEnginesFocusedFirst() {
+		if cur == eng {
+			return true
+		}
+	}
+	return false
+}
+
+func (rs *RoutingService) resolveGitStageEngine(paths []string, root string) (*engine.Engine, error) {
+	if err := engine.ValidateGitStagePaths(paths); err != nil {
+		return nil, err
+	}
+	rs.mu.RLock()
+	fixed := rs.fixedWindow
+	rs.mu.RUnlock()
+	if fixed {
+		return rs.resolveDefault()
+	}
+	var absHints []string
+	var absEng *engine.Engine
+	for _, p := range paths {
+		if filepath.IsAbs(p) {
+			absHints = append(absHints, p)
+			if e := rs.reg.ResolvePath(p); e != nil {
+				if absEng != nil && absEng != e {
+					return nil, fmt.Errorf("git_stage paths span multiple Gode windows (%s and %s); stage one window at a time", absEng.RootDir(), e.RootDir())
+				}
+				absEng = e
+			}
+		}
+	}
+	return rs.resolveRoot(root, absHints...)
+}
+
+func (rs *RoutingService) PrepareGitStageHandle(ctx context.Context, paths []string, root string) (*engine.GitStagePlanHandle, error) {
+	eng, err := rs.resolveGitStageEngine(paths, root)
+	if err != nil {
+		return nil, err
+	}
+	rs.mu.RLock()
+	pinned := rs.pinnedHint
+	epoch := rs.routeEpoch.Load()
+	rs.mu.RUnlock()
+	engAlive := rs.reg.engineAliveFlag(eng)
+	caller := routingStageCallerKey(ctx)
+
+	handle, err := eng.PrepareGitStageHandle(ctx, paths, root)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	rs.mu.Lock()
+	if rs.stagePlans == nil {
+		rs.stagePlans = make(map[string]routedStagePlan)
+	}
+	for id, entry := range rs.stagePlans {
+		if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+			delete(rs.stagePlans, id)
+		}
+	}
+	if rs.routeEpoch.Load() != epoch || rs.pinnedHint != pinned || !rs.isEngineRegistered(eng) || (engAlive != nil && !engAlive.Load()) {
+		rs.mu.Unlock()
+		return nil, errors.New("git_stage plan invalidated: gateway window routing changed during preparation")
+	}
+	rs.stagePlans[handle.HandleID] = routedStagePlan{
+		eng:        eng,
+		engAlive:   engAlive,
+		pinnedHint: pinned,
+		routeEpoch: epoch,
+		callerKey:  caller,
+		expiresAt:  handle.ExpiresAt,
+	}
+	rs.mu.Unlock()
+	return handle, nil
+}
+
+func (rs *RoutingService) verifyStageRoute(bound routedStagePlan, handleID string) error {
+	rs.mu.RLock()
+	curEpoch := rs.routeEpoch.Load()
+	curPinned := rs.pinnedHint
+	rs.mu.RUnlock()
+	if bound.eng == nil || bound.routeEpoch != curEpoch || bound.pinnedHint != curPinned || !rs.isEngineRegistered(bound.eng) || (bound.engAlive != nil && !bound.engAlive.Load()) {
+		if handleID != "" {
+			return fmt.Errorf("git_stage plan handle %q invalidated: gateway window routing changed", handleID)
+		}
+		return errors.New("git_stage invalidated: gateway window routing changed")
+	}
+	if !bound.expiresAt.IsZero() && time.Now().After(bound.expiresAt) {
+		if handleID != "" {
+			return fmt.Errorf("git_stage plan handle %q expired during execution", handleID)
+		}
+		return errors.New("git_stage expired during execution")
+	}
+	return nil
+}
+
+func (rs *RoutingService) finalizeStageRoute(bound routedStagePlan, handleID string) error {
+	if bound.eng == nil || rs.routeEpoch.Load() != bound.routeEpoch || (bound.engAlive != nil && !bound.engAlive.Load()) {
+		if handleID != "" {
+			return fmt.Errorf("git_stage plan handle %q invalidated: gateway window routing changed", handleID)
+		}
+		return errors.New("git_stage invalidated: gateway window routing changed")
+	}
+	if !bound.expiresAt.IsZero() && time.Now().After(bound.expiresAt) {
+		if handleID != "" {
+			return fmt.Errorf("git_stage plan handle %q expired before launch", handleID)
+		}
+		return errors.New("git_stage expired before launch")
+	}
+	return nil
+}
+
+func (rs *RoutingService) lookupStagePlanRoute(ctx context.Context, handleID string, consume bool) (routedStagePlan, error) {
+	caller := routingStageCallerKey(ctx)
+	now := time.Now()
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	bound, ok := rs.stagePlans[handleID]
+	if !ok || bound.eng == nil {
+		return routedStagePlan{}, fmt.Errorf("git_stage plan handle %q is unknown or invalidated by routing change", handleID)
+	}
+	if !bound.expiresAt.IsZero() && now.After(bound.expiresAt) {
+		delete(rs.stagePlans, handleID)
+		return routedStagePlan{}, fmt.Errorf("git_stage plan handle %q expired", handleID)
+	}
+	if bound.routeEpoch != rs.routeEpoch.Load() || bound.pinnedHint != rs.pinnedHint || !rs.isEngineRegistered(bound.eng) || (bound.engAlive != nil && !bound.engAlive.Load()) {
+		delete(rs.stagePlans, handleID)
+		return routedStagePlan{}, fmt.Errorf("git_stage plan handle %q invalidated: gateway window routing changed", handleID)
+	}
+	if bound.callerKey != caller {
+		// Reject unauthorized caller WITHOUT consuming the rightful owner's handle.
+		return routedStagePlan{}, fmt.Errorf("git_stage plan handle %q unauthorized for caller", handleID)
+	}
+	if consume {
+		delete(rs.stagePlans, handleID)
+	}
+	return bound, nil
+}
+
+func (rs *RoutingService) VerifyGitStageHandle(ctx context.Context, handleID string) error {
+	bound, err := rs.lookupStagePlanRoute(ctx, handleID, false)
 	if err != nil {
 		return err
 	}
-	return eng.GitStage(ctx, paths, root)
+	if err := bound.eng.VerifyGitStageHandle(ctx, handleID); err != nil {
+		return err
+	}
+	return rs.verifyStageRoute(bound, handleID)
+}
+
+func (rs *RoutingService) ExecuteGitStageHandle(ctx context.Context, handleID string) error {
+	bound, err := rs.lookupStagePlanRoute(ctx, handleID, true)
+	if err != nil {
+		return err
+	}
+	execCtx := engine.WithGitStagePreExecVerify(ctx, func(vctx context.Context) error {
+		if err := vctx.Err(); err != nil {
+			return err
+		}
+		if routingStageCallerKey(vctx) != bound.callerKey {
+			return fmt.Errorf("git_stage plan handle %q caller identity mismatch", handleID)
+		}
+		return rs.verifyStageRoute(bound, handleID)
+	})
+	execCtx = engine.WithGitStageFinalizeCheck(execCtx, func() error {
+		return rs.finalizeStageRoute(bound, handleID)
+	})
+	return bound.eng.ExecuteGitStageHandle(execCtx, handleID)
+}
+
+func (rs *RoutingService) GitStage(ctx context.Context, paths []string, root string) error {
+	rs.mu.RLock()
+	pinned := rs.pinnedHint
+	epoch := rs.routeEpoch.Load()
+	rs.mu.RUnlock()
+	eng, err := rs.resolveGitStageEngine(paths, root)
+	if err != nil {
+		return err
+	}
+	bound := routedStagePlan{
+		eng:        eng,
+		engAlive:   rs.reg.engineAliveFlag(eng),
+		pinnedHint: pinned,
+		routeEpoch: epoch,
+	}
+	if err := rs.verifyStageRoute(bound, ""); err != nil {
+		return err
+	}
+	execCtx := engine.WithGitStagePreExecVerify(ctx, func(vctx context.Context) error {
+		if err := vctx.Err(); err != nil {
+			return err
+		}
+		return rs.verifyStageRoute(bound, "")
+	})
+	execCtx = engine.WithGitStageFinalizeCheck(execCtx, func() error {
+		return rs.finalizeStageRoute(bound, "")
+	})
+	return eng.GitStage(execCtx, paths, root)
 }
 
 func (rs *RoutingService) GitCommit(ctx context.Context, message, root string) error {

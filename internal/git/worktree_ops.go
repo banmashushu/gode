@@ -2,34 +2,125 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 )
 
-// CanonicalPath normalizes a filesystem path by trimming whitespace, cleaning
-// separators, and resolving symlinks (falling back to resolving the nearest
-// existing ancestor when the leaf does not yet exist). This avoids mismatches
-// such as macOS's /var vs /private/var.
-func CanonicalPath(p string) string {
-	p = strings.TrimSpace(p)
+// isEmptyFSPath reports whether p is empty or consists solely of whitespace
+// that does not correspond to an actual filesystem entry. Legitimate paths
+// containing leading or trailing whitespace (e.g. ".../host ") are preserved
+// verbatim and never trimmed.
+func isEmptyFSPath(p string) bool {
 	if p == "" {
+		return true
+	}
+	if strings.TrimSpace(p) == "" {
+		_, err := os.Lstat(p)
+		return err != nil
+	}
+	return false
+}
+
+// makeAbsRawPath makes p absolute without calling filepath.Clean, so any
+// "<symlink>/.." segments and significant whitespace remain intact for OS
+// symlink resolution.
+func makeAbsRawPath(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(p); vol != "" {
+			if volBase, err := filepath.Abs(vol + "."); err == nil && volBase != "" {
+				rest := p[len(vol):]
+				if strings.HasSuffix(volBase, string(filepath.Separator)) {
+					return volBase + rest
+				}
+				return volBase + string(filepath.Separator) + rest
+			}
+			return p
+		}
+		if os.IsPathSeparator(p[0]) {
+			if wd, err := os.Getwd(); err == nil && wd != "" {
+				if vol := filepath.VolumeName(wd); vol != "" {
+					return vol + p
+				}
+			}
+			return p
+		}
+	}
+	wd, err := os.Getwd()
+	if err != nil || wd == "" {
+		return p
+	}
+	if strings.HasSuffix(wd, string(filepath.Separator)) {
+		return wd + p
+	}
+	return wd + string(filepath.Separator) + p
+}
+
+// splitRawPathLast splits off the final raw path component without invoking
+// filepath.Clean or filepath.Dir, preserving "<symlink>/.." prefixes and
+// leading/trailing whitespace in component names.
+func splitRawPathLast(p string) (parent, base string, ok bool) {
+	volLen := len(filepath.VolumeName(p))
+	rootEnd := volLen
+	for rootEnd < len(p) && os.IsPathSeparator(p[rootEnd]) {
+		rootEnd++
+	}
+	end := len(p)
+	for end > rootEnd && os.IsPathSeparator(p[end-1]) {
+		end--
+	}
+	if end <= rootEnd {
+		return "", "", false
+	}
+	sep := end - 1
+	for sep >= rootEnd && !os.IsPathSeparator(p[sep]) {
+		sep--
+	}
+	base = p[sep+1 : end]
+	if sep < rootEnd {
+		parent = p[:rootEnd]
+	} else {
+		pEnd := sep
+		for pEnd > rootEnd && os.IsPathSeparator(p[pEnd-1]) {
+			pEnd--
+		}
+		parent = p[:pEnd]
+	}
+	if parent == "" {
+		return "", "", false
+	}
+	return parent, base, true
+}
+
+// CanonicalPath normalizes a filesystem path by resolving symlinks along
+// existing prefixes (falling back to resolving the nearest existing ancestor
+// when the leaf does not yet exist) without stripping significant whitespace
+// or lexically collapsing "<symlink>/.." before symlink resolution. This avoids
+// mismatches such as macOS's /var vs /private/var while preserving paths such
+// as ".../host ".
+func CanonicalPath(p string) string {
+	if isEmptyFSPath(p) {
 		return ""
 	}
-	cleaned := filepath.Clean(p)
-	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+	raw := makeAbsRawPath(p)
+	if resolved, err := filepath.EvalSymlinks(raw); err == nil {
 		return filepath.Clean(resolved)
 	}
-	cur := cleaned
+	cur := raw
 	var tail []string
 	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return cleaned
+		parent, base, ok := splitRawPathLast(cur)
+		if !ok {
+			return filepath.Clean(raw)
 		}
-		tail = append(tail, filepath.Base(cur))
+		tail = append(tail, base)
 		cur = parent
 		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
 			parts := make([]string, 0, len(tail)+1)
@@ -46,6 +137,26 @@ func CanonicalPath(p string) string {
 // false if either path is empty. Comparisons are case-insensitive on Windows
 // and exact on Unix.
 func SamePath(a, b string) bool {
+	if isEmptyFSPath(a) || isEmptyFSPath(b) {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ia, errA := os.Stat(a)
+	ib, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		if ia.IsDir() && ib.IsDir() {
+			return os.SameFile(ia, ib)
+		}
+		if ia.IsDir() != ib.IsDir() {
+			return false
+		}
+	}
+	if (errA == nil && (errors.Is(errB, os.ErrNotExist) || errors.Is(errB, syscall.ENOTDIR))) ||
+		(errB == nil && (errors.Is(errA, os.ErrNotExist) || errors.Is(errA, syscall.ENOTDIR))) {
+		return false
+	}
 	ca := CanonicalPath(a)
 	cb := CanonicalPath(b)
 	if ca == "" || cb == "" {
@@ -76,15 +187,17 @@ func (r *Repo) refExists(ctx context.Context, fullRef string) bool {
 // Relative DirPath values are resolved against the repository root. On success,
 // returns the canonical path of the created worktree.
 func (r *Repo) CreateWorktreeWithOptions(ctx context.Context, opts CreateWorktreeOptions) (string, error) {
-	dirPath := strings.TrimSpace(opts.DirPath)
-	if dirPath == "" {
+	if isEmptyFSPath(opts.DirPath) {
 		return "", fmt.Errorf("worktree directory path is empty")
 	}
-	absDir := dirPath
+	absDir := filepath.FromSlash(opts.DirPath)
 	if !filepath.IsAbs(absDir) {
-		absDir = filepath.Join(r.root, absDir)
+		if strings.HasSuffix(r.root, string(filepath.Separator)) {
+			absDir = r.root + absDir
+		} else {
+			absDir = r.root + string(filepath.Separator) + absDir
+		}
 	}
-	absDir = filepath.Clean(absDir)
 
 	branch := strings.TrimSpace(opts.Branch)
 	base := strings.TrimSpace(opts.Base)
@@ -132,46 +245,46 @@ func (r *Repo) CreateWorktreeWithOptions(ctx context.Context, opts CreateWorktre
 
 // LockWorktree locks a linked worktree to prevent pruning or accidental removal.
 func (r *Repo) LockWorktree(ctx context.Context, path, reason string) error {
-	p := strings.TrimSpace(path)
-	if p == "" {
+	if isEmptyFSPath(path) {
 		return fmt.Errorf("worktree path is empty")
 	}
 	args := []string{"worktree", "lock"}
 	if msg := strings.TrimSpace(reason); msg != "" {
 		args = append(args, "--reason", msg)
 	}
-	args = append(args, p)
+	args = append(args, path)
 	_, err := r.run(ctx, args...)
 	return err
 }
 
 // UnlockWorktree unlocks a previously locked linked worktree.
 func (r *Repo) UnlockWorktree(ctx context.Context, path string) error {
-	p := strings.TrimSpace(path)
-	if p == "" {
+	if isEmptyFSPath(path) {
 		return fmt.Errorf("worktree path is empty")
 	}
-	_, err := r.run(ctx, "worktree", "unlock", p)
+	_, err := r.run(ctx, "worktree", "unlock", path)
 	return err
 }
 
 // MoveWorktree moves a linked worktree from srcPath to dstPath (resolving
 // relative dstPath against the repository root) and returns its canonical path.
 func (r *Repo) MoveWorktree(ctx context.Context, srcPath, dstPath string) (string, error) {
-	src := strings.TrimSpace(srcPath)
-	dst := strings.TrimSpace(dstPath)
-	if src == "" || dst == "" {
+	if isEmptyFSPath(srcPath) || isEmptyFSPath(dstPath) {
 		return "", fmt.Errorf("source and destination worktree paths must be non-empty")
 	}
-	absDst := dst
+	src := srcPath
+	absDst := filepath.FromSlash(dstPath)
 	if !filepath.IsAbs(absDst) {
-		absDst = filepath.Join(r.root, absDst)
+		if strings.HasSuffix(r.root, string(filepath.Separator)) {
+			absDst = r.root + absDst
+		} else {
+			absDst = r.root + string(filepath.Separator) + absDst
+		}
 	}
-	absDst = filepath.Clean(absDst)
 
 	movedPath := absDst
 	if info, err := os.Stat(absDst); err == nil && info.IsDir() {
-		movedPath = filepath.Join(absDst, filepath.Base(filepath.Clean(src)))
+		movedPath = filepath.Join(CanonicalPath(absDst), filepath.Base(CanonicalPath(src)))
 	}
 
 	if _, err := r.run(ctx, "worktree", "move", src, absDst); err != nil {

@@ -384,4 +384,26 @@ func TestSameServerConfigGoplsStaticcheckAndCompositeLiteralTypes(t *testing.T) 
 	if !sameServerConfig(bothA, bothB) {
 		t.Fatalf("identical GoplsStaticcheck+GoplsCompositeLiteralTypes must compare equal")
 	}
+
+	emptyEnv := base
+	emptyEnv.Env = map[string]string{}
+	if !sameServerConfig(base, emptyEnv) {
+		t.Fatalf("nil and empty Env maps must compare equal")
+	}
+
+	withEnv := base
+	withEnv.Env = map[string]string{"GOROOT": "/opt/go1.24", "GOPROXY": "https://goproxy.cn,direct"}
+	if sameServerConfig(base, withEnv) {
+		t.Fatalf("sameServerConfig must detect Env addition")
+	}
+	withEnvChanged := base
+	withEnvChanged.Env = map[string]string{"GOROOT": "/opt/go1.25", "GOPROXY": "https://goproxy.cn,direct"}
+	if sameServerConfig(withEnv, withEnvChanged) {
+		t.Fatalf("sameServerConfig must detect Env value change")
+	}
+	withEnvSame := base
+	withEnvSame.Env = map[string]string{"GOPROXY": "https://goproxy.cn,direct", "GOROOT": "/opt/go1.24"}
+	if !sameServerConfig(withEnv, withEnvSame) {
+		t.Fatalf("identical Env maps must compare equal")
+	}
 }

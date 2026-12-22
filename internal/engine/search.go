@@ -1038,10 +1038,14 @@ func (e *Engine) applySearchReplacement(abs, original, updated string) error {
 	if e.readFileTextForSearch(abs) != original {
 		return ErrEditorFileConflict
 	}
-	e.mu.RLock()
-	doc := e.docs[abs]
-	e.mu.RUnlock()
+	if err := e.CheckWorkspaceFileWrite(abs); err != nil {
+		return err
+	}
+	doc, _ := e.verifyCachedDocForPath(abs)
 	if doc != nil {
+		if err := e.verifyLiveDocument(doc); err != nil {
+			return err
+		}
 		wasDirty := doc.Buffer.Modified()
 		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: updated})
 		if !wasDirty {
@@ -1052,8 +1056,31 @@ func (e *Engine) applySearchReplacement(abs, original, updated string) error {
 		e.syncDocToLSP(doc)
 		return nil
 	}
-	if err := os.WriteFile(abs, []byte(updated), 0o644); err != nil {
+	origin, err := e.captureDocumentOrigin(abs)
+	if err != nil {
 		return err
+	}
+	unlockMut, err := e.lockFSMutation(context.Background())
+	if err != nil {
+		return err
+	}
+	if err := e.verifyDocumentOrigin(origin, abs); err != nil {
+		unlockMut()
+		return err
+	}
+	if err := e.CheckWorkspaceFileWrite(abs); err != nil {
+		unlockMut()
+		return err
+	}
+	var writeErr error
+	if origin.HasRoot && !origin.externalSymlinkTarget {
+		writeErr = writeFileInVerifiedRoot(origin.Root, abs, []byte(updated))
+	} else {
+		writeErr = os.WriteFile(abs, []byte(updated), 0o644)
+	}
+	unlockMut()
+	if writeErr != nil {
+		return writeErr
 	}
 	if client := e.getLSPForPath(abs); client != nil {
 		_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
@@ -1066,9 +1093,7 @@ func (e *Engine) applySearchReplacement(abs, original, updated string) error {
 
 func (e *Engine) readFileTextForSearch(absPath string) string {
 	clean := filepath.Clean(absPath)
-	e.mu.RLock()
-	doc, ok := e.docs[clean]
-	e.mu.RUnlock()
+	doc, ok := e.verifyCachedDocForPath(clean)
 	if ok && doc != nil && doc.Buffer != nil {
 		if !doc.smallText() || int64(doc.Buffer.Len()) > MaxLSPFileBytes {
 			return ""
@@ -1133,9 +1158,7 @@ func (e *Engine) DocumentOutline(ctx context.Context, path string) []SymbolEntry
 	}
 	var lines []string
 	var openSnap *editor.Snapshot
-	e.mu.RLock()
-	openDoc := e.docs[filepath.Clean(abs)]
-	e.mu.RUnlock()
+	openDoc, _ := e.verifyCachedDocForPath(filepath.Clean(abs))
 	if openDoc != nil && openDoc.Buffer != nil && !openDoc.Meta().BinaryFile {
 		snap := openDoc.Buffer.Snapshot()
 		openSnap = &snap
@@ -1278,16 +1301,15 @@ func mapLSPSymbolKind(k int) (string, string) {
 }
 
 // OpenDocVersion returns the current in-memory buffer version for an open
-// document (or 0 if the file is not currently open in the editor).
+// document (or 0 if the file is not currently open in the editor or its
+// physical workspace root has drifted).
 func (e *Engine) OpenDocVersion(absPath string) uint64 {
 	if absPath == "" {
 		return 0
 	}
 	clean := filepath.Clean(absPath)
-	e.mu.RLock()
-	doc := e.docs[clean]
-	e.mu.RUnlock()
-	if doc == nil || doc.Buffer == nil {
+	doc, ok := e.verifyCachedDocForPath(clean)
+	if !ok || doc == nil || doc.Buffer == nil {
 		return 0
 	}
 	return doc.Buffer.Version()
@@ -1302,9 +1324,7 @@ func (e *Engine) PreviewLinesAt(absPath string, line1, before, after int) []Sear
 		return nil
 	}
 	clean := filepath.Clean(absPath)
-	e.mu.RLock()
-	doc, isOpen := e.docs[clean]
-	e.mu.RUnlock()
+	doc, isOpen := e.verifyCachedDocForPath(clean)
 	if isOpen && doc != nil && doc.Buffer != nil {
 		if doc.Meta().BinaryFile {
 			return nil

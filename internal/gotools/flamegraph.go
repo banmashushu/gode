@@ -1,12 +1,10 @@
 package gotools
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
-	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,31 +46,37 @@ type pprofRawFrame struct {
 	line int
 }
 
-// BuildFlamegraph invokes `go tool pprof -raw <profPath>` and builds a FlameGraph tree.
+// BuildFlamegraph invokes `go tool pprof -raw <profPath>` inside a guarded OS
+// process group and builds a FlameGraph tree.
 func BuildFlamegraph(ctx context.Context, rootDir, profPath string) (*FlameGraph, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	profPath = strings.TrimSpace(profPath)
 	if profPath == "" || strings.HasPrefix(profPath, "-") {
 		return nil, fmt.Errorf("invalid profile path %q", profPath)
 	}
-	cmd := exec.CommandContext(ctx, "go", "tool", "pprof", "-raw", profPath)
-	cmd.Dir = rootDir
-	cmd.Env = os.Environ()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		errDetail := strings.TrimSpace(stderr.String())
+	stdout, stderr, err := runCommandInDirWithGuard(ctx, rootDir, false, "go", "tool", "pprof", "-raw", profPath)
+	if err != nil {
+		if errors.Is(err, ErrDirIdentityDrifted) || errors.Is(err, ErrProcessGroupCleanupFailed) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		errDetail := strings.TrimSpace(string(stderr))
 		if errDetail == "" {
-			errDetail = strings.TrimSpace(stdout.String())
+			errDetail = strings.TrimSpace(string(stdout))
 		}
 		return nil, fmt.Errorf("go tool pprof -raw failed: %v\n%s", err, errDetail)
 	}
-	return ParsePprofRaw(stdout.String(), false)
+	return ParsePprofRaw(string(stdout), false)
 }
 
 // BuildProfileDiff invokes `go tool pprof -diff_base=<baseProfPath> -raw <currProfPath>`
-// and returns a signed differential FlameGraph (+slower / -faster).
+// inside a guarded OS process group and returns a signed differential FlameGraph (+slower / -faster).
 func BuildProfileDiff(ctx context.Context, rootDir, baseProfPath, currProfPath string) (*FlameGraph, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	baseProfPath = strings.TrimSpace(baseProfPath)
 	currProfPath = strings.TrimSpace(currProfPath)
 	if baseProfPath == "" || strings.HasPrefix(baseProfPath, "-") {
@@ -81,20 +85,19 @@ func BuildProfileDiff(ctx context.Context, rootDir, baseProfPath, currProfPath s
 	if currProfPath == "" || strings.HasPrefix(currProfPath, "-") {
 		return nil, fmt.Errorf("invalid current profile path %q", currProfPath)
 	}
-	cmd := exec.CommandContext(ctx, "go", "tool", "pprof", "-diff_base="+baseProfPath, "-raw", currProfPath)
-	cmd.Dir = rootDir
-	cmd.Env = os.Environ()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		errDetail := strings.TrimSpace(stderr.String())
+	stdout, stderr, err := runCommandInDirWithGuard(ctx, rootDir, false, "go", "tool", "pprof", "-diff_base="+baseProfPath, "-raw", currProfPath)
+	if err != nil {
+		if errors.Is(err, ErrDirIdentityDrifted) || errors.Is(err, ErrProcessGroupCleanupFailed) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		errDetail := strings.TrimSpace(string(stderr))
 		if errDetail == "" {
-			errDetail = strings.TrimSpace(stdout.String())
+			errDetail = strings.TrimSpace(string(stdout))
 		}
 		return nil, fmt.Errorf("go tool pprof -diff_base -raw failed: %v\n%s", err, errDetail)
 	}
-	return ParsePprofRaw(stdout.String(), true)
+	return ParsePprofRaw(string(stdout), true)
 }
 
 // ParsePprofRaw parses `go tool pprof -raw` text output into a FlameGraph.

@@ -35,6 +35,9 @@ type FileSnapshot struct {
 	savedHash     *[sha256.Size]byte
 	priorReview   *FileSnapshot
 	priorSessions []string
+	root          RootIdentity
+	hasRoot       bool
+	docOpenGen    uint64
 }
 
 // TurnCheckpoint groups all pre-edit file snapshots taken during one AI turn,
@@ -324,12 +327,14 @@ func (e *Engine) captureSnapshot(activeCP *TurnCheckpoint, clean string) {
 	e.mu.RLock()
 	hasBaseline := e.aiBaselines[clean] != nil
 	hasTurnSnap := activeCP == nil || activeCP.Files[clean] != nil
-	doc := e.docs[clean]
 	e.mu.RUnlock()
 
 	if hasBaseline && hasTurnSnap {
 		return
 	}
+
+	doc, _ := e.verifyCachedDocForPath(clean)
+	origin, originErr := e.captureDocumentOrigin(clean)
 
 	snap := FileSnapshot{
 		AbsPath:    clean,
@@ -337,10 +342,20 @@ func (e *Engine) captureSnapshot(activeCP *TurnCheckpoint, clean string) {
 		RelPath:    e.VirtualRelPath(clean),
 		CapturedAt: time.Now(),
 	}
+	if originErr == nil && origin.HasRoot {
+		snap.root = origin.Root
+		snap.hasRoot = true
+	}
 	if info, err := os.Stat(clean); err == nil && !info.IsDir() {
 		snap.ExistedOnDisk = true
 	}
 	if doc != nil && !doc.Meta().BinaryFile {
+		docOrig := doc.Origin()
+		if docOrig.HasRoot {
+			snap.root = docOrig.Root
+			snap.hasRoot = true
+		}
+		snap.docOpenGen = docOrig.OpenGeneration
 		snap.HadOpenBuffer = true
 		snap.WasModified = doc.Buffer.Modified()
 		snap.PreContent = doc.Buffer.String()
@@ -398,6 +413,14 @@ func (e *Engine) restoreFileSnapshot(snap *FileSnapshot) error {
 		return nil
 	}
 	clean := filepath.Clean(snap.AbsPath)
+	if snap.hasRoot {
+		if err := e.VerifyRootIdentity(snap.root); err != nil {
+			return fmt.Errorf("%w: cannot restore %s across drifted workspace root: %w", ErrDocumentOriginDrifted, snap.RelPath, err)
+		}
+		if err := e.VerifyLeafPathInRootIdentity(clean, snap.root); err != nil {
+			return fmt.Errorf("%w: cannot restore %s outside original workspace root: %w", ErrDocumentOriginDrifted, snap.RelPath, err)
+		}
+	}
 
 	// Case 1: File did not exist before AI created it -> remove from disk & close open doc.
 	if !snap.ExistedOnDisk && !snap.HadOpenBuffer {
@@ -410,9 +433,7 @@ func (e *Engine) restoreFileSnapshot(snap *FileSnapshot) error {
 	}
 
 	// Case 2: File existed on disk (or was open in editor) -> restore exact PreContent.
-	e.mu.RLock()
-	doc, open := e.docs[clean]
-	e.mu.RUnlock()
+	doc, open := e.verifyCachedDocForPath(clean)
 
 	diskText := snap.PreContent
 	if snap.diskBefore != nil {
@@ -523,10 +544,23 @@ func (e *Engine) ReconcileAgentEditsOnDisk(paths ...string) bool {
 
 	var stale []string
 	for _, cand := range cands {
+		if cand.snap.hasRoot && e.VerifyRootIdentity(cand.snap.root) != nil {
+			stale = append(stale, cand.clean)
+			continue
+		}
+		candDoc := cand.doc
+		if candDoc != nil {
+			verified, ok := e.verifyCachedDocForPath(cand.clean)
+			if !ok {
+				candDoc = nil
+			} else {
+				candDoc = verified
+			}
+		}
 		if !cand.snap.ExistedOnDisk && !cand.snap.HadOpenBuffer {
 			// AI-created file: clear if deleted on disk and not dirty in an open buffer.
 			if _, err := os.Stat(cand.clean); errors.Is(err, os.ErrNotExist) {
-				if cand.doc == nil || !cand.doc.Buffer.Modified() {
+				if candDoc == nil || !candDoc.Buffer.Modified() {
 					stale = append(stale, cand.clean)
 				}
 			}
@@ -534,8 +568,8 @@ func (e *Engine) ReconcileAgentEditsOnDisk(paths ...string) bool {
 		}
 		var curText string
 		var haveCur bool
-		if cand.doc != nil && !cand.doc.Meta().BinaryFile {
-			curText = cand.doc.Buffer.String()
+		if candDoc != nil && !candDoc.Meta().BinaryFile {
+			curText = candDoc.Buffer.String()
 			haveCur = true
 		} else if data, err := os.ReadFile(cand.clean); err == nil {
 			curText = string(data)
@@ -695,11 +729,15 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 func (e *Engine) AgentBaselineContent(absPath string) (string, bool) {
 	clean := filepath.Clean(absPath)
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if snap := e.aiBaselines[clean]; snap != nil {
+	snap := e.aiBaselines[clean]
+	e.mu.RUnlock()
+	if snap != nil {
+		if snap.hasRoot && e.VerifyRootIdentity(snap.root) != nil {
+			return "", false
+		}
 		return snap.PreContent, true
 	}
-	if doc := e.docs[clean]; doc != nil && doc.Original != nil {
+	if doc, ok := e.verifyCachedDocForPath(clean); ok && doc != nil && doc.Original != nil {
 		return doc.Original.String(), true
 	}
 	return "", false
@@ -709,6 +747,7 @@ func (e *Engine) AgentBaselineContent(absPath string) (string, bool) {
 // baseline without changing the live buffer version.
 type agentDiff struct {
 	baseline             *FileSnapshot
+	openGen              uint64
 	version, diskVersion uint64
 	hunks                []AgentHunk
 	ranges               [][2]int
@@ -724,58 +763,65 @@ func (e *Engine) agentFileDiff(absPath string, allowDisk bool) *agentDiff {
 	snap := e.aiBaselines[clean]
 	doc := e.docs[clean]
 	var cached *agentDiff
+	var docOpenGen uint64
 	if doc != nil {
 		cached = doc.agentDiff
+		docOpenGen = doc.openGen
 	}
 	e.mu.RUnlock()
 
-	// Closed files have no reliable content version. Never cache disk reads.
-	if doc == nil {
-		if allowDisk && snap != nil {
-			if data, err := os.ReadFile(clean); err == nil {
-				return &agentDiff{hunks: computeAgentHunks(snap.PreContent, string(data))}
+	// Fast path for live open documents: avoid per-frame filesystem syscalls when
+	// the document is not detached and buffer/baseline/generation are unchanged.
+	if doc != nil && !doc.IsDetached() {
+		current := doc.Buffer.Snapshot()
+		var disk editor.Snapshot
+		if snap == nil {
+			if doc.Original == nil {
+				return nil
 			}
+			disk = doc.Original.Snapshot()
 		}
-		return nil
-	}
-
-	current := doc.Buffer.Snapshot()
-	var disk editor.Snapshot
-	if snap == nil {
-		if doc.Original == nil {
+		if cached != nil && cached.baseline == snap && cached.openGen == docOpenGen && cached.version == current.Version() && cached.diskVersion == disk.Version() {
+			return cached
+		}
+		if snap != nil && snap.hasRoot && e.VerifyRootIdentity(snap.root) != nil {
 			return nil
 		}
-		disk = doc.Original.Snapshot()
-	}
-	if cached != nil && cached.baseline == snap && cached.version == current.Version() && cached.diskVersion == disk.Version() {
-		return cached
+		if verified, ok := e.verifyCachedDocForPath(clean); !ok || verified != doc {
+			return nil
+		}
+		var oldText string
+		if snap != nil {
+			oldText = snap.PreContent
+		} else {
+			oldText = disk.String()
+		}
+		newText := current.String()
+		d := &agentDiff{baseline: snap, openGen: docOpenGen, version: current.Version(), diskVersion: disk.Version()}
+		d.hunks = computeAgentHunks(oldText, newText)
+		if oldText == "" || newText == "" {
+			d.ranges = diffChangedNewLineSpans(strings.Split(oldText, "\n"), strings.Split(newText, "\n"))
+		} else {
+			d.ranges = agentHunkRanges(d.hunks)
+		}
+		e.mu.Lock()
+		if e.docs[clean] == doc && e.aiEdited[clean] != nil && e.aiBaselines[clean] == snap && doc.agentDiff == cached {
+			doc.agentDiff = d
+		}
+		e.mu.Unlock()
+		return d
 	}
 
-	var oldText string
-	if snap != nil {
-		oldText = snap.PreContent
-	} else {
-		oldText = disk.String()
+	// Closed files have no reliable content version. Never cache disk reads.
+	if allowDisk && snap != nil {
+		if snap.hasRoot && e.VerifyRootIdentity(snap.root) != nil {
+			return nil
+		}
+		if data, err := os.ReadFile(clean); err == nil {
+			return &agentDiff{hunks: computeAgentHunks(snap.PreContent, string(data))}
+		}
 	}
-	newText := current.String()
-	d := &agentDiff{baseline: snap, version: current.Version(), diskVersion: disk.Version()}
-	d.hunks = computeAgentHunks(oldText, newText)
-	// The gutter treats an empty buffer as one blank row. Hunk actions
-	// treat it as zero lines so inserting/reverting text remains lossless.
-	if oldText == "" || newText == "" {
-		d.ranges = diffChangedNewLineSpans(strings.Split(oldText, "\n"), strings.Split(newText, "\n"))
-	} else {
-		d.ranges = agentHunkRanges(d.hunks)
-	}
-
-	// Do the expensive work outside the engine lock. A competing refresh,
-	// close or acceptance must not be overwritten by this result.
-	e.mu.Lock()
-	if e.docs[clean] == doc && e.aiEdited[clean] != nil && e.aiBaselines[clean] == snap && doc.agentDiff == cached {
-		doc.agentDiff = d
-	}
-	e.mu.Unlock()
-	return d
+	return nil
 }
 
 // AgentFileHunks returns caller-owned ordered diff hunks between the pre-AI

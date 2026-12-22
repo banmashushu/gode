@@ -2,10 +2,9 @@ package gotools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
-	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -268,8 +267,20 @@ func meanAndSampleStdDev(samples []float64) (mean, stddev float64) {
 }
 
 // RunBenchmarkSnapshot runs `go test -run=^$ -bench=<bench> -benchmem -count=<count> <pkg>`
-// and returns the parsed BenchSnapshot.
+// inside an isolated OS process group guarded by any TestDirIdentityGuard and
+// TestDirWatchTarget attached to ctx, returning the parsed BenchSnapshot.
 func RunBenchmarkSnapshot(ctx context.Context, rootDir string, req BenchRunRequest) (*BenchSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if dirGuard := testDirIdentityGuardFromContext(ctx); dirGuard != nil {
+		if driftErr := dirGuard(); driftErr != nil {
+			return nil, wrapDirIdentityDriftErr(driftErr)
+		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	pkg := strings.TrimSpace(req.Package)
 	if pkg == "" {
 		pkg = "."
@@ -297,12 +308,21 @@ func RunBenchmarkSnapshot(ctx context.Context, rootDir string, req BenchRunReque
 	}
 	args = append(args, pkg)
 
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = rootDir
-	cmd.Env = os.Environ()
-	out, err := cmd.CombinedOutput()
+	out, err := RunCommandInDirWithGuard(ctx, rootDir, "go", args...)
 	if err != nil {
+		if errors.Is(err, ErrDirIdentityDrifted) || errors.Is(err, ErrProcessGroupCleanupFailed) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("benchmark run failed: %v\n%s", err, strings.TrimSpace(string(out)))
+	}
+	if dirGuard := testDirIdentityGuardFromContext(ctx); dirGuard != nil {
+		if driftErr := dirGuard(); driftErr != nil {
+			return nil, wrapDirIdentityDriftErr(driftErr)
+		}
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
 	}
 
 	raw := string(out)

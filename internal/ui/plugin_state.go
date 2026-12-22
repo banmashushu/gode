@@ -2,11 +2,14 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/ui/markdown"
@@ -14,6 +17,7 @@ import (
 	"gode/internal/ai"
 	"gode/internal/buildinfo"
 	"gode/internal/config"
+	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/plugins"
 	"gode/internal/pluginweb"
@@ -24,23 +28,25 @@ import (
 )
 
 type pluginDocTab struct {
-	panel      string
-	stale      bool
-	Key        string
-	URI        string
-	PluginID   string
-	Title      string
-	View       *godeplugin.DocumentView
-	Loading    bool
-	Err        string
-	TOCOpen    bool
-	loadSeq    uint64
-	mdOpts     *markdown.Options
-	mdLinks    markdownLinkCache
-	cmOpts     *markdown.Options
-	mdPalette  string
-	mdDark     bool
-	mdFontSize float32
+	panel        string
+	stale        bool
+	Key          string
+	URI          string
+	PluginID     string
+	Title        string
+	View         *godeplugin.DocumentView
+	Loading      bool
+	Err          string
+	TOCOpen      bool
+	loadSeq      uint64
+	mdOpts       *markdown.Options
+	mdLinks      markdownLinkCache
+	cmOpts       *markdown.Options
+	mdPalette    string
+	mdDark       bool
+	mdFontSize   float32
+	headings     []mdHeading
+	headingsBody string
 }
 
 type pluginPromptFormState struct {
@@ -71,6 +77,7 @@ type pluginWorkflowModalState struct {
 }
 
 type pluginWorkflowRunState struct {
+	seq          uint64
 	Active       bool
 	PluginID     string
 	IssueKey     string
@@ -147,11 +154,13 @@ type pluginMarketplaceUIState struct {
 // pluginConfigSnapshot is a deep-copied, RWMutex-guarded snapshot of plugin settings
 // and workspace roots so background plugin/MCP goroutines never read App.cfg or App.eng unsynchronized.
 type pluginConfigSnapshot struct {
-	locale     string
-	roots      []string
-	disabled   map[string]bool
-	configs    map[string]map[string]string
-	secretRefs map[string]map[string]string
+	locale             string
+	roots              []string
+	disabled           map[string]bool
+	configs            map[string]map[string]string
+	secretRefs         map[string]map[string]string
+	rendererPreference string
+	rendererOverrides  map[string]string
 }
 
 type pluginUIState struct {
@@ -185,6 +194,7 @@ type pluginUIState struct {
 	wfRun           pluginWorkflowRunState
 	permConfirm     pluginPermConfirmState
 	market          pluginMarketplaceUIState
+	pendingActions  map[string]int
 	pendingCopyText string
 	pendingOpenURL  string
 }
@@ -227,6 +237,49 @@ func (p appPluginConfigProvider) PluginSecretRefs(pluginID string) map[string]st
 	}
 	return out
 }
+func (p appPluginConfigProvider) RendererPreference(qualifiedProviderID string) string {
+	p.st.cfgMu.RLock()
+	defer p.st.cfgMu.RUnlock()
+	if kind, ok := p.st.cfgSnap.rendererOverrides[qualifiedProviderID]; ok && kind != "" {
+		return kind
+	}
+	return p.st.cfgSnap.rendererPreference
+}
+
+func (a *App) setProviderRendererOverride(qualifiedProviderID, kind string) {
+	if qualifiedProviderID == "" {
+		return
+	}
+	pref := plugins.NormalizeRendererPreference(kind)
+	if pref == plugins.RendererPreferencePlugin {
+		delete(a.cfg.Plugins.RendererOverrides, qualifiedProviderID)
+	} else {
+		if a.cfg.Plugins.RendererOverrides == nil {
+			a.cfg.Plugins.RendererOverrides = map[string]string{}
+		}
+		a.cfg.Plugins.RendererOverrides[qualifiedProviderID] = pref
+	}
+	a.persistSettings()
+	a.syncPluginConfigSnapshot()
+}
+
+func (a *App) clearPluginRendererOverrides(pluginID string) {
+	if pluginID == "" || len(a.cfg.Plugins.RendererOverrides) == 0 {
+		return
+	}
+	prefix := pluginID + "/"
+	changed := false
+	for qid := range a.cfg.Plugins.RendererOverrides {
+		if strings.HasPrefix(qid, prefix) {
+			delete(a.cfg.Plugins.RendererOverrides, qid)
+			changed = true
+		}
+	}
+	if changed {
+		a.persistSettings()
+		a.syncPluginConfigSnapshot()
+	}
+}
 
 // syncPluginConfigSnapshot copies current App.cfg.Plugins + workspace roots under
 // cfgMu so background RPC/MCP goroutines never race with UI thread mutations.
@@ -258,14 +311,20 @@ func (a *App) syncPluginConfigSnapshot() {
 		}
 		secretRefs[pid] = cp
 	}
+	rendererOverrides := make(map[string]string, len(a.cfg.Plugins.RendererOverrides))
+	for k, v := range a.cfg.Plugins.RendererOverrides {
+		rendererOverrides[k] = v
+	}
 	a.plugins.cfgMu.Lock()
 	oldRoots := a.plugins.cfgSnap.roots
 	a.plugins.cfgSnap = pluginConfigSnapshot{
-		locale:     a.cfg.Locale,
-		roots:      roots,
-		disabled:   disabled,
-		configs:    configs,
-		secretRefs: secretRefs,
+		locale:             a.cfg.Locale,
+		roots:              roots,
+		disabled:           disabled,
+		configs:            configs,
+		secretRefs:         secretRefs,
+		rendererPreference: a.cfg.Plugins.RendererPreference,
+		rendererOverrides:  rendererOverrides,
 	}
 	a.plugins.cfgMu.Unlock()
 	if mgr := a.plugins.mgr; mgr != nil && !slices.Equal(oldRoots, roots) {
@@ -543,6 +602,11 @@ func (a *App) clearPluginUIOnDisableOrUninstall(pluginID string, closeTabs bool)
 		a.sidebarTab = sidebarPlugins
 		a.centerPage("")
 	}
+	for key := range a.plugins.pendingActions {
+		if strings.HasPrefix(key, pluginID+"|") {
+			delete(a.plugins.pendingActions, key)
+		}
+	}
 	if a.plugins.market.ShowLogsPluginID == pluginID {
 		a.plugins.market.ShowLogsPluginID = ""
 	}
@@ -573,10 +637,23 @@ func shortPluginDocTitle(uri string) string {
 	return "Document"
 }
 
+func pluginActionKey(pluginID, docURI, actionID string) string {
+	return pluginID + "|" + docURI + "|" + actionID
+}
+
+func (a *App) isPluginActionPending(pluginID, docURI, actionID string) bool {
+	return a.plugins.pendingActions[pluginActionKey(pluginID, docURI, actionID)] > 0
+}
+
 func (a *App) executePluginAction(pluginID string, params godeplugin.ActionExecuteParams) {
 	if a.plugins.mgr == nil {
 		return
 	}
+	actKey := pluginActionKey(pluginID, params.DocumentURI, params.ActionID)
+	if a.plugins.pendingActions == nil {
+		a.plugins.pendingActions = map[string]int{}
+	}
+	a.plugins.pendingActions[actKey]++
 	mgr := a.plugins.mgr
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -584,6 +661,11 @@ func (a *App) executePluginAction(pluginID string, params godeplugin.ActionExecu
 		params.DeferContext = params.FormValues == nil
 		res, err := mgr.ExecuteAction(ctx, pluginID, params)
 		a.postUI(func() {
+			if n := a.plugins.pendingActions[actKey]; n <= 1 {
+				delete(a.plugins.pendingActions, actKey)
+			} else {
+				a.plugins.pendingActions[actKey] = n - 1
+			}
 			a.plugins.promptForm.Submitting = false
 			if err != nil {
 				if a.plugins.promptForm.Open {
@@ -913,11 +995,278 @@ func (a *App) openPluginWorkflowModal(pluginID string, spec *godeplugin.Workflow
 	}
 }
 
+func pluginRawFSPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if strings.TrimSpace(p) == "" {
+		if _, err := os.Lstat(p); err != nil {
+			return ""
+		}
+	}
+	return p
+}
+
+func pluginContainsDotDot(p string) bool {
+	for start := 0; start < len(p); {
+		for start < len(p) && (os.IsPathSeparator(p[start]) || p[start] == '/') {
+			start++
+		}
+		end := start
+		for end < len(p) && !os.IsPathSeparator(p[end]) && p[end] != '/' {
+			end++
+		}
+		if end > start && p[start:end] == ".." {
+			return true
+		}
+		start = end
+	}
+	return false
+}
+
+func pluginSafeCleanDir(p string) string {
+	raw := pluginRawFSPath(p)
+	if raw == "" {
+		return ""
+	}
+	if !pluginContainsDotDot(raw) {
+		return filepath.Clean(raw)
+	}
+	if eval, err := filepath.EvalSymlinks(raw); err == nil && pluginRawFSPath(eval) != "" {
+		return filepath.Clean(eval)
+	}
+	return raw
+}
+
+func pluginSameDir(a, b string) bool {
+	ra, rb := pluginRawFSPath(a), pluginRawFSPath(b)
+	if ra == "" || rb == "" {
+		return false
+	}
+	if filepath.IsAbs(ra) == filepath.IsAbs(rb) {
+		if fiA, errA := os.Stat(ra); errA == nil {
+			if fiB, errB := os.Stat(rb); errB == nil {
+				return os.SameFile(fiA, fiB)
+			}
+		}
+	}
+	return sameWorkspaceDir(pluginSafeCleanDir(ra), pluginSafeCleanDir(rb))
+}
+
+func scopeRootAliasForDir(eng *engine.Engine, dir string) string {
+	rawDir := pluginRawFSPath(dir)
+	if eng == nil || rawDir == "" {
+		return ""
+	}
+	for _, r := range eng.WorkspaceRoots() {
+		if pluginSameDir(r.Dir, rawDir) {
+			return r.Name
+		}
+	}
+	return pluginSafeCleanDir(rawDir)
+}
+
+func (a *App) isPluginLiveTargetEligible(hub *ai.Hub, ps ai.Session, targetRoot string) bool {
+	// Any session bound to a Hub task (via TargetID, any Hub TargetSpec
+	// referencing ps.ID, or an active managed turn run) owns its own managed
+	// lifecycle and Live write lease identity. Live plugin workflows acquire
+	// their own LiveWriteScheduler lease (wfTargetID/wfRunID), so reusing ANY
+	// task-bound session — including a healthy ExecCompleted writable Live task
+	// on the same root — would either fail admission (target_inactive /
+	// live_write_slot_lost) or mix workflow turns into the task's history.
+	// Always isolate task-bound sessions into a fresh independent workflow session.
+	if strings.TrimSpace(ps.TargetID) != "" {
+		return false
+	}
+	if sid := strings.TrimSpace(ps.ID); sid != "" {
+		if hub != nil {
+			for _, spec := range hub.Targets() {
+				if spec != nil && strings.TrimSpace(spec.SessionID) == sid {
+					return false
+				}
+			}
+		}
+		if expTID, _, hasActiveRun := lookupActiveTurnRun(sid); hasActiveRun && strings.TrimSpace(expTID) != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) launchPluginWorkflow() {
 	m := &a.plugins.wfModal
-	if m.Spec == nil || m.contextLoad != nil || a.eng == nil {
+	if m.Spec == nil || m.contextLoad != nil || a.eng == nil || a.winClosed.Load() {
 		return
 	}
+
+	eng := a.eng
+	aiMgr := a.ai.mgr
+	workflowMode := m.Mode
+
+	// Resolve ONE canonical root shared across ownership checks, Git prep,
+	// Live write lock, AI session binding, changed-file detection, and checks.
+	targetRoot := pluginRawFSPath(a.activeGitRootDir())
+	if targetRoot == "" {
+		targetRoot = pluginRawFSPath(eng.RootDir())
+	}
+	if targetRoot != "" {
+		targetRoot = pluginSafeCleanDir(targetRoot)
+	}
+
+	hub := a.appHub()
+	winID := a.windowID()
+	if hub != nil && targetRoot != "" && hub.EffectiveReviewAccess(targetRoot, winID) != ai.AccessManage {
+		errMsg := a.tr(
+			"该仓库当前由其他窗口接管，仅可只读查看，禁止在当前窗口执行写入工作流",
+			"This repository is managed by another window (read-only preview); writable workflows are blocked here.",
+		)
+		runSeq := a.plugins.wfRun.seq + 1
+		a.plugins.wfRun = pluginWorkflowRunState{
+			seq:          runSeq,
+			Active:       true,
+			PluginID:     m.PluginID,
+			IssueKey:     m.Spec.IssueKey,
+			PostActionID: m.Spec.PostActionID,
+			Stage:        workflow.StageFailed,
+			Message:      errMsg,
+			Done:         true,
+			Err:          errMsg,
+		}
+		m.Open = false
+		a.statusMsg = errMsg
+		a.notifyToast(a.tr("只读预览模式", "Read-Only Preview"), errMsg, "warning")
+		return
+	}
+
+	// Snapshot active chat & evaluate send guard BEFORE acquiring the workflow's
+	// own LiveWriteScheduler slot so the workflow's own lock never falsely marks
+	// a healthy compatible chat as blocked, while any frozen/merged/missing/
+	// deleted/cleaned/read-only/worktree/foreign-owned chat is strictly isolated.
+	var (
+		preLockActiveSess *ai.Session
+		preLockSnap       ai.Session
+		preLockHasSnap    bool
+		preLockGuard      aiSessionSendGuard
+	)
+	if workflowMode != workflow.ModeWorktree {
+		preLockActiveSess = a.ensureActiveAISession()
+		if preLockActiveSess != nil && aiMgr != nil {
+			if ps, ok := aiMgr.SessionSnapshot(preLockActiveSess.ID); ok {
+				preLockSnap = ps
+				preLockHasSnap = true
+				preLockGuard = a.evaluateAISessionSendGuard(ps)
+			}
+		}
+	}
+
+	// Live plugin workflows mutate the workspace directly (git branch / edits / tests),
+	// so they MUST capture the initial physical directory identity (preserving any
+	// raw entry alias such as a symlink) and acquire the exclusive LiveWriteScheduler
+	// slot on targetRoot before launching.
+	rawTargetRoot := preserveRawWorkspaceAlias(eng, targetRoot)
+	if rawTargetRoot == "" {
+		rawTargetRoot = targetRoot
+	}
+	var (
+		pluginPhysID       livePhysicalDirIdentity
+		initialWorkflowPin workflow.DirIdentityPin
+		initialPhysicalPin workflow.DirIdentityPin
+	)
+	if rawTargetRoot != "" {
+		pin, pinErr := workflow.CaptureGitBaseDirPinIfRepo(rawTargetRoot)
+		if workflowMode != workflow.ModeWorktree {
+			pluginPhysID = a.captureLivePhysicalDirIdentity(rawTargetRoot, rawTargetRoot)
+			if physErr := pluginPhysID.verify(); physErr != nil || pinErr != nil {
+				errMsg := a.launchIneligibleMessage("live_physical_dir_drift")
+				runSeq := a.plugins.wfRun.seq + 1
+				a.plugins.wfRun = pluginWorkflowRunState{
+					seq:          runSeq,
+					Active:       true,
+					PluginID:     m.PluginID,
+					IssueKey:     m.Spec.IssueKey,
+					PostActionID: m.Spec.PostActionID,
+					Stage:        workflow.StageFailed,
+					Message:      errMsg,
+					Done:         true,
+					Err:          errMsg,
+				}
+				m.Open = false
+				a.statusMsg = errMsg
+				a.notifyToast(a.tr("Live 目录身份漂移", "Live Directory Identity Drift"), errMsg, "warning")
+				return
+			}
+		}
+		if pinErr == nil && pin.Active() {
+			initialWorkflowPin = pin
+			initialPhysicalPin = pin.WithoutGitIdentityPin()
+		}
+	}
+
+	var liveLockDir, liveLockTargetID, liveLockRunID string
+	if workflowMode != workflow.ModeWorktree {
+		canonRoot := canonicalWorkspaceKey(targetRoot)
+		if canonRoot != "" && hub != nil {
+			wfTargetID := "plugin-wf-" + ai.NewTargetID()
+			wfRunID := ai.NewRunID()
+			// Keep LiveWriteEntry.SessionID empty so window-close routes through
+			// liveRunHandle (workflowCancel) and never cancels an unrelated busy user chat.
+			slotKey, granted, _ := hub.Scheduler().AcquireOrQueueEntryKey(canonRoot, ai.LiveWriteEntry{
+				TargetID:      wfTargetID,
+				RunID:         wfRunID,
+				SessionID:     "",
+				OwnerWindowID: winID,
+			})
+			if !granted {
+				hub.Scheduler().RemoveFromQueue(canonRoot, wfTargetID)
+				msg := a.tr("当前工作区已有 Live 写任务运行中，请切换为独立 Worktree 或等待其完成", "Another Live write task is running in this workspace; switch to Isolated Worktree or wait for it to finish.")
+				a.statusMsg = msg
+				a.notifyToast(a.tr("工作区写锁被占用", "Workspace Write Lock Held"), msg, "warning")
+				return
+			}
+			liveLockDir = canonRoot
+			if slotKey != "" {
+				liveLockDir = slotKey
+			}
+			liveLockTargetID = wfTargetID
+			liveLockRunID = wfRunID
+		}
+	}
+
+	// Preserve existing protection for a busy writable Live chat on targetRoot:
+	// fail cleanly BEFORE Git prep or cancelling/stomping the active user chat.
+	if workflowMode != workflow.ModeWorktree && preLockActiveSess != nil && preLockHasSnap && aiMgr != nil && aiMgr.IsRunning(preLockActiveSess.ID) {
+		ps := preLockSnap
+		psWritable := !ps.ForceReadOnly && ps.Mode != ai.ModeAsk && ps.Mode != ai.ModePlan && ps.Approval != ai.ApprovalReadOnly
+		psDir := pluginRawFSPath(ps.BoundWorkdir)
+		if psDir == "" {
+			psDir = pluginRawFSPath(ps.WorkspaceRoot)
+		}
+		if psWritable && (psDir == "" || targetRoot == "" || pluginSameDir(psDir, targetRoot)) {
+			if liveLockDir != "" && liveLockTargetID != "" && hub != nil {
+				if nextEntry, ok := hub.Scheduler().CompleteRunAndTakeNext(liveLockDir, liveLockTargetID, liveLockRunID); ok && nextEntry != nil {
+					dispatchWokenLiveWriteEntry(hub, a, liveLockDir, nextEntry)
+				}
+			}
+			errMsg := a.tr("当前工作区已有运行中的对话，请等待其完成或切换为独立 Worktree", "Another writable chat is currently running in this workspace; wait for it to finish or switch to Isolated Worktree.")
+			runSeq := a.plugins.wfRun.seq + 1
+			a.plugins.wfRun = pluginWorkflowRunState{
+				seq:          runSeq,
+				Active:       true,
+				PluginID:     m.PluginID,
+				IssueKey:     m.Spec.IssueKey,
+				PostActionID: m.Spec.PostActionID,
+				Stage:        workflow.StageFailed,
+				Message:      errMsg,
+				Done:         true,
+				Err:          errMsg,
+			}
+			m.Open = false
+			a.statusMsg = errMsg
+			a.notifyToast(a.tr("对话正在运行中", "Chat Currently Running"), errMsg, "warning")
+			return
+		}
+	}
+
 	if a.plugins.wfRun.cancel != nil {
 		a.plugins.wfRun.cancel()
 	}
@@ -945,7 +1294,21 @@ func (a *App) launchPluginWorkflow() {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	workflowCtx, workflowCancel := context.WithCancel(ctx)
+	var liveHandle *liveRunHandle
+	if liveLockDir != "" && liveLockTargetID != "" && hub != nil {
+		liveHandle = reserveLiveRunHandle(liveLockDir, liveLockTargetID, liveLockRunID, winID, aiMgr, "", workflowCancel)
+		if pluginPhysID.captured {
+			liveHandle.setPhysicalDir(pluginPhysID)
+		}
+		liveHandle.beginLaunch(workflowCancel)
+	}
+	var ownedTurnStillStopping atomic.Bool
+	var pluginPhysDrifted atomic.Bool
+	var pluginTurnSessID atomic.Value // stores last sessionID actually run by this workflow
+	runSeq := a.plugins.wfRun.seq + 1
 	a.plugins.wfRun = pluginWorkflowRunState{
+		seq:          runSeq,
 		Active:       true,
 		PluginID:     m.PluginID,
 		IssueKey:     m.Spec.IssueKey,
@@ -956,24 +1319,174 @@ func (a *App) launchPluginWorkflow() {
 	}
 	m.Open = false
 
-	eng := a.eng
-	aiMgr := a.ai.mgr
-	pinnedSess := a.ensureActiveAISession()
-	pinnedBackend := a.cfg.AI.EffectiveBackend()
-	if pinnedSess != nil && strings.TrimSpace(pinnedSess.BackendID) != "" {
-		pinnedBackend = pinnedSess.BackendID
+	workflowTitle := strings.TrimSpace(m.Spec.Title)
+	if workflowTitle == "" {
+		workflowTitle = strings.TrimSpace(m.Spec.IssueKey)
+	}
+	pinnedBackend, pinnedKind, pinnedModel := a.defaultAIBackendAndModel()
+	defaultApproval := a.defaultAIApproval()
+	if defaultApproval == "" || defaultApproval == ai.ApprovalReadOnly {
+		defaultApproval = ai.ApprovalReview
+	}
+	pinnedApproval := defaultApproval
+	if cur := a.currentAISessionSnapshot(); cur != nil {
+		if strings.TrimSpace(cur.BackendID) != "" {
+			pinnedBackend = cur.BackendID
+			pinnedKind = cur.BackendKind
+		}
+		if strings.TrimSpace(cur.Model) != "" {
+			pinnedModel = cur.Model
+		}
+	}
+
+	var pinnedSess *ai.Session
+	if workflowMode != workflow.ModeWorktree {
+		compatible := false
+		if preLockActiveSess != nil && preLockHasSnap {
+			ps := preLockSnap
+			boundWD := pluginRawFSPath(ps.BoundWorkdir)
+			boundRepo := pluginRawFSPath(ps.BoundRepoRoot)
+			wsRoot := pluginRawFSPath(ps.WorkspaceRoot)
+			scopeRootRaw := pluginRawFSPath(ps.ScopeRoot)
+			scopeOK := scopeRootRaw == "" || ps.FollowActiveFile ||
+				(filepath.IsAbs(scopeRootRaw) && pluginSameDir(scopeRootRaw, targetRoot)) ||
+				(eng != nil && scopeRootRaw == scopeRootAliasForDir(eng, targetRoot))
+			hasWTBinding := ps.BoundIsWorktree ||
+				strings.TrimSpace(ps.BoundWorktreeInstanceID) != "" ||
+				pluginRawFSPath(ps.BoundWorktreeGitDir) != "" ||
+				strings.TrimSpace(ps.BoundWorktreeBranch) != ""
+			targetOK := a.isPluginLiveTargetEligible(hub, ps, targetRoot)
+			compatible = !preLockGuard.blocked &&
+				!hasWTBinding &&
+				!ps.ForceReadOnly &&
+				ps.Mode != ai.ModeAsk && ps.Mode != ai.ModePlan && ps.Approval != ai.ApprovalReadOnly &&
+				(boundWD == "" || pluginSameDir(boundWD, targetRoot)) &&
+				(boundRepo == "" || pluginSameDir(boundRepo, targetRoot)) &&
+				wsRoot != "" && pluginSameDir(wsRoot, targetRoot) &&
+				scopeOK &&
+				targetOK
+			if compatible {
+				if strings.TrimSpace(ps.BackendID) != "" {
+					pinnedBackend = ps.BackendID
+					pinnedKind = ps.BackendKind
+				}
+				if ps.Approval != "" && ps.Approval != ai.ApprovalReadOnly {
+					pinnedApproval = ps.Approval
+				}
+			}
+		}
+		if compatible {
+			pinnedSess = preLockActiveSess
+		} else if aiMgr != nil && targetRoot != "" {
+			// Fresh independent workflow session bound strictly to targetRoot,
+			// never inheriting messages, history, task bindings, or approvals
+			// from a task-bound, frozen, or incompatible chat.
+			wfSess := ai.NewDraftSession(targetRoot, pinnedBackend, pinnedKind, pinnedModel, ai.ModeAgent, defaultApproval)
+			if workflowTitle != "" {
+				wfSess.Title = workflowTitle
+			} else {
+				wfSess.Title = filepath.Base(targetRoot)
+			}
+			wfSess.BoundWorkdir = targetRoot
+			wfSess.BoundRepoRoot = targetRoot
+			if eng != nil && !pluginSameDir(targetRoot, eng.RootDir()) {
+				wfSess.ScopeRoot = scopeRootAliasForDir(eng, targetRoot)
+			}
+			aiMgr.PutSession(wfSess)
+			pinnedSess = wfSess
+		}
+	}
+	if strings.TrimSpace(pinnedBackend) == "" {
+		pinnedBackend = a.cfg.AI.EffectiveBackend()
+	}
+	var pinnedSessEpoch uint64
+	if pinnedSess != nil && aiMgr != nil {
+		pinnedSessEpoch = aiMgr.SessionEpoch(pinnedSess.ID)
+	}
+	var worktreeSess *ai.Session
+	var worktreeSessEpoch uint64
+	var (
+		execPinMu     sync.RWMutex
+		activeExecPin workflow.DirIdentityPin
+		activeWTPin   ai.WorktreeDirPin
+	)
+
+	markRunPhysDrifted := func(reason string) {
+		pluginPhysDrifted.Store(true)
+		if liveHandle != nil {
+			liveHandle.markPhysicalDrifted(reason)
+		}
+	}
+
+	verifyRunDirIdentityNow := func() error {
+		if pluginPhysDrifted.Load() {
+			if liveHandle != nil {
+				if r := liveHandle.driftReasonText(); r != "" {
+					return fmt.Errorf("%w: %s", workflow.ErrWorkdirIdentityDrifted, r)
+				}
+			}
+			return workflow.ErrWorkdirIdentityDrifted
+		}
+		if liveHandle != nil && liveHandle.isPhysicalDrifted() {
+			pluginPhysDrifted.Store(true)
+			if r := liveHandle.driftReasonText(); r != "" {
+				return fmt.Errorf("%w: %s", workflow.ErrWorkdirIdentityDrifted, r)
+			}
+			return workflow.ErrWorkdirIdentityDrifted
+		}
+		if pluginPhysID.captured {
+			if err := pluginPhysID.verify(); err != nil {
+				markRunPhysDrifted(err.Error())
+				return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+			}
+		}
+		if initialPhysicalPin.Active() {
+			if err := initialPhysicalPin.Verify(); err != nil {
+				markRunPhysDrifted(err.Error())
+				return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+			}
+		}
+		execPinMu.RLock()
+		curExecPin := activeExecPin
+		curWTPin := activeWTPin
+		execPinMu.RUnlock()
+		if curExecPin.Active() {
+			if err := curExecPin.Verify(); err != nil {
+				markRunPhysDrifted(err.Error())
+				return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+			}
+		} else if initialWorkflowPin.Active() {
+			if err := initialWorkflowPin.Verify(); err != nil {
+				markRunPhysDrifted(err.Error())
+				return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+			}
+		}
+		if curWTPin.Active() {
+			if err := curWTPin.Verify(); err != nil {
+				markRunPhysDrifted(err.Error())
+				return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+			}
+		}
+		return nil
+	}
+
+	var initialPinPtr *workflow.DirIdentityPin
+	if initialWorkflowPin.Active() {
+		pinCopy := initialWorkflowPin
+		initialPinPtr = &pinCopy
 	}
 
 	spec := workflow.RunSpec{
-		Title:       m.Spec.Title,
-		IssueKey:    m.Spec.IssueKey,
-		Prompt:      m.Spec.Prompt,
-		Attachments: atts,
+		Title:         m.Spec.Title,
+		IssueKey:      m.Spec.IssueKey,
+		Prompt:        m.Spec.Prompt,
+		Attachments:   atts,
+		InitialDirPin: initialPinPtr,
 		Git: workflow.GitPrepOptions{
 			Mode:        m.Mode,
 			BranchName:  strings.TrimSpace(m.BranchName),
 			DirtyPolicy: m.DirtyPolicy,
-			Root:        a.activeGitRootDir(),
+			Root:        targetRoot,
 		},
 		RunVet:       m.RunVet,
 		RunTests:     m.RunTests,
@@ -981,8 +1494,12 @@ func (a *App) launchPluginWorkflow() {
 		TestPackage:  strings.TrimSpace(m.TestPackage),
 		MaxFixRounds: m.MaxFixRounds,
 		ChangedFiles: func(workdir string) []string {
-			if strings.TrimSpace(workdir) != "" {
-				st := git.NewRepo(workdir).Status(context.Background())
+			statusDir := pluginRawFSPath(workdir)
+			if statusDir == "" && targetRoot != "" && (eng == nil || !pluginSameDir(targetRoot, eng.RootDir())) {
+				statusDir = targetRoot
+			}
+			if statusDir != "" {
+				st := git.NewRepo(statusDir).Status(context.Background())
 				var files []string
 				for _, f := range st.Staged {
 					files = append(files, f.RelPath)
@@ -998,11 +1515,409 @@ func (a *App) launchPluginWorkflow() {
 			return eng.AgentEditedFiles()
 		},
 		RunAITurn: func(tctx context.Context, prompt string, turnAtts []ai.ContextAttachment, workdir string) error {
-			return a.runBlockingAIWorkflowTurn(tctx, aiMgr, pinnedSess, pinnedBackend, prompt, turnAtts, workdir)
+			if a.winClosed.Load() || aiMgr == nil || aiMgr.IsClosed() || a.ai.mgrAtomic.Load() != aiMgr {
+				return errors.New("当前窗口或 AI 管理器已关闭，工作流已中止")
+			}
+			// Capture immutable ExecDirPin (including Git worktree/branch identity)
+			// once for ALL workflow modes (Worktree, fallback-Worktree, and NewBranch)
+			// so verifyRunDirIdentityNow() enforces branch/worktree identity across
+			// turns, OnProgress, postUI, and final result publication.
+			if ctxExecPin, hasCtxExecPin := workflow.ExecDirPinFromContext(tctx); hasCtxExecPin && ctxExecPin.Active() {
+				execPinMu.Lock()
+				if !activeExecPin.Active() {
+					activeExecPin = ctxExecPin
+				}
+				execPinMu.Unlock()
+			}
+			if driftErr := verifyRunDirIdentityNow(); driftErr != nil {
+				return driftErr
+			}
+			rawWD := pluginRawFSPath(workdir)
+			if hub != nil {
+				if targetRoot != "" && hub.EffectiveReviewAccess(targetRoot, winID) != ai.AccessManage {
+					return errors.New("该仓库当前由其他窗口接管，仅可只读查看，禁止在当前窗口执行写入工作流")
+				}
+				if rawWD != "" && !pluginSameDir(rawWD, targetRoot) && hub.EffectiveReviewAccess(rawWD, winID) != ai.AccessManage {
+					return errors.New("该工作树当前由其他窗口接管，仅可只读查看，禁止在当前窗口执行写入工作流")
+				}
+			}
+			if workflowMode != workflow.ModeWorktree && liveLockDir != "" && liveLockTargetID != "" && hub != nil {
+				if !hub.Scheduler().IsActiveHolder(liveLockDir, liveLockTargetID, liveLockRunID) {
+					return errors.New("当前工作区独占写锁已失效，工作流已中止")
+				}
+			}
+			if workflowMode == workflow.ModeWorktree || rawWD != "" {
+				if rawWD == "" {
+					return fmt.Errorf("独立工作树路径为空，无法在隔离目录执行任务")
+				}
+				execPin, hasExecPin := workflow.ExecDirPinFromContext(tctx)
+				gitPrep, hasGitPrep := workflow.GitPrepResultFromContext(tctx)
+
+				// Record immutable ExecDirPin once (never re-baselining onto a
+				// replacement directory on retry turns).
+				execPinMu.Lock()
+				if !activeExecPin.Active() && hasExecPin {
+					activeExecPin = execPin
+				}
+				pinnedExec := activeExecPin
+				pinnedWT := activeWTPin
+				execPinMu.Unlock()
+
+				if hasExecPin {
+					if err := execPin.Verify(); err != nil {
+						markRunPhysDrifted(err.Error())
+						return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+					}
+				}
+				if driftErr := verifyRunDirIdentityNow(); driftErr != nil {
+					return driftErr
+				}
+				if pinnedExec.Active() {
+					pinInfo := pinnedExec.StartCanonInfo()
+					if pinInfo == nil {
+						pinInfo = pinnedExec.StartRawInfo()
+					}
+					if rawInfo, statErr := os.Stat(rawWD); statErr != nil || !rawInfo.IsDir() || (pinInfo != nil && !os.SameFile(pinInfo, rawInfo)) {
+						errMsg := fmt.Sprintf("worktree path %q does not match pinned execution directory", rawWD)
+						markRunPhysDrifted(errMsg)
+						return fmt.Errorf("%w: %s", workflow.ErrWorkdirIdentityDrifted, errMsg)
+					}
+				}
+
+				if !pinnedWT.Active() {
+					var builtWT ai.WorktreeDirPin
+					if pinnedExec.Active() {
+						pinInfo := pinnedExec.StartCanonInfo()
+						if pinInfo == nil {
+							pinInfo = pinnedExec.StartRawInfo()
+						}
+						pinRaw := pinnedExec.RawDir()
+						if pinRaw == "" {
+							pinRaw = rawWD
+						}
+						pinCanon := pinnedExec.CanonPath()
+						pinBranch := ""
+						if hasGitPrep {
+							pinBranch = strings.TrimSpace(gitPrep.Branch)
+						}
+						if pinBranch == "" && pinnedExec.HasGitIdentityPin() {
+							pinBranch = strings.TrimSpace(pinnedExec.ExpectedBranch())
+						}
+						builtWT = ai.WorktreeDirPin{
+							RawDir:    pinRaw,
+							CanonDir:  pinCanon,
+							DirInfo:   pinInfo,
+							RepoRoot:  rawTargetRoot,
+							Branch:    pinBranch,
+							HasBranch: pinBranch != "",
+						}
+						if err := builtWT.Verify(); err != nil {
+							markRunPhysDrifted(err.Error())
+							return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+						}
+						if gitDir, instID, branch, wtErr := ai.VerifyWorktreeInstance(pinRaw, rawTargetRoot, "", "", pinBranch); wtErr == nil {
+							builtWT.GitDir = gitDir
+							if strings.TrimSpace(instID) != "" {
+								builtWT.InstanceID = strings.TrimSpace(instID)
+							}
+							if !builtWT.HasBranch && strings.TrimSpace(branch) != "" {
+								builtWT.Branch = strings.TrimSpace(branch)
+								builtWT.HasBranch = true
+							}
+							if err := pinnedExec.Verify(); err != nil {
+								markRunPhysDrifted(err.Error())
+								return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+							}
+							if err := builtWT.Verify(); err != nil {
+								markRunPhysDrifted(err.Error())
+								return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+							}
+						}
+					} else {
+						captured, capErr := ai.CaptureWorktreeDirPin(rawWD, rawTargetRoot)
+						if capErr != nil {
+							markRunPhysDrifted(capErr.Error())
+							return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, capErr)
+						}
+						if hasGitPrep && strings.TrimSpace(gitPrep.Branch) != "" && !captured.HasBranch {
+							captured.Branch = strings.TrimSpace(gitPrep.Branch)
+							captured.HasBranch = true
+						}
+						builtWT = captured
+					}
+					execPinMu.Lock()
+					if !activeWTPin.Active() {
+						activeWTPin = builtWT
+					}
+					pinnedWT = activeWTPin
+					execPinMu.Unlock()
+				}
+
+				if err := pinnedWT.Verify(); err != nil {
+					markRunPhysDrifted(err.Error())
+					return fmt.Errorf("%w: %v", workflow.ErrWorkdirIdentityDrifted, err)
+				}
+				tctx = ai.WithWorktreeDirPin(tctx, pinnedWT)
+
+				if worktreeSess == nil {
+					cleanDir := pluginSafeCleanDir(rawWD)
+					ws := ai.NewDraftSession(cleanDir, pinnedBackend, pinnedKind, pinnedModel, ai.ModeAgent, pinnedApproval)
+					if workflowTitle != "" {
+						ws.Title = workflowTitle
+					} else {
+						ws.Title = filepath.Base(cleanDir)
+					}
+					ws.BoundWorkdir = cleanDir
+					if targetRoot != "" && !pluginSameDir(cleanDir, targetRoot) {
+						ws.BoundRepoRoot = targetRoot
+					} else if eng != nil && !pluginSameDir(cleanDir, eng.RootDir()) {
+						ws.BoundRepoRoot = pluginSafeCleanDir(eng.RootDir())
+					}
+					ws.ScopeRoot = cleanDir
+					aiMgr.PutSession(ws)
+					worktreeSess = ws
+					worktreeSessEpoch = aiMgr.SessionEpoch(ws.ID)
+				} else if worktreeSessEpoch != 0 && aiMgr.SessionEpoch(worktreeSess.ID) != worktreeSessEpoch {
+					return ai.WrapPreBackendRejection(ai.ErrSessionReplaced)
+				}
+
+				// Bind per-turn physical directory identity from the immutable
+				// execPin/wtPin (NEVER re-statting a potentially swapped dir!)
+				// so pre-turn admission, beforeToolWrite, and post-approval
+				// checks fail closed on any physical directory replacement.
+				wtInfo := pinnedExec.StartCanonInfo()
+				if wtInfo == nil {
+					wtInfo = pinnedExec.StartRawInfo()
+				}
+				if wtInfo == nil {
+					wtInfo = pinnedWT.DirInfo
+				}
+				wtRaw := pinnedExec.RawDir()
+				if wtRaw == "" {
+					wtRaw = pinnedWT.RawDir
+				}
+				wtCanon := pinnedExec.CanonPath()
+				if wtCanon == "" {
+					wtCanon = pinnedWT.CanonDir
+				}
+				repoInfo := initialWorkflowPin.StartCanonInfo()
+				if repoInfo == nil {
+					repoInfo = initialWorkflowPin.StartRawInfo()
+				}
+				wtPhysID := livePhysicalDirIdentity{
+					captured:      wtInfo != nil && wtCanon != "",
+					rawWorkdir:    wtRaw,
+					canonWorkdir:  wtCanon,
+					workdirInfo:   wtInfo,
+					rawRepoRoot:   initialWorkflowPin.RawDir(),
+					canonRepoRoot: initialWorkflowPin.CanonPath(),
+					repoRootInfo:  repoInfo,
+					extraVerify: func() error {
+						if pinnedExec.Active() {
+							if err := pinnedExec.Verify(); err != nil {
+								return err
+							}
+						}
+						if pinnedWT.Active() {
+							if err := pinnedWT.Verify(); err != nil {
+								return err
+							}
+						}
+						return nil
+					},
+				}
+				var unbindWT func()
+				wtSessID := worktreeSess.ID
+				if wtPhysID.captured && wtSessID != "" {
+					unbindWT = a.bindTurnPhysicalDirIdentity(aiMgr, wtSessID, wtPhysID, func(reason string) {
+						markRunPhysDrifted(reason)
+						workflowCancel()
+						if aiMgr != nil && wtSessID != "" {
+							aiMgr.Cancel(wtSessID)
+						}
+					})
+				}
+				if unbindWT != nil {
+					defer unbindWT()
+				}
+				if driftErr := verifyRunDirIdentityNow(); driftErr != nil {
+					return driftErr
+				}
+				if worktreeSessEpoch != 0 && aiMgr.SessionEpoch(worktreeSess.ID) != worktreeSessEpoch {
+					return ai.WrapPreBackendRejection(ai.ErrSessionReplaced)
+				}
+				err := a.runBlockingAIWorkflowTurn(tctx, aiMgr, worktreeSess, pinnedBackend, prompt, turnAtts, rawWD)
+				if wtSessID != "" {
+					pluginTurnSessID.Store(wtSessID)
+				}
+				if errors.Is(err, ai.ErrTurnStillStopping) {
+					ownedTurnStillStopping.Store(true)
+				}
+				if wtSessID != "" && !errors.Is(err, ai.ErrSessionBusy) && !ai.IsPreBackendRejection(err) {
+					<-aiMgr.SessionExitChan(wtSessID)
+				}
+				if driftErr := verifyRunDirIdentityNow(); driftErr != nil {
+					return driftErr
+				}
+				return err
+			}
+			if workflowMode != workflow.ModeWorktree && rawWD == "" && pinnedSess != nil {
+				if pinnedSessEpoch != 0 && aiMgr.SessionEpoch(pinnedSess.ID) != pinnedSessEpoch {
+					return ai.WrapPreBackendRejection(ai.ErrSessionReplaced)
+				}
+				ps, ok := aiMgr.SessionSnapshot(pinnedSess.ID)
+				if !ok {
+					return errors.New("工作流对话已失效，工作流已中止")
+				}
+				if !a.isPluginLiveTargetEligible(hub, ps, targetRoot) {
+					return errors.New("关联任务目标已失效、已合入或已清理，工作流已中止")
+				}
+				if tid := strings.TrimSpace(ps.TargetID); tid != "" && hub != nil {
+					linkedSpec := hub.Target(tid)
+					if linkedSpec == nil {
+						return errors.New("关联任务目标已被移除，工作流已中止")
+					}
+					if ok, reason := a.canLaunchManagedTargetWithPolicy(hub, linkedSpec, ps.ID, targetRoot, true); !ok {
+						return fmt.Errorf("关联任务目标当前不可执行（%s），工作流已中止", reason)
+					}
+				}
+			}
+			var unbindPhys func()
+			runSessID := ""
+			if pinnedSess != nil {
+				runSessID = pinnedSess.ID
+				if workflowMode != workflow.ModeWorktree {
+					execPinMu.RLock()
+					liveExecPin := activeExecPin
+					execPinMu.RUnlock()
+					liveTurnPhysID := pluginPhysID
+					if liveExecPin.Active() {
+						ep := liveExecPin
+						if !liveTurnPhysID.captured {
+							pinInfo := ep.StartCanonInfo()
+							if pinInfo == nil {
+								pinInfo = ep.StartRawInfo()
+							}
+							liveTurnPhysID = livePhysicalDirIdentity{
+								captured:     pinInfo != nil && ep.CanonPath() != "",
+								rawWorkdir:   ep.RawDir(),
+								canonWorkdir: ep.CanonPath(),
+								workdirInfo:  pinInfo,
+							}
+						}
+						liveTurnPhysID.extraVerify = ep.Verify
+					}
+					if liveTurnPhysID.captured {
+						unbindPhys = a.bindTurnPhysicalDirIdentity(aiMgr, runSessID, liveTurnPhysID, func(reason string) {
+							markRunPhysDrifted(reason)
+							workflowCancel()
+							if aiMgr != nil && runSessID != "" {
+								aiMgr.Cancel(runSessID)
+							}
+						})
+					}
+				}
+			}
+			if unbindPhys != nil {
+				defer func() {
+					unbindPhys()
+				}()
+			}
+			if driftErr := verifyRunDirIdentityNow(); driftErr != nil {
+				return driftErr
+			}
+			if pinnedSess != nil && pinnedSessEpoch != 0 && aiMgr.SessionEpoch(pinnedSess.ID) != pinnedSessEpoch {
+				return ai.WrapPreBackendRejection(ai.ErrSessionReplaced)
+			}
+			err := a.runBlockingAIWorkflowTurn(tctx, aiMgr, pinnedSess, pinnedBackend, prompt, turnAtts, "")
+			if runSessID != "" {
+				pluginTurnSessID.Store(runSessID)
+			}
+			if errors.Is(err, ai.ErrTurnStillStopping) {
+				ownedTurnStillStopping.Store(true)
+			}
+			if runSessID != "" && !errors.Is(err, ai.ErrSessionBusy) && !ai.IsPreBackendRejection(err) {
+				<-aiMgr.SessionExitChan(runSessID)
+			}
+			if driftErr := verifyRunDirIdentityNow(); driftErr != nil {
+				return driftErr
+			}
+			return err
 		},
 		OnProgress: func(ev workflow.ProgressEvent) {
+			if ev.ExecDirPin != nil && ev.ExecDirPin.Active() {
+				execPinMu.Lock()
+				if !activeExecPin.Active() {
+					activeExecPin = *ev.ExecDirPin
+				}
+				execPinMu.Unlock()
+			}
+			// Capture cancellation synchronously BEFORE posting to the UI queue
+			// because the workflow goroutine calls `defer workflowCancel()` right
+			// after workflow.Run returns (potentially before postUI callbacks drain).
+			preCanceled := ev.Stage == workflow.StageCanceled ||
+				errors.Is(ev.Err, context.Canceled) ||
+				errors.Is(ev.Err, context.DeadlineExceeded) ||
+				workflowCtx.Err() != nil
+			preCancelErr := ev.Err
+			if preCancelErr == nil && preCanceled {
+				preCancelErr = workflowCtx.Err()
+			}
+			preDrifted := (ev.CheckResult != nil && ev.CheckResult.DirIdentityDrifted) ||
+				errors.Is(ev.Err, workflow.ErrWorkdirIdentityDrifted) ||
+				verifyRunDirIdentityNow() != nil
+			if preDrifted {
+				pluginPhysDrifted.Store(true)
+			}
 			a.postUI(func() {
-				a.plugins.wfRun.Stage = ev.Stage
+				if a.eng != eng || a.plugins.wfRun.seq != runSeq {
+					return
+				}
+				driftErr := verifyRunDirIdentityNow()
+				driftedNow := preDrifted ||
+					driftErr != nil ||
+					pluginPhysDrifted.Load() ||
+					(ev.CheckResult != nil && ev.CheckResult.DirIdentityDrifted) ||
+					errors.Is(ev.Err, workflow.ErrWorkdirIdentityDrifted)
+				if driftedNow {
+					pluginPhysDrifted.Store(true)
+					if driftErr == nil {
+						if errors.Is(ev.Err, workflow.ErrWorkdirIdentityDrifted) {
+							driftErr = ev.Err
+						} else if ev.CheckResult != nil && strings.TrimSpace(ev.CheckResult.DirIdentityErr) != "" {
+							driftErr = fmt.Errorf("%w: %s", workflow.ErrWorkdirIdentityDrifted, ev.CheckResult.DirIdentityErr)
+						} else {
+							driftErr = workflow.ErrWorkdirIdentityDrifted
+						}
+					}
+					if a.eng != nil {
+						a.eng.InvalidateLastTestReport()
+					}
+					a.plugins.wfRun.Stage = workflow.StageFailed
+					a.plugins.wfRun.Message = driftErr.Error()
+					a.plugins.wfRun.Err = driftErr.Error()
+					if ev.CheckResult != nil {
+						a.plugins.wfRun.HasCheck = true
+					}
+					a.plugins.wfRun.CheckOK = false
+					return
+				}
+				stage := ev.Stage
+				if preCanceled || stage == workflow.StageCanceled {
+					a.plugins.wfRun.Stage = workflow.StageCanceled
+					a.plugins.wfRun.Message = ev.Message
+					if strings.TrimSpace(a.plugins.wfRun.Message) == "" {
+						a.plugins.wfRun.Message = "任务已取消"
+					}
+					if preCancelErr != nil {
+						a.plugins.wfRun.Err = preCancelErr.Error()
+					} else {
+						a.plugins.wfRun.Err = context.Canceled.Error()
+					}
+					a.plugins.wfRun.CheckOK = false
+					return
+				}
+				a.plugins.wfRun.Stage = stage
 				a.plugins.wfRun.Message = ev.Message
 				if ev.Branch != "" {
 					a.plugins.wfRun.Branch = ev.Branch
@@ -1012,14 +1927,68 @@ func (a *App) launchPluginWorkflow() {
 				}
 				if ev.CheckResult != nil {
 					a.plugins.wfRun.HasCheck = true
-					a.plugins.wfRun.CheckOK = ev.CheckResult.OK
+					a.plugins.wfRun.CheckOK = ev.CheckResult.OK && !ev.CheckResult.DirIdentityDrifted
 					if ev.CheckResult.TestReport != nil && a.eng != nil {
-						a.eng.SetLastTestReport(ev.CheckResult.TestReport)
+						stored := false
+						execPinMu.RLock()
+						ep := activeExecPin
+						wp := activeWTPin
+						execPinMu.RUnlock()
+						if !ep.Active() && ev.ExecDirPin != nil && ev.ExecDirPin.Active() {
+							ep = *ev.ExecDirPin
+						}
+						// Prefer the actual execution directory + shared GitExecutionIdentity
+						// (preserving detached HEAD OID freeze) over initialWorkflowPin so
+						// worktree replacement, post-publish branch switches, or detached
+						// commit switches immediately invalidate Engine.LastTestReport().
+						if ep.Active() {
+							if ep.HasGitIdentityPin() || !wp.Active() {
+								stored = a.eng.SetLastTestReportWithExecutionIdentity(
+									ev.CheckResult.TestReport,
+									ep.ExecutionIdentity(),
+								)
+							} else {
+								wtInst := strings.TrimSpace(wp.InstanceID)
+								gitDir := wp.GitDir
+								expBranch := ""
+								if wp.HasBranch {
+									expBranch = strings.TrimSpace(wp.Branch)
+								}
+								stored = a.eng.SetLastTestReportWithGitPin(
+									ev.CheckResult.TestReport,
+									ep.RawDir(),
+									ep.CanonPath(),
+									ep.StartRawInfo(),
+									ep.StartCanonInfo(),
+									gitDir,
+									expBranch,
+									false,
+									wtInst,
+								)
+							}
+						} else if initialWorkflowPin.Active() {
+							stored = a.eng.SetLastTestReportWithExecutionIdentity(
+								ev.CheckResult.TestReport,
+								initialWorkflowPin.ForExecution().ExecutionIdentity(),
+							)
+						} else {
+							a.eng.SetLastTestReport(ev.CheckResult.TestReport)
+							stored = true
+						}
+						if !stored || verifyRunDirIdentityNow() != nil {
+							pluginPhysDrifted.Store(true)
+							a.eng.InvalidateLastTestReport()
+							a.plugins.wfRun.Stage = workflow.StageFailed
+							a.plugins.wfRun.CheckOK = false
+							a.plugins.wfRun.Err = workflow.ErrWorkdirIdentityDrifted.Error()
+							a.plugins.wfRun.Message = workflow.ErrWorkdirIdentityDrifted.Error()
+							return
+						}
 						a.showBottom = true
 						a.bottomTab = bottomTests
 					}
 				}
-				if ev.Stage == workflow.StagePreparingGit || ev.Stage == workflow.StageReviewReady {
+				if stage == workflow.StagePreparingGit || stage == workflow.StageReviewReady {
 					a.refreshGit()
 				}
 			})
@@ -1027,17 +1996,103 @@ func (a *App) launchPluginWorkflow() {
 	}
 
 	go func() {
-		res := workflow.Run(ctx, eng, spec)
+		if liveLockDir != "" && liveLockTargetID != "" && hub != nil {
+			defer func() {
+				if aiMgr != nil {
+					if sid, ok := pluginTurnSessID.Load().(string); ok && sid != "" {
+						<-aiMgr.SessionExitChan(sid)
+					} else if pinnedSess != nil {
+						<-aiMgr.SessionExitChan(pinnedSess.ID)
+					}
+				}
+				if liveHandle != nil {
+					liveHandle.finish()
+				} else {
+					unregisterLiveSlotMgr(liveLockTargetID, liveLockRunID)
+				}
+				if nextEntry, ok := hub.Scheduler().CompleteRunAndTakeNext(liveLockDir, liveLockTargetID, liveLockRunID); ok && nextEntry != nil {
+					dispatchWokenLiveWriteEntry(hub, a, liveLockDir, nextEntry)
+				}
+			}()
+		}
+		defer workflowCancel()
+		res := workflow.Run(workflowCtx, eng, spec)
+		if res.ExecDirPin != nil && res.ExecDirPin.Active() {
+			execPinMu.Lock()
+			if !activeExecPin.Active() {
+				activeExecPin = *res.ExecDirPin
+			}
+			execPinMu.Unlock()
+		}
+		if driftErr := verifyRunDirIdentityNow(); driftErr != nil || res.Check.DirIdentityDrifted || errors.Is(res.Err, workflow.ErrWorkdirIdentityDrifted) {
+			pluginPhysDrifted.Store(true)
+			if res.Err == nil {
+				if driftErr != nil {
+					res.Err = driftErr
+				} else if strings.TrimSpace(res.Check.DirIdentityErr) != "" {
+					res.Err = fmt.Errorf("%w: %s", workflow.ErrWorkdirIdentityDrifted, res.Check.DirIdentityErr)
+				} else {
+					res.Err = workflow.ErrWorkdirIdentityDrifted
+				}
+			}
+			res.Stage = workflow.StageFailed
+			res.Check.OK = false
+			res.Check.DirIdentityDrifted = true
+			if strings.TrimSpace(res.Summary) == "" {
+				res.Summary = res.Err.Error()
+			}
+		}
 		a.postUI(func() {
+			if a.eng != eng || a.plugins.wfRun.seq != runSeq {
+				return
+			}
+			driftErr := verifyRunDirIdentityNow()
+			drifted := driftErr != nil ||
+				pluginPhysDrifted.Load() ||
+				res.Check.DirIdentityDrifted ||
+				errors.Is(res.Err, workflow.ErrWorkdirIdentityDrifted)
+			if drifted {
+				pluginPhysDrifted.Store(true)
+				if driftErr == nil {
+					if errors.Is(res.Err, workflow.ErrWorkdirIdentityDrifted) {
+						driftErr = res.Err
+					} else if strings.TrimSpace(res.Check.DirIdentityErr) != "" {
+						driftErr = fmt.Errorf("%w: %s", workflow.ErrWorkdirIdentityDrifted, res.Check.DirIdentityErr)
+					} else {
+						driftErr = workflow.ErrWorkdirIdentityDrifted
+					}
+				}
+				if a.eng != nil {
+					a.eng.InvalidateLastTestReport()
+				}
+				a.plugins.wfRun.Stage = workflow.StageFailed
+				a.plugins.wfRun.CheckOK = false
+				a.plugins.wfRun.Done = true
+				a.plugins.wfRun.Err = driftErr.Error()
+				a.plugins.wfRun.Message = driftErr.Error()
+				a.notifyToast(a.tr("任务执行失败", "Workflow Failed"), driftErr.Error(), "error")
+				return
+			}
 			a.plugins.wfRun.Stage = res.Stage
 			a.plugins.wfRun.Message = res.Summary
 			a.plugins.wfRun.Done = true
-			if res.Err != nil {
+			if res.Stage == workflow.StageCanceled || errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded) {
+				a.plugins.wfRun.Stage = workflow.StageCanceled
+				a.plugins.wfRun.CheckOK = false
+				if res.Err != nil {
+					a.plugins.wfRun.Err = res.Err.Error()
+				} else {
+					a.plugins.wfRun.Err = context.Canceled.Error()
+				}
+				a.notifyToast(a.tr("任务已取消", "Workflow Canceled"), res.Summary, "info")
+			} else if res.Err != nil {
 				a.plugins.wfRun.Err = res.Err.Error()
 				a.notifyToast(a.tr("任务执行失败", "Workflow Failed"), res.Err.Error(), "error")
 			} else if a.plugins.wfRun.HasCheck && !a.plugins.wfRun.CheckOK {
+				a.plugins.wfRun.Err = ""
 				a.notifyToast(a.tr("测试校验未通过", "Checks Failed"), res.Summary, "warning")
 			} else {
+				a.plugins.wfRun.Err = ""
 				a.notifyToast(a.tr("任务流水线完成", "Workflow Ready for Review"), res.Summary, "ok")
 			}
 			a.refreshGit()
@@ -1045,16 +2100,47 @@ func (a *App) launchPluginWorkflow() {
 	}()
 }
 
-// runBlockingAIWorkflowTurn runs one AI turn deterministically through ai.Manager.SendPromptWait
-// pinned to a single session across retries, cleanly canceling the AI backend on ctx.Done().
+// runBlockingAIWorkflowTurn runs one AI turn deterministically through ai.Manager,
+// isolating worktree runs into a dedicated worktree session via SendPromptInWorktreeWait
+// so the user's current chat session is never hijacked and writes stay inside workdir.
 func (a *App) runBlockingAIWorkflowTurn(ctx context.Context, aiMgr *ai.Manager, sess *ai.Session, backendID, prompt string, atts []ai.ContextAttachment, workdir string) error {
-	if aiMgr == nil || sess == nil {
+	if aiMgr == nil {
 		return fmt.Errorf("AI 侧栏未初始化，无法执行任务")
 	}
-	if workdir != "" {
-		prompt = fmt.Sprintf("[独立工作树目录: %s — 请直接在该工作树目录下完成所有文件修改与检查]\n\n%s", workdir, prompt)
+	rawWD := pluginRawFSPath(workdir)
+	if rawWD != "" {
+		cleanWD := pluginSafeCleanDir(rawWD)
+		if sess == nil || !pluginSameDir(sess.WorkspaceRoot, cleanWD) {
+			kind := ai.BackendClaudeCLI
+			if b := aiMgr.Backend(backendID); b != nil {
+				kind = b.Kind()
+			}
+			wtSess := ai.NewDraftSession(cleanWD, backendID, kind, a.defaultModelForBackend(backendID), ai.ModeAgent, a.defaultAIApproval())
+			wtSess.Title = filepath.Base(cleanWD)
+			wtSess.BoundWorkdir = cleanWD
+			if curEng := a.activeEngine(); curEng != nil && !pluginSameDir(cleanWD, curEng.RootDir()) {
+				wtSess.BoundRepoRoot = pluginSafeCleanDir(curEng.RootDir())
+			}
+			wtSess.ScopeRoot = cleanWD
+			aiMgr.PutSession(wtSess)
+			sess = wtSess
+		}
+		prompt = fmt.Sprintf("[独立工作树目录: %s — 请直接在该工作树目录下完成所有文件修改与检查]\n\n%s", cleanWD, prompt)
+		a.postUI(func() {
+			if a.ai.mgr != aiMgr {
+				return
+			}
+			a.ai.sessionsDirty.Store(true)
+		})
+		return aiMgr.SendPromptInWorktreeWait(ctx, sess, backendID, prompt, atts, rawWD)
+	}
+	if sess == nil {
+		return fmt.Errorf("AI 侧栏未初始化，无法执行任务")
 	}
 	a.postUI(func() {
+		if a.ai.mgr != aiMgr {
+			return
+		}
 		a.ai.show = true
 		a.selectAIConversation(sess.ID)
 		a.ai.popover = ""

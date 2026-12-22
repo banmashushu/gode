@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -112,18 +111,38 @@ func (a *App) switchGitRootState(dir string) {
 	a.page = 0
 }
 
-// All manual repository selectors have the same meaning. An empty selection
-// turns following back on and immediately catches up with the current editor.
+func (a *App) validGitRootDir(dir string) bool {
+	if dir == "" || a.eng == nil || !a.eng.IsMultiRoot() {
+		return false
+	}
+	root, _, ok := a.eng.RootForAbsPath(dir)
+	if st, known := a.gitStatusByRoot[dir]; known && !st.IsRepo {
+		return false
+	}
+	return ok && root.Dir == dir
+}
+
+// switchGitRoot switches the active Git repository without pinning it, so
+// subsequent editor tab changes keep following the active file.
+func (a *App) switchGitRoot(dir string) {
+	a.gitRepoPickerOpen = false
+	if !a.validGitRootDir(dir) {
+		return
+	}
+	wasPinned := a.pinnedGitRoot != ""
+	a.pinnedGitRoot = ""
+	a.setActiveGitRoot(dir)
+	if wasPinned {
+		a.saveSession()
+	}
+}
+
+// All explicit pin selectors share the same meaning. An empty selection turns
+// following back on and immediately catches up with the current editor.
 func (a *App) chooseGitRoot(dir string) {
 	a.gitRepoPickerOpen = false
-	if dir != "" {
-		root, _, ok := a.eng.RootForAbsPath(dir)
-		if st, known := a.gitStatusByRoot[dir]; known && !st.IsRepo {
-			return
-		}
-		if !a.eng.IsMultiRoot() || !ok || root.Dir != dir {
-			return
-		}
+	if dir != "" && !a.validGitRootDir(dir) {
+		return
 	}
 	a.pinnedGitRoot = dir
 	if dir == "" {
@@ -288,7 +307,7 @@ func (a *App) gitRepoPicker(c *ui.Context, p theme.Palette) {
 				theme.DrawIcon(c, theme.IconLocate, 13, p.Accent)
 				ui.Text(c, a.tr("自动跟随当前文件", "Follow current file")).Grow(1).FontSize(12).TextColor(p.Text)
 				ui.Text(c, a.projectName(a.activeProjectRoot())).FontSize(11).MaxWidth(140).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-				if a.pinnedGitRoot == "" {
+				if a.pinnedGitRoot == "" && (a.activeGitRoot == a.activeProjectRoot() || a.activeProjectRoot() == "") {
 					theme.DrawIcon(c, theme.IconCheck, 12, p.Accent)
 				}
 			})
@@ -297,99 +316,83 @@ func (a *App) gitRepoPicker(c *ui.Context, p theme.Palette) {
 			}
 			ui.Box(c).FillWidth().Height(1).Background(p.Border)
 			ui.Scroll(c.Key("repo-picker-list")).FillWidth().MaxHeight(min(340, h-190)).Children(func() {
-				ui.Column(c).FillWidth().Gap(2).Children(func() { a.repoRows(c, p, a.gitWorkspaceRoots(), true) })
+				ui.Column(c).FillWidth().Gap(2).Children(func() { a.repoRows(c, p, a.gitWorkspaceRoots()) })
 			})
-			ui.Text(c, a.tr("手动选择会固定 Git 仓库，切换文件不会改变它。", "Selecting a repository pins it across file changes.")).
+			ui.Text(c, a.tr("点击仓库可立即切换；点击右侧图钉可固定，切换文件时不自动跟随。", "Click a repository to switch; click the pin icon to lock it across file changes.")).
 				FontSize(11).TextColor(p.TextMuted).FillWidth().Wrap().Padding(4, 6)
 		})
 	})
 }
 
-func (a *App) repoRows(c *ui.Context, p theme.Palette, roots []engine.WorkspaceRoot, picker bool) {
+func (a *App) repoRows(c *ui.Context, p theme.Palette, roots []engine.WorkspaceRoot) {
 	for _, r := range roots {
 		active, pinned := r.Dir == a.activeGitRoot, r.Dir == a.pinnedGitRoot
 		branch := a.gitRootBranch(r)
-		label := a.tr("固定 Git 到 ", "Pin Git to ") + r.Name
-		if !picker && pinned {
-			label = a.tr("取消固定 ", "Unpin ") + r.Name
+		switchLabel := a.tr("切换到仓库 ", "Switch Git to ") + r.Name
+		pinLabel := a.tr("固定 Git 到 ", "Pin Git to ") + r.Name
+		if pinned {
+			pinLabel = a.tr("取消固定 ", "Unpin ") + r.Name
 		}
-		row := ui.ButtonBase(c.Key("repo-row-"+r.Dir)).FillWidth().Height(28).Radius(5).Padding(0, 8).
-			Gap(7).Label(label).Tooltip(label + "\n" + branch + "\n" + r.Dir).Cursor(ui.CursorPointer)
 		color := p.TextMuted
 		if active {
-			row.Background(p.CurrentFile)
 			color = p.Accent
-		} else if row.Hovered() {
-			row.Background(p.Hover)
 		}
-		row.Children(func() {
-			theme.DrawIcon(c, theme.IconFolder, 12, color)
-			ui.Text(c, r.Name).Bold().FontSize(11.5).TextColor(p.Text).Width(126).MinWidth(48).SingleLine().Ellipsis("…")
-			theme.DrawIcon(c, theme.IconGit, 11, color)
-			ui.Text(c, branch).FontSize(11).TextColor(color).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			if pinned || picker && !active || row.Hovered() && !active {
-				theme.DrawIcon(c, theme.IconPin, 12, color)
-			} else if active {
-				theme.DrawIcon(c, theme.IconCheck, 12, color)
+		rowBox := ui.Row(c.Key("repo-row-"+r.Dir)).FillWidth().Height(30).Radius(5).Padding(0, 3, 0, 0).Gap(2).AlignItems(ui.Center)
+		if active {
+			rowBox.Background(p.CurrentFile)
+		}
+		rowBox.Children(func() {
+			sw := ui.ButtonBase(c.Key("repo-switch-"+r.Dir)).Grow(1).MinWidth(0).Height(30).Radius(5).Padding(0, 8).
+				Gap(7).Label(switchLabel).Tooltip(switchLabel + "\n" + branch + "\n" + r.Dir).Cursor(ui.CursorPointer)
+			if !active && sw.Hovered() {
+				sw.Background(p.Hover)
+			}
+			sw.Children(func() {
+				theme.DrawIcon(c, theme.IconFolder, 12, color)
+				ui.Text(c, r.Name).Bold().FontSize(11.5).TextColor(p.Text).Width(126).MinWidth(48).SingleLine().Ellipsis("…")
+				theme.DrawIcon(c, theme.IconGit, 11, color)
+				ui.Text(c, branch).FontSize(11).TextColor(color).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if active && !pinned {
+					theme.DrawIcon(c, theme.IconCheck, 12, p.Accent)
+				}
+			})
+			if sw.Clicked() {
+				a.switchGitRoot(r.Dir)
+			}
+
+			pinCol := p.TextMuted
+			if pinned {
+				pinCol = p.Warning
+			}
+			pinBtn := ui.ButtonBase(c.Key("repo-pin-" + r.Dir)).Width(28).Height(24).Radius(4).Center().Shrink(0).
+				Label(pinLabel).Tooltip(pinLabel).Cursor(ui.CursorPointer)
+			if pinned {
+				pinBtn.Background(p.Warning.Alpha(.16))
+			}
+			if pinBtn.Hovered() {
+				if pinned {
+					pinBtn.Background(p.Warning.Alpha(.26))
+				} else {
+					pinBtn.Background(p.Hover)
+					pinCol = p.Text
+				}
+			}
+			pinBtn.Children(func() {
+				theme.DrawIcon(c, theme.IconPin, 12, pinCol)
+			})
+			if pinBtn.Clicked() {
+				if pinned {
+					a.chooseGitRoot("")
+				} else {
+					a.chooseGitRoot(r.Dir)
+				}
 			}
 		})
-		if row.Clicked() {
-			if !picker && pinned {
-				a.chooseGitRoot("")
-			} else {
-				a.chooseGitRoot(r.Dir)
-			}
-		}
 	}
 }
 
-// Keep the editor and tree in a stable row while the repository tray
-// collapses or makes way for the bottom dock.
-func (a *App) workspaceStage(c *ui.Context, p theme.Palette, editors func()) {
-	if !a.eng.IsMultiRoot() || !a.cfg.ModuleEnabled("git") {
-		editors()
-		return
-	}
-	_, h := a.viewportSize(c)
-	ui.Column(c.Key("workspace-stage")).Grow(1).MinWidth(0).FillHeight().Gap(theme.IslandGap).Children(func() {
-		ui.Row(c.Key("workspace-editors")).FillWidth().Grow(1).MinHeight(0).Children(editors)
-		if a.showBottom || a.showGitLog || a.zenHidden || h < 520 {
-			return
-		}
-		repos := a.gitWorkspaceRoots()
-		if len(repos) == 0 {
-			return
-		}
-		ui.Column(c.Key("workspace-repos")).FillWidth().Shrink(0).Background(p.CardBg).
-			Radius(theme.RadiusIsland).BorderWidth(1).BorderColor(p.Border).Children(func() {
-			ui.Row(c).FillWidth().Height(31).AlignItems(ui.Center).Padding(0, 8).Gap(4).Children(func() {
-				header := ui.ButtonBase(c.Key("repo-list-toggle")).Grow(1).MinWidth(0).Height(27).Gap(6).Cursor(ui.CursorPointer)
-				header.Children(func() {
-					arrow := theme.IconChevD
-					if a.gitOverviewCollapsed {
-						arrow = theme.IconChevR
-					}
-					theme.DrawIcon(c, arrow, 10, p.TextMuted)
-					ui.Text(c, fmt.Sprintf(a.tr("Git 仓库  %d", "Git repositories  %d"), len(repos))).
-						Grow(1).MinWidth(0).Bold().FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…")
-				})
-				if header.Clicked() {
-					a.gitOverviewCollapsed = !a.gitOverviewCollapsed
-				}
-				if a.pinnedGitRoot != "" {
-					if wincPillBtn(c, p, "repo-follow", a.tr("恢复自动跟随", "Resume auto-follow"), false) {
-						a.chooseGitRoot("")
-					}
-				} else {
-					theme.DrawIcon(c, theme.IconLocate, 11, p.Accent)
-					ui.Text(c, a.tr("跟随当前文件", "Following current file")).FontSize(11).TextColor(p.Accent).SingleLine()
-				}
-			})
-			if !a.gitOverviewCollapsed {
-				ui.Scroll(c.Key("repo-overview")).FillWidth().MaxHeight(98).Children(func() {
-					ui.Column(c).FillWidth().Padding(1, 5, 5, 5).Gap(2).Children(func() { a.repoRows(c, p, repos, false) })
-				})
-			}
-		})
-	})
+// workspaceStage renders the main editor/sidebar row directly. Multi-root Git
+// repository status and switching are consolidated in the status bar picker.
+func (a *App) workspaceStage(_ *ui.Context, _ theme.Palette, editors func()) {
+	editors()
 }

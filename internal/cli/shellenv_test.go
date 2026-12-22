@@ -2,8 +2,10 @@ package cli
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -123,5 +125,72 @@ func TestRunShellEnvProbeDoesNotHangOnLeakedBackgroundChild(t *testing.T) {
 	}
 	if got["GODE_PROBE_OK"] != "yes" {
 		t.Fatalf("expected captured env value GODE_PROBE_OK=yes, got %#v", got)
+	}
+}
+
+func TestRunShellEnvProbeWithStatusDistinguishesTimeoutFromFastFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell env probe test")
+	}
+	fastCtx, fastCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer fastCancel()
+	parsed, timedOut := runShellEnvProbeWithStatus(fastCtx, "/bin/sh", "-c", "false", true)
+	if len(parsed) != 0 || timedOut {
+		t.Fatalf("fast failure probe: parsed=%v timedOut=%v, want empty and timedOut=false", parsed, timedOut)
+	}
+
+	slowCtx, slowCancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer slowCancel()
+	parsedSlow, timedOutSlow := runShellEnvProbeWithStatus(slowCtx, "/bin/sh", "-c", "sleep 5", true)
+	if len(parsedSlow) != 0 || !timedOutSlow {
+		t.Fatalf("slow probe: parsed=%v timedOut=%v, want empty and timedOut=true", parsedSlow, timedOutSlow)
+	}
+}
+
+func TestMergeDeveloperPathIncludesVersionManagedGoDirs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX HOME-based developer PATH test")
+	}
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("GOROOT", "")
+	t.Setenv("GOPATH", "")
+
+	sdkOld := filepath.Join(fakeHome, "sdk", "go1.24.2", "bin")
+	sdkNew := filepath.Join(fakeHome, "sdk", "go1.24.11", "bin")
+	miseShims := filepath.Join(fakeHome, ".local", "share", "mise", "shims")
+	goenvShims := filepath.Join(fakeHome, ".goenv", "shims")
+	for _, d := range []string{sdkOld, sdkNew, miseShims, goenvShims} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	merged := mergeDeveloperPath("", "/usr/bin:/bin")
+	parts := filepath.SplitList(merged)
+	for _, want := range []string{miseShims, goenvShims, sdkNew, sdkOld} {
+		if !slices.Contains(parts, want) {
+			t.Fatalf("expected %q in merged PATH %q", want, merged)
+		}
+	}
+	if slices.Index(parts, sdkNew) > slices.Index(parts, sdkOld) {
+		t.Fatalf("expected newer Go SDK %q before %q in PATH %q", sdkNew, sdkOld, merged)
+	}
+
+	// Verify applyCapturedShellEnv also appends captured GOROOT/bin when it exists on disk.
+	capGoroot := filepath.Join(fakeHome, "custom-goroot")
+	capGorootBin := filepath.Join(capGoroot, "bin")
+	if err := os.MkdirAll(capGorootBin, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", capGorootBin, err)
+	}
+	env := map[string]string{"PATH": "/usr/bin:/bin"}
+	applyCapturedShellEnv(
+		map[string]string{"GOROOT": capGoroot},
+		env["PATH"],
+		func(k string) string { return env[k] },
+		func(k, v string) error { env[k] = v; return nil },
+	)
+	if !slices.Contains(filepath.SplitList(env["PATH"]), capGorootBin) {
+		t.Fatalf("expected captured GOROOT/bin %q in PATH %q", capGorootBin, env["PATH"])
 	}
 }

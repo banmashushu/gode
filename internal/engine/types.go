@@ -290,6 +290,13 @@ type ActiveContext struct {
 	Mode        string          `json:"mode"` // "gui" or "headless"
 }
 
+// DirtyBufferInfo identifies an open in-memory document with unsaved modifications.
+type DirtyBufferInfo struct {
+	AbsPath string `json:"abs_path"`
+	RelPath string `json:"rel_path"`
+	Version uint64 `json:"version"`
+}
+
 // GoCheckResult captures output of `go build` or `go vet`.
 type GoCheckResult struct {
 	Root       string `json:"root,omitempty"`
@@ -408,4 +415,13 @@ type GitBranchController interface {
 	GitCreateWorktree(ctx context.Context, opts git.CreateWorktreeOptions, root string) (string, error)
 	GitPushBranch(ctx context.Context, branch, root string) error
 	GitStashSave(ctx context.Context, message string, includeUntracked bool, root string) error
+}
+
+// GitStagePlanService is an optional extension interface implemented by Engine,
+// IPC proxies, and gateway routers for server-owned, caller-bound, one-shot
+// GitStagePlan handles across approval and service boundaries.
+type GitStagePlanService interface {
+	PrepareGitStageHandle(ctx context.Context, paths []string, root string) (*GitStagePlanHandle, error)
+	VerifyGitStageHandle(ctx context.Context, handleID string) error
+	ExecuteGitStageHandle(ctx context.Context, handleID string) error
 }

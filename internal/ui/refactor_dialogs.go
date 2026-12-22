@@ -912,6 +912,7 @@ func (a *App) addFolderToWorkspace(dir string) {
 	a.persistSettings()
 	a.saveSession()
 	a.updateWindowWorkspaceTitle()
+	syncWindowHubRoot(a)
 
 	invalidateTreeModTimeCache()
 	a.refreshFiles()
@@ -1045,6 +1046,7 @@ func (a *App) removeFolderFromWorkspace(dir string) {
 
 	a.saveSession()
 	a.updateWindowWorkspaceTitle()
+	syncWindowHubRoot(a)
 	invalidateTreeModTimeCache()
 	a.refreshFiles()
 	a.refreshGit()
@@ -1156,6 +1158,7 @@ func (a *App) switchWorkspace(dir string) {
 	}
 
 	a.stopAllTimers()
+	a.plugins.wfRun.seq++
 	if a.plugins.wfRun.cancel != nil {
 		a.plugins.wfRun.cancel()
 		a.plugins.wfRun.cancel = nil
@@ -1326,7 +1329,27 @@ func (a *App) switchWorkspace(dir string) {
 	a.gitRepo = git.NewRepo(dir)
 	a.activeGitRoot = newEng.RootDir()
 	a.resetGitStateForRepoSwitch(a.activeGitRoot, false)
+	winID := a.windowID()
+	releaseWindowLiveSchedulerWithMgr(a.appHub(), winID, oldMgr)
+	unregisterWindowHubMgr(winID, oldMgr)
+	if hub := a.appHub(); hub != nil {
+		hub.RotateWindowEpoch(winID)
+		if hub != ai.GlobalHub() {
+			ai.GlobalHub().RotateWindowEpoch(winID)
+		}
+	} else {
+		ai.GlobalHub().RotateWindowEpoch(winID)
+	}
+	a.agents.reviewTabs = nil
+	a.agents.activeReviewKey = ""
+	a.agents.newTaskModalOpen = false
+	a.agents.deleteModalOpen = false
+	a.agents.deleteBusy = false
+	a.agents.sessionsCache = nil
+	a.agents.sessionsLoadedAt = time.Time{}
+	a.agents.sessionsLoading = false
 	a.resetAIForWorkspaceSwitch()
+	a.ai.onInspectDelegation = a.openDelegationChildCenterTab
 	if a.windowSnapshot() != nil {
 		a.startWorkspaceSchedules()
 	}
@@ -1334,6 +1357,7 @@ func (a *App) switchWorkspace(dir string) {
 	config.RecordRecentWorkspace(&a.cfg, dir)
 	a.persistSettings()
 	persistOpenWindowsSnapshot()
+	syncWindowHubRoot(a)
 
 	if win := a.windowSnapshot(); win != nil {
 		win.SetTitle(fmt.Sprintf("Gode — %s", filepath.Base(dir)))
@@ -1357,6 +1381,7 @@ func (a *App) switchWorkspace(dir string) {
 		a.restoreSession(navigationSession)
 		a.deferWorkspaceInit = deferred
 		a.updateWindowWorkspaceTitle()
+		syncWindowHubRoot(a)
 	}
 
 	// Re-detect dependency modules (and refresh External Libraries if expanded) for the new workspace.

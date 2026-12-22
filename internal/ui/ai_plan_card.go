@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -148,8 +149,7 @@ func (a *App) aiPlanProposalCard(c *ui.Context, p theme.Palette, sess ai.Session
 				}
 				if wincPillBtn(c, p, "ai-plan-revise-"+msg.ID, a.tr("提出修改意见", "Request Changes"), false) {
 					prefix := a.tr("关于上面的规划，我想调整以下几点：\n", "Regarding the plan above, please adjust:\n")
-					a.ai.input = prefix
-					a.ai.lastObservedInput = prefix
+					a.setComposerTextProgrammatic(prefix, ComposerEditProgram)
 					a.ai.focusComposerEnd = true
 					a.ai.popover = ""
 					a.ai.composer.Focus(c)
@@ -162,20 +162,92 @@ func (a *App) aiPlanProposalCard(c *ui.Context, p theme.Palette, sess ai.Session
 	})
 }
 
+func (a *App) refreshSessionAfterPlanConflict(wsRoot, sessionID string) {
+	if a == nil || a.ai.mgr == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	mgr := a.ai.mgr
+	expectedOwnerEpoch, curWS, expectedDelSeq, running, ok := mgr.SessionRemountBaseline(sessionID)
+	if !ok || running {
+		return
+	}
+	store := mgr.Store()
+	if store == nil {
+		return
+	}
+	if isEmptyWorkspacePath(wsRoot) {
+		wsRoot = curWS
+	}
+	if isEmptyWorkspacePath(wsRoot) {
+		return
+	}
+	loaded, err := store.Load(wsRoot, sessionID)
+	if err != nil || loaded == nil {
+		if errors.Is(err, os.ErrNotExist) {
+			a.reconcileRecoveredComposerForSession(sessionID)
+		}
+		return
+	}
+	newOwnerEpoch, _, remountErr := mgr.RemountSessionIfContinuous(sessionID, expectedOwnerEpoch, curWS, expectedDelSeq, loaded)
+	if remountErr != nil {
+		// Non-continuous remount: never disturb a running/closed session or
+		// roll back to a stale disk commit.
+		if errors.Is(remountErr, ai.ErrSessionBusy) || errors.Is(remountErr, ai.ErrManagerClosed) || errors.Is(remountErr, ai.ErrSessionVersionConflict) {
+			return
+		}
+		if coordPol, hasCoord := store.LatestPolicyStateForWorkspace(wsRoot, sessionID); hasCoord && coordPol.Initialized && coordPol.Deleted {
+			a.reconcileRecoveredComposerForSession(sessionID)
+			return
+		}
+		// If the session was deleted+recreated or moved workspace on disk and
+		// no concurrent local remount/turn raced ahead, mount the fresh session
+		// WITHOUT migrating old OriginKeys or ambiguous composer spans.
+		if mgr.SessionEpoch(sessionID) == expectedOwnerEpoch && !mgr.IsRunning(sessionID) {
+			mgr.PutSession(loaded)
+			a.reconcileRecoveredComposerForSession(sessionID)
+		}
+		return
+	}
+	a.migrateComposerOwnerEpochForSession(mgr, sessionID, expectedOwnerEpoch, newOwnerEpoch)
+	a.reconcileRecoveredComposerForSession(sessionID)
+}
+
 func (a *App) approveAIPlanProposal(sess ai.Session, msg ai.Message) {
 	if a.ai.mgr == nil || msg.PlanProposal == nil {
 		return
 	}
-	a.ai.mgr.SetPlanProposalStatus(sess.ID, msg.ID, ai.PlanStatusApproved)
+	if a.isSessionContractReadOnly(sess) {
+		a.refuseReadOnlyModeEscalation()
+		return
+	}
+	ok, err := a.ai.mgr.ApprovePlanProposalAndSwitchModeErr(sess.ID, msg.ID)
+	if err != nil || !ok {
+		a.refreshSessionAfterPlanConflict(sess.WorkspaceRoot, sess.ID)
+		a.ai.sessionsDirty.Store(true)
+		var detail string
+		switch {
+		case errors.Is(err, ai.ErrPlanProposalNotPending):
+			detail = a.tr("该实施规划已被处理或不再处于待批准状态，已刷新最新会话状态。", "This plan proposal is no longer pending; refreshed latest conversation state.")
+		case errors.Is(err, ai.ErrSessionVersionConflict):
+			detail = a.tr("该会话已在其他窗口更新，请确认最新规划后再批准执行。", "This session was updated in another window; review the latest plan before approving.")
+		case errors.Is(err, ai.ErrSessionReplaced):
+			detail = a.tr("该会话已被删除或替换，无法批准此规划。", "This session was deleted or replaced; cannot approve this plan.")
+		case errors.Is(err, ai.ErrSessionPolicyDrift):
+			detail = a.tr("该会话已切换为只读模式，无法批准并进入实施。", "This session is now read-only; cannot approve and implement.")
+		case err != nil:
+			detail = err.Error()
+		default:
+			detail = a.tr("未找到待批准的规划，请刷新后重试。", "Pending plan proposal not found; please refresh and retry.")
+		}
+		a.statusMsg = detail
+		a.notifyToast(a.tr("无法批准规划", "Plan Approval Failed"), detail, "warning")
+		return
+	}
 	if a.ai.planExpanded == nil {
 		a.ai.planExpanded = make(map[string]bool)
 	}
 	a.ai.planExpanded[msg.ID] = false
-	if sess.Mode != ai.ModeAgent {
-		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) {
-			s.Mode = ai.ModeAgent
-		})
-	}
+	a.ai.sessionsDirty.Store(true)
 	rt := a.ai.mgr.GetRuntime(sess.WorkspaceRoot, sess.ID)
 	if rt == nil || rt.Session == nil {
 		return
@@ -197,11 +269,36 @@ func (a *App) dismissAIPlanProposal(sessionID, msgID string) {
 	if a.ai.mgr == nil {
 		return
 	}
-	a.ai.mgr.SetPlanProposalStatus(sessionID, msgID, ai.PlanStatusDismissed)
+	wsRoot := ""
+	if snap, ok := a.ai.mgr.SessionSnapshot(sessionID); ok {
+		wsRoot = snap.WorkspaceRoot
+	}
+	ok, err := a.ai.mgr.SetPlanProposalStatusErr(sessionID, msgID, ai.PlanStatusDismissed)
+	if err != nil || !ok {
+		a.refreshSessionAfterPlanConflict(wsRoot, sessionID)
+		a.ai.sessionsDirty.Store(true)
+		var detail string
+		switch {
+		case errors.Is(err, ai.ErrPlanProposalNotPending):
+			detail = a.tr("该实施规划已被处理，已刷新最新会话状态。", "This plan proposal was already handled; refreshed latest conversation state.")
+		case errors.Is(err, ai.ErrSessionVersionConflict):
+			detail = a.tr("该会话已在其他窗口更新，请确认最新规划后再操作。", "This session was updated in another window; review the latest plan before dismissing.")
+		case errors.Is(err, ai.ErrSessionReplaced):
+			detail = a.tr("该会话已被删除或替换，无法忽略此规划。", "This session was deleted or replaced; cannot dismiss this plan.")
+		case err != nil:
+			detail = err.Error()
+		default:
+			detail = a.tr("未找到待处理的规划，已刷新会话状态。", "Pending plan proposal not found; refreshed conversation state.")
+		}
+		a.statusMsg = detail
+		a.notifyToast(a.tr("无法更新规划状态", "Plan Update Failed"), detail, "warning")
+		return
+	}
 	if a.ai.planExpanded == nil {
 		a.ai.planExpanded = make(map[string]bool)
 	}
 	a.ai.planExpanded[msgID] = false
+	a.ai.sessionsDirty.Store(true)
 }
 
 // planCardBodyMarkdown trims a leading Markdown heading from content when it

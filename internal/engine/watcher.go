@@ -636,11 +636,10 @@ func (e *Engine) diffWorkspaceSnapshots(
 }
 
 // hotReloadCleanBuffer reloads an open Document from disk ONLY when the user has no
-// unsaved in-memory edits (never clobbering dirty user buffers!).
+// unsaved in-memory edits (never clobbering dirty user buffers!) AND the document's
+// physical DocumentOrigin still belongs to the same workspace root.
 func (e *Engine) hotReloadCleanBuffer(absPath string) string {
-	e.mu.RLock()
-	doc, ok := e.docs[absPath]
-	e.mu.RUnlock()
+	doc, ok := e.verifyCachedDocForPath(absPath)
 	if !ok || doc == nil {
 		return ""
 	}
@@ -649,6 +648,9 @@ func (e *Engine) hotReloadCleanBuffer(absPath string) string {
 		return ""
 	}
 	defer release()
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return ""
+	}
 	if doc.Meta().BinaryFile || doc.Buffer.Modified() {
 		return ""
 	}
@@ -657,8 +659,11 @@ func (e *Engine) hotReloadCleanBuffer(absPath string) string {
 	if err != nil || IsBinaryBytes(data) {
 		return ""
 	}
-	// Re-check buffer cleanliness/version after disk read so concurrent user edits
-	// typed during I/O are never silently clobbered.
+	// Re-verify DocumentOrigin and buffer cleanliness after disk read so
+	// root replacement or concurrent edits during I/O never clobber buffers.
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return ""
+	}
 	if doc.Buffer.Modified() || doc.Buffer.Version() != verBefore {
 		return ""
 	}

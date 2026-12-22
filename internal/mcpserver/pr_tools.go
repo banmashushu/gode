@@ -81,6 +81,7 @@ func addAlwaysConfirmPRTool[In any](
 	validate func(args In) error,
 	fn func(ctx context.Context, args In) (*mcp.CallToolResult, error),
 ) {
+	ensureToolDeferredMeta(tool)
 	source, _ := serviceCallPolicy(svc)
 	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
 		start := time.Now()

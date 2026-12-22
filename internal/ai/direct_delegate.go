@@ -84,6 +84,11 @@ func (b *OpenAICompatBackend) delegateTasks(ctx context.Context, parent TurnRequ
 		if ctx.Err() != nil {
 			break
 		}
+		if parent.guard != nil {
+			if err := parent.guard.CheckRead(); err != nil {
+				break
+			}
+		}
 		// Some compatible servers reuse tool call IDs across completions.
 		id := fmt.Sprintf("%s-%d", tc.ID, offset+i+1)
 		publish(Event{Kind: EventSubagentUpdate, Subagent: &SubagentRun{
@@ -105,9 +110,23 @@ func (b *OpenAICompatBackend) delegateTasks(ctx context.Context, parent TurnRequ
 func (b *OpenAICompatBackend) runDirectDelegate(ctx context.Context, parent TurnRequest, apiKey, model, id, prompt string, worker bool, emit func(Event)) string {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
+	if parent.guard != nil {
+		if err := parent.guard.CheckRoute(worker); err != nil {
+			emit(Event{Kind: EventSubagentUpdate, Subagent: &SubagentRun{ID: id, Status: "cancelled", Result: "Subagent cancelled."}})
+			return "Subagent cancelled."
+		}
+	}
+	// Subagent inherits parent's frozen TurnGuard & VisibleAtAdmission upper
+	// bound (can only narrow, never expand) with independent attempt checks and
+	// MUST NOT reuse parent's DispatchBatch.
+	childRoots := slices.Clone(parent.WorkspaceRoots)
+	if parent.guard != nil && parent.guard.route.Scope.Captured {
+		childRoots = parent.guard.route.Scope.VisibleWorkspaceRoots()
+	}
 	child := TurnRequest{
 		Prompt: prompt, Model: model, Effort: parent.Effort, ServiceTier: parent.ServiceTier,
-		WorkspaceRoots: parent.WorkspaceRoots, PrimaryRoot: parent.PrimaryRoot, ScopeRoot: parent.ScopeRoot,
+		WorkspaceRoots: childRoots, PrimaryRoot: parent.PrimaryRoot, ScopeRoot: parent.ScopeRoot,
+		guard: parent.guard,
 	}
 	if worker {
 		child.Mode, child.Approval = ModeAgent, parent.Approval
@@ -137,8 +156,19 @@ func (b *OpenAICompatBackend) runDirectDelegate(ctx context.Context, parent Turn
 	})
 	status := "done"
 	answer = strings.TrimSpace(answer)
+	if parent.guard != nil && err == nil {
+		var gErr error
+		if worker {
+			gErr = parent.guard.CheckRoute(true)
+		} else {
+			gErr = parent.guard.CheckTransport()
+		}
+		if gErr != nil {
+			err = gErr
+		}
+	}
 	switch {
-	case ctx.Err() == context.Canceled:
+	case ctx.Err() == context.Canceled || errors.Is(err, ErrSessionPolicyDrift) || errors.Is(err, ErrSessionReplaced) || errors.Is(err, ErrManagerClosed):
 		status, answer = "cancelled", "Subagent cancelled."
 	case ctx.Err() == context.DeadlineExceeded:
 		status, answer = "failed", "Subagent timed out."

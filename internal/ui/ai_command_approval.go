@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -13,13 +14,14 @@ import (
 )
 
 type commandApprovalUI struct {
-	dialog     *commandGrantDialog
-	checkingID string
-	expanded   string
-	selected   string
-	dismissed  map[string]string // session ID → most recently dismissed failure
-	addDir     string
-	announced  string
+	dialog            *commandGrantDialog
+	checkingID        string
+	expanded          string
+	selected          string
+	dismissed         map[string]string // session ID → most recently dismissed failure
+	addDir            string
+	announced         string
+	announcedQuestion string
 }
 
 type commandFailure struct {
@@ -30,11 +32,19 @@ type commandFailure struct {
 // Clicking a notification or the status bar navigates to the originating
 // conversation. It must never resolve a permission or reuse a stale ID.
 func (a *App) showCommandApproval(r *ai.PendingApproval) {
-	if r == nil || r.Command == nil {
+	if r == nil || a.ai.mgr == nil {
 		return
 	}
 	if current := a.ai.mgr.PendingApproval(r.SessionID); current == nil || current.ID != r.ID {
 		return
+	}
+	if a.ai.mgr.IsRunningTask(r.SessionID) {
+		for _, run := range a.ai.schedules.running {
+			if run.SessionID == r.SessionID {
+				a.openPendingSchedule(run)
+				return
+			}
+		}
 	}
 	a.gitLogMax = false
 	a.ai.show = true
@@ -42,36 +52,96 @@ func (a *App) showCommandApproval(r *ai.PendingApproval) {
 	a.selectAIConversation(r.SessionID)
 }
 
+func (a *App) showPendingQuestion(q *ai.PendingQuestion) {
+	if q == nil || a.ai.mgr == nil {
+		return
+	}
+	if current := a.ai.mgr.PendingQuestion(q.SessionID); current == nil || current.ID != q.ID {
+		return
+	}
+	if a.ai.mgr.IsRunningTask(q.SessionID) {
+		for _, run := range a.ai.schedules.running {
+			if run.SessionID == q.SessionID {
+				a.openPendingSchedule(run)
+				return
+			}
+		}
+	}
+	a.gitLogMax = false
+	a.ai.show = true
+	a.ai.popover = ""
+	a.selectAIConversation(q.SessionID)
+}
+
 func (a *App) notifyCommandApproval() {
 	mgr := a.ai.mgr
-	r := mgr.AnyPendingApproval()
-	if r == nil || r.Command == nil || r.ID == a.ai.commands.announced {
+	if mgr == nil {
 		return
 	}
-	a.ai.commands.announced = r.ID
-	if a.ai.show && !a.gitLogMax && a.ai.activeID == r.SessionID && a.ai.popover == "" {
-		return
-	}
-	detail := r.Provider + " · " + r.ToolName
-	if r.Command.OutsideWorkspace {
-		detail += " · " + a.tr("工作区外", "Outside workspace")
-	} else if r.Command.Project != "" {
-		detail += " · " + r.Command.Project
-	}
-	a.pendingToasts = append(a.pendingToasts, ui.Toast{
-		Title: a.tr("命令等待审批", "Command awaiting approval"), Description: detail, Type: "warning", Action: a.tr("查看请求", "Review request"),
-		OnAction: func() {
-			if a.ai.mgr == mgr {
-				a.showCommandApproval(r)
+	if r := mgr.AnyPendingApproval(); r != nil && r.ID != a.ai.commands.announced {
+		a.ai.commands.announced = r.ID
+		if !(a.ai.show && !a.gitLogMax && a.ai.activeID == r.SessionID && a.ai.popover == "") {
+			title := a.tr("操作等待审批", "Action awaiting approval")
+			detail := strings.TrimSpace(r.ToolName)
+			if r.Provider != "" {
+				if detail != "" {
+					detail = r.Provider + " · " + detail
+				} else {
+					detail = r.Provider
+				}
 			}
-		},
-	})
+			if r.Command != nil {
+				title = a.tr("命令等待审批", "Command awaiting approval")
+				if r.Command.OutsideWorkspace {
+					detail += " · " + a.tr("工作区外", "Outside workspace")
+				} else if r.Command.Project != "" {
+					detail += " · " + r.Command.Project
+				}
+			} else if target := strings.TrimSpace(r.Target); target != "" {
+				if detail != "" {
+					detail += " · " + target
+				} else {
+					detail = target
+				}
+			}
+			reqCopy := r
+			a.pendingToasts = append(a.pendingToasts, ui.Toast{
+				Title: title, Description: detail, Type: "warning", Action: a.tr("查看请求", "Review request"),
+				OnAction: func() {
+					if a.ai.mgr == mgr {
+						a.showCommandApproval(reqCopy)
+					}
+				},
+			})
+		}
+	}
+	if q := mgr.AnyPendingQuestion(); q != nil && q.ID != a.ai.commands.announcedQuestion {
+		a.ai.commands.announcedQuestion = q.ID
+		if !(a.ai.show && !a.gitLogMax && a.ai.activeID == q.SessionID && a.ai.popover == "") {
+			detail := strings.TrimSpace(q.Header)
+			if detail == "" {
+				detail = strings.TrimSpace(q.Question)
+			}
+			if runes := []rune(detail); len(runes) > 64 {
+				detail = string(runes[:64]) + "…"
+			}
+			qCopy := q
+			a.pendingToasts = append(a.pendingToasts, ui.Toast{
+				Title: a.tr("AI 等待你的回答", "Agent waiting for input"), Description: detail, Type: "warning", Action: a.tr("查看问题", "Answer"),
+				OnAction: func() {
+					if a.ai.mgr == mgr {
+						a.showPendingQuestion(qCopy)
+					}
+				},
+			})
+		}
+	}
 }
 
 // Only show recovery for the latest unanswered failure. An old error in an
 // imported transcript or a subsequently successful command is never actionable.
 func (a *App) latestCommandFailure(s ai.Session) *commandFailure {
-	if len(s.Messages) == 0 || s.Mode == ai.ModeAsk || s.Mode == ai.ModePlan || s.Approval == ai.ApprovalReadOnly {
+	if len(s.Messages) == 0 || s.ForceReadOnly || s.Mode == ai.ModeAsk || s.Mode == ai.ModePlan || s.Approval == ai.ApprovalReadOnly {
 		return nil
 	}
 	m := s.Messages[len(s.Messages)-1]
@@ -221,14 +291,25 @@ func (a *App) aiCommandRequest(c *ui.Context, p theme.Palette, r *ai.PendingAppr
 				c.WriteClipboard(cmd.Text)
 			}
 			ui.Box(c).Grow(1)
+			snoozeLbl := a.tr("稍后", "Snooze")
+			if r.Snoozed {
+				snoozeLbl = a.tr("已稍后", "Snoozed")
+			}
+			if wincPillBtn(c, p, "cmd-snooze-"+r.ID, snoozeLbl, false) {
+				a.ai.mgr.SnoozeApproval(r.SessionID, r.ID, time.Now().Add(15*time.Minute))
+				a.publishWindowAttentionToHub()
+				a.statusMsg = a.tr("已暂停该审批提醒 15 分钟（任务仍处于等待状态）", "Snoozed approval alerts for 15m (task remains blocked)")
+			}
 			if wincPillBtn(c, p, "cmd-deny-"+r.ID, a.tr("拒绝", "Deny"), false) {
 				a.ai.mgr.ResolveApprovalRequest(r, ai.DecisionDeny)
+				a.publishWindowAttentionToHub()
 			}
 			if !paused && !checking && r.Grant != nil && wincPillBtn(c, p, "cmd-remember-"+r.ID, a.tr("本会话允许…", "Allow for session…"), false) {
 				a.ai.commands.dialog = &commandGrantDialog{session: r.SessionID, request: r.ID}
 			}
 			if !paused && !checking && cmd.Complete() && wincPillBtn(c, p, "cmd-allow-"+r.ID, a.tr("仅允许本次", "Allow once"), true) {
 				a.allowChatCommand(r, ai.DecisionAllowOnce, false)
+				a.publishWindowAttentionToHub()
 			}
 		})
 	})

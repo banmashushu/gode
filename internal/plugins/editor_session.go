@@ -41,6 +41,7 @@ type EditorSession struct {
 	web                    *WebResources
 	caps                   []string
 	renderCaps             []string
+	availableRenderers     []string
 	owner                  *catalogPlugin
 	cmd                    *exec.Cmd
 	id                     string
@@ -76,7 +77,7 @@ func (m *Manager) EditorAccess(ref ExtensionRef, name string, readOnly bool) (mo
 	if p == nil || !p.trusted || !m.current(p) {
 		return "", "", fmt.Errorf("editor %q is disabled or not approved", ref.QualifiedID())
 	}
-	choice, err := r.selectProvider(ref, readOnly, m.hostCapabilities)
+	choice, err := r.selectProviderWithPreference(ref, readOnly, m.hostCapabilities, m.rendererPreferenceFor(ref))
 	if err != nil {
 		return "", "", err
 	}
@@ -147,19 +148,21 @@ func (m *Manager) openBound(ctx context.Context, r *ExtensionRegistry, ref Exten
 			release()
 		}
 	}()
+	pref := m.rendererPreferenceFor(ref)
 	inst := p.instance
 	inst.mu.Lock()
 	cmd := inst.cmd
 	// Recheck the negotiated capabilities under the same lock as cmd. A
 	// restart between activation and binding cannot inherit a previous grant.
 	caps := inst.providerCapabilitiesLocked(ref)
-	choice, err := r.selectProvider(ref, readOnly, caps)
+	_, compat, compatErr := r.compatibleRenderers(ref, readOnly, caps)
+	choice, err := r.selectProviderWithPreference(ref, readOnly, caps, pref)
 	active := cmd != nil && inst.activeLocked(cmd) && inst.state == StateRunning
 	inst.mu.Unlock()
-	if err != nil || !active || choice.Mode != mode {
+	if err != nil || compatErr != nil || !active || choice.Mode != mode {
 		return nil, errInstanceRetired
 	}
-	s := &EditorSession{manager: m, owner: p, cmd: cmd, id: randomHex(16), readOnly: readOnly, views: map[string]gp.ViewResult{}, panel: mode == "panel", ref: ref, caps: caps}
+	s := &EditorSession{manager: m, owner: p, cmd: cmd, id: randomHex(16), readOnly: readOnly, views: map[string]gp.ViewResult{}, panel: mode == "panel", ref: ref, caps: caps, availableRenderers: rendererKinds(compat)}
 	if source != nil {
 		s.documentID = source.DocumentID
 		s.sourceKind, s.sourceName = source.Kind, source.Name
@@ -345,6 +348,15 @@ func (s *EditorSession) Renderer() string {
 		return "webview"
 	}
 	return "native"
+}
+
+// AvailableRenderers returns all compatible renderer kinds ("native", "webview")
+// negotiated for this session's provider in manifest order.
+func (s *EditorSession) AvailableRenderers() []string {
+	if s == nil {
+		return nil
+	}
+	return slices.Clone(s.availableRenderers)
 }
 func (s *EditorSession) WebResources() *WebResources {
 	if s.web == nil || !s.Alive() {

@@ -2,13 +2,19 @@ package ai
 
 import (
 	"context"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"gode/internal/config"
 	"gode/internal/engine"
+	"gode/internal/git"
 	"gode/internal/gotools"
 	"gode/internal/lsp"
 )
@@ -250,5 +256,334 @@ func TestScheduledOpaqueCodeActionRequiresApproval(t *testing.T) {
 		if err := <-done; err == nil {
 			t.Fatal("denied opaque command executed")
 		}
+	}
+}
+
+func TestR10RawWorktreeGitCanonicalPathAndSamePath(t *testing.T) {
+	if got := git.CanonicalPath(""); got != "" {
+		t.Fatalf("CanonicalPath(\"\") = %q, want empty", got)
+	}
+	if got := git.CanonicalPath("   "); got != "" {
+		t.Fatalf("CanonicalPath(\"   \") = %q, want empty", got)
+	}
+	if git.SamePath("  ", "  ") {
+		t.Fatal("SamePath on non-existent whitespace-only paths must be false")
+	}
+
+	tmp := t.TempDir()
+	sep := string(filepath.Separator)
+
+	// 1. Trailing-space directory ("host " vs "host") must never be trimmed.
+	if runtime.GOOS != "windows" {
+		hostDir := filepath.Join(tmp, "host")
+		hostSpaceDir := filepath.Join(tmp, "host ")
+		if err := os.MkdirAll(hostDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(hostSpaceDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		infoHost, err := os.Stat(hostDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		infoSpace, err := os.Stat(hostSpaceDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if os.SameFile(infoHost, infoSpace) {
+			t.Skip("filesystem does not distinguish trailing-space directory names")
+		}
+
+		cHost := git.CanonicalPath(hostDir)
+		cSpace := git.CanonicalPath(hostSpaceDir)
+		if cHost == cSpace {
+			t.Fatalf("git.CanonicalPath collapsed trailing space: host=%q hostSpace=%q", cHost, cSpace)
+		}
+		if !strings.HasSuffix(cSpace, sep+"host ") {
+			t.Fatalf("git.CanonicalPath(%q) = %q, expected trailing space preserved", hostSpaceDir, cSpace)
+		}
+		if git.SamePath(hostDir, hostSpaceDir) {
+			t.Fatalf("git.SamePath(%q, %q) = true, want false", hostDir, hostSpaceDir)
+		}
+		if !git.SamePath(hostSpaceDir, hostSpaceDir) {
+			t.Fatalf("git.SamePath(%q, %q) = false, want true", hostSpaceDir, hostSpaceDir)
+		}
+
+		// Non-existent child under "host " must remain local to "host " and distinct from "host".
+		futureSpace := filepath.Join(hostSpaceDir, "nested", "value.txt")
+		futureHost := filepath.Join(hostDir, "nested", "value.txt")
+		cFutureSpace := git.CanonicalPath(futureSpace)
+		cFutureHost := git.CanonicalPath(futureHost)
+		if cFutureSpace == cFutureHost {
+			t.Fatalf("non-existent children collapsed across trailing space: %q vs %q", cFutureSpace, cFutureHost)
+		}
+		if git.SamePath(futureSpace, futureHost) {
+			t.Fatalf("git.SamePath(%q, %q) = true, want false", futureSpace, futureHost)
+		}
+		rel, err := filepath.Rel(cSpace, cFutureSpace)
+		if err != nil || !filepath.IsLocal(rel) {
+			t.Fatalf("filepath.Rel(%q, %q) = %q, %v (want local)", cSpace, cFutureSpace, rel, err)
+		}
+	}
+
+	// 2. "<symlink>/.." traversal ("alias/../host") must resolve alias before "..".
+	baseDir := filepath.Join(tmp, "base")
+	baseHost := filepath.Join(baseDir, "host")
+	otherDir := filepath.Join(tmp, "other")
+	otherSub := filepath.Join(otherDir, "sub")
+	otherHost := filepath.Join(otherDir, "host")
+	for _, d := range []string{baseHost, otherSub, otherHost} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliasLink := filepath.Join(baseDir, "alias")
+	if err := os.Symlink(otherSub, aliasLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	rawAliasHost := baseDir + sep + "alias" + sep + ".." + sep + "host"
+	cAliasHost := git.CanonicalPath(rawAliasHost)
+	cOtherHost := git.CanonicalPath(otherHost)
+	cBaseHost := git.CanonicalPath(baseHost)
+	if cAliasHost != cOtherHost {
+		t.Fatalf("git.CanonicalPath(%q) = %q, want %q (not %q)", rawAliasHost, cAliasHost, cOtherHost, cBaseHost)
+	}
+	if !git.SamePath(rawAliasHost, otherHost) {
+		t.Fatalf("git.SamePath(%q, %q) = false, want true", rawAliasHost, otherHost)
+	}
+	if git.SamePath(rawAliasHost, baseHost) {
+		t.Fatalf("git.SamePath(%q, %q) = true, want false", rawAliasHost, baseHost)
+	}
+
+	// Non-existent nested leaf under "<symlink>/.." must still resolve symlink before "..".
+	rawAliasFuture := rawAliasHost + sep + "future" + sep + "value.txt"
+	otherFuture := filepath.Join(otherHost, "future", "value.txt")
+	baseFuture := filepath.Join(baseHost, "future", "value.txt")
+	if got, want := git.CanonicalPath(rawAliasFuture), git.CanonicalPath(otherFuture); got != want {
+		t.Fatalf("git.CanonicalPath(%q) = %q, want %q", rawAliasFuture, got, want)
+	}
+	if !git.SamePath(rawAliasFuture, otherFuture) {
+		t.Fatalf("git.SamePath(%q, %q) = false, want true", rawAliasFuture, otherFuture)
+	}
+	if git.SamePath(rawAliasFuture, baseFuture) {
+		t.Fatalf("git.SamePath(%q, %q) = true, want false", rawAliasFuture, baseFuture)
+	}
+
+	// Relative "alias/../host" from baseDir must resolve identically.
+	t.Chdir(baseDir)
+	relAliasHost := "alias" + sep + ".." + sep + "host"
+	if got := git.CanonicalPath(relAliasHost); got != cOtherHost {
+		t.Fatalf("relative git.CanonicalPath(%q) = %q, want %q", relAliasHost, got, cOtherHost)
+	}
+	if !git.SamePath(relAliasHost, otherHost) || git.SamePath(relAliasHost, baseHost) {
+		t.Fatalf("relative git.SamePath(%q) mismatch: vs other=%v vs base=%v",
+			relAliasHost, git.SamePath(relAliasHost, otherHost), git.SamePath(relAliasHost, baseHost))
+	}
+
+	// ENOTDIR / ErrNotExist inequality must be preserved by git.SamePath.
+	plainFile := filepath.Join(baseDir, "plain.txt")
+	if err := os.WriteFile(plainFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if git.SamePath(plainFile+sep+"..", baseDir) {
+		t.Fatalf("git.SamePath(%q, %q) = true, want false (ENOTDIR)", plainFile+sep+"..", baseDir)
+	}
+	if git.SamePath(filepath.Join(baseDir, "does-not-exist")+sep+"..", baseDir) {
+		t.Fatalf("git.SamePath on missing/.. = true, want false (ErrNotExist)")
+	}
+}
+
+func TestR10RawWorktreeServiceTrailingSpaceAndAutoEdit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not support trailing-space directory names")
+	}
+
+	tmp := t.TempDir()
+	hostDir := filepath.Join(tmp, "host")
+	wtDir := filepath.Join(tmp, "host ")
+	if err := os.MkdirAll(hostDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = gitCleanEnv()
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %q failed: %v\n%s", args, dir, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit(hostDir, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(hostDir, "value.txt"), []byte("old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(hostDir, "add", "value.txt")
+	runGit(hostDir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init")
+	runGit(hostDir, "worktree", "add", "-b", "wt-space", wtDir, "HEAD")
+
+	hostInfo, err := os.Stat(hostDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtInfo, err := os.Stat(wtDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(hostInfo, wtInfo) {
+		t.Skip("filesystem does not distinguish trailing-space directory names")
+	}
+
+	resolvedGitDir, err := VerifyWorktreeIdentity(wtDir, hostDir, "")
+	if err != nil {
+		t.Fatalf("VerifyWorktreeIdentity(%q): %v", wtDir, err)
+	}
+	instanceID := "inst-r10-space-001"
+	if err := writeWorktreeInstanceMarker(resolvedGitDir, instanceID); err != nil {
+		t.Fatalf("writeWorktreeInstanceMarker: %v", err)
+	}
+
+	hostEng, err := engine.New(hostDir, "headless")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostEng.ConfigureLSPs(nil)
+	t.Cleanup(func() { _ = hostEng.Close() })
+	hostEng.SetMCPPolicy("Auto", false)
+
+	wtEng, err := engine.New(wtDir, "headless")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtEng.ConfigureLSPs(nil)
+	t.Cleanup(func() { _ = wtEng.Close() })
+
+	var approvalPrompts atomic.Int32
+	broker := NewApprovalBroker(func() {
+		approvalPrompts.Add(1)
+	})
+
+	req := TurnRequest{
+		SessionID:          "r10-trailing-space",
+		PrimaryRoot:        wtEng.RootDir(),
+		WorkspaceRoots:     wtEng.WorkspaceRoots(),
+		Mode:               ModeAgent,
+		Approval:           ApprovalAuto,
+		schedulePermission: ScheduleAutomatic,
+		Prompt:             "update value.txt",
+	}
+	svc := newWorktreeService(wtEng, broker, req, hostEng)
+	defer svc.stop()
+	svc.interactiveAuto = true
+	svc.bindWorktreeIdentityFull(wtDir, hostDir, resolvedGitDir, instanceID, "wt-space", false)
+
+	if !strings.HasSuffix(svc.boundWorktreeDir, "host ") {
+		t.Fatalf("boundWorktreeDir stripped trailing space: %q", svc.boundWorktreeDir)
+	}
+	if err := svc.verifyWorktreeBinding(); err != nil {
+		t.Fatalf("verifyWorktreeBinding on %q failed: %v", wtDir, err)
+	}
+	if !svc.targetsInScope([]string{"value.txt"}) {
+		t.Fatalf("targetsInScope([\"value.txt\"]) = false for %q, want true", wtDir)
+	}
+	if !svc.targetsInScope([]string{filepath.Join(wtDir, "value.txt")}) {
+		t.Fatalf("targetsInScope([abs value.txt]) = false for %q, want true", wtDir)
+	}
+	if !svc.targetsInScope([]string{wtDir}) {
+		t.Fatalf("targetsInScope([wtDir]) = false for %q, want true", wtDir)
+	}
+	if svc.targetsInScope([]string{filepath.Join(hostDir, "value.txt")}) {
+		t.Fatalf("targetsInScope([host/value.txt]) = true, want false (outside worktree)")
+	}
+
+	var calls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			return sseResponse(`{"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","id":"call_edit_space","function":{"name":"editor_edit","arguments":"{\"path\":\"value.txt\",\"old_text\":\"old\",\"new_text\":\"edit\",\"save\":false}"}}]},"finish_reason":"tool_calls"}]}`), nil
+		}
+		return sseResponse(`{"choices":[{"delta":{"content":"Updated value.txt in worktree."},"finish_reason":"stop"}]}`), nil
+	})}
+	baseBackend := &OpenAICompatBackend{
+		Preset:     config.AIProviderPreset{ID: "r10-space", BaseURL: "http://example.invalid", Model: "test"},
+		Service:    hostEng,
+		Broker:     broker,
+		HTTPClient: client,
+	}
+	scopedBackend := baseBackend.withScheduledTools(svc)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := scopedBackend.RunTurn(ctx, req, func(Event) {}); err != nil {
+		t.Fatalf("OpenAICompatBackend.RunTurn on trailing-space worktree failed: %v", err)
+	}
+	if approvalPrompts.Load() != 0 || broker.Pending(req.SessionID) != nil {
+		t.Fatalf("unexpected approval prompt under ApprovalAuto: prompts=%d pending=%+v",
+			approvalPrompts.Load(), broker.Pending(req.SessionID))
+	}
+
+	wtBytes, err := os.ReadFile(filepath.Join(wtDir, "value.txt"))
+	if err != nil || string(wtBytes) != "edit\n" {
+		t.Fatalf("worktree value.txt = %q (err=%v), want %q", wtBytes, err, "edit\n")
+	}
+	hostBytes, err := os.ReadFile(filepath.Join(hostDir, "value.txt"))
+	if err != nil || string(hostBytes) != "old\n" {
+		t.Fatalf("main repo value.txt was modified: %q (err=%v), want %q", hostBytes, err, "old\n")
+	}
+
+	// Also verify "<symlink>/.." worktree binding & scope resolution.
+	otherDir := filepath.Join(tmp, "other")
+	otherSub := filepath.Join(otherDir, "sub")
+	otherWT := filepath.Join(otherDir, "host")
+	if err := os.MkdirAll(otherSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(hostDir, "worktree", "add", "-b", "wt-alias", otherWT, "HEAD")
+	aliasLink := filepath.Join(tmp, "alias")
+	if err := os.Symlink(otherSub, aliasLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	sep := string(filepath.Separator)
+	rawAliasWT := tmp + sep + "alias" + sep + ".." + sep + "host"
+	aliasGitDir, err := VerifyWorktreeIdentity(rawAliasWT, hostDir, "")
+	if err != nil {
+		t.Fatalf("VerifyWorktreeIdentity(%q): %v", rawAliasWT, err)
+	}
+	aliasInst := "inst-r10-alias-002"
+	if err := writeWorktreeInstanceMarker(aliasGitDir, aliasInst); err != nil {
+		t.Fatalf("writeWorktreeInstanceMarker alias: %v", err)
+	}
+	aliasEng, err := engine.New(otherWT, "headless")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasEng.ConfigureLSPs(nil)
+	t.Cleanup(func() { _ = aliasEng.Close() })
+	aliasSvc := newWorktreeService(aliasEng, broker, TurnRequest{
+		SessionID:          "r10-alias",
+		PrimaryRoot:        aliasEng.RootDir(),
+		WorkspaceRoots:     aliasEng.WorkspaceRoots(),
+		Mode:               ModeAgent,
+		Approval:           ApprovalAuto,
+		schedulePermission: ScheduleAutomatic,
+	}, hostEng)
+	defer aliasSvc.stop()
+	aliasSvc.interactiveAuto = true
+	aliasSvc.bindWorktreeIdentityFull(rawAliasWT, hostDir, aliasGitDir, aliasInst, "wt-alias", false)
+	if err := aliasSvc.verifyWorktreeBinding(); err != nil {
+		t.Fatalf("verifyWorktreeBinding on %q failed: %v", rawAliasWT, err)
+	}
+	if !aliasSvc.targetsInScope([]string{"value.txt"}) {
+		t.Fatalf("aliasSvc.targetsInScope([\"value.txt\"]) = false, want true")
+	}
+	if !aliasSvc.targetsInScope([]string{rawAliasWT + sep + "value.txt"}) {
+		t.Fatalf("aliasSvc.targetsInScope([%q]) = false, want true", rawAliasWT+sep+"value.txt")
+	}
+	if aliasSvc.targetsInScope([]string{filepath.Join(hostDir, "value.txt")}) {
+		t.Fatalf("aliasSvc.targetsInScope([host/value.txt]) = true, want false")
 	}
 }

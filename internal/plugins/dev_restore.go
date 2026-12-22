@@ -47,7 +47,7 @@ func (tx *DevelopmentChange) Restore(ctx context.Context, old *EditorSession, so
 	}
 	ref := old.ref
 	ref.Generation = tx.candidate.generation
-	selection, err := tx.registry.selectProvider(ref, old.readOnly, tx.candidate.instance.providerCapabilities(ref))
+	selection, err := tx.registry.selectProviderWithPreference(ref, old.readOnly, tx.candidate.instance.providerCapabilities(ref), tx.manager.rendererPreferenceFor(ref))
 	if err != nil || selection.Renderer.Kind != old.Renderer() || old.readOnly != (selection.Mode == "read") || old.panel != (selection.Mode == "panel") {
 		return nil, ErrDevelopmentCompatibility
 	}

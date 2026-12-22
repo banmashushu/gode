@@ -175,6 +175,8 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 			a.pluginDocTabView(c, p, pt)
 		} else if prt := a.activePRTab(); prt != nil {
 			a.prTabView(c, p, prt)
+		} else if rt := a.activeAgentReviewTab(); rt != nil {
+			a.agentReviewTabView(c, p, rt)
 		} else if tab == nil {
 			a.welcomeEmptyView(c, p)
 		} else if a.page == 0 {

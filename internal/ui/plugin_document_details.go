@@ -35,6 +35,9 @@ func (a *App) pluginDetailsHeader(c *ui.Context, p theme.Palette, pt *pluginDocT
 				theme.DrawIcon(c, theme.IconChevR, 11, p.TextDim)
 				ui.Text(c, doc.TabTitle).FontSize(11.5).TextColor(p.TextMuted).MinWidth(0).SingleLine().Ellipsis("…")
 			}
+			if pt.Loading {
+				wincSpinner(c, 11, p.TextMuted)
+			}
 			ui.Box(c).Grow(1)
 			a.pluginQuickAction(c, p, "doc:"+pt.Key, pt.PluginID, doc.URI, "", doc.Title, d.QuickAction)
 			if wincIconBtn(c, p, "pdoc-toggle", theme.IconDockR, 24, pt.TOCOpen, false, a.tr("目录和详情", "Outline and Details")) {
@@ -64,7 +67,8 @@ func (a *App) pluginDetailsHeader(c *ui.Context, p theme.Palette, pt *pluginDocT
 				ui.Box(c).Grow(1)
 			}
 			for _, act := range doc.Actions {
-				if wincPillBtn(c, p, "pdoc-act-"+act.ID, act.Label, act.Primary) {
+				busy := a.isPluginActionPending(pt.PluginID, doc.URI, act.ID) || (pt.Loading && act.ID == "refresh")
+				if wincPillBtnBusy(c, p, "pdoc-act-"+act.ID, act.Label, act.Primary, busy) {
 					a.executePluginAction(pt.PluginID, godeplugin.ActionExecuteParams{ActionID: act.ID, DocumentURI: doc.URI, Payload: act.Payload})
 				}
 			}
@@ -89,7 +93,7 @@ func (a *App) pluginDocDetails(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 				})
 			}
 		}
-		if action := a.pluginTimeDetails(c, p, doc); action != nil {
+		if action := a.pluginTimeDetailsPending(c, p, doc, pt.PluginID); action != nil {
 			a.executePluginAction(pt.PluginID, godeplugin.ActionExecuteParams{ActionID: action.ID, DocumentURI: doc.URI, Payload: action.Payload})
 		}
 		if len(d.Related) > 0 {
@@ -116,6 +120,10 @@ func (a *App) pluginDocDetails(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 // The plugin owns the action (including label, payload and confirmation).
 // Bind only to an action already exposed by this document's toolbar.
 func (a *App) pluginTimeDetails(c *ui.Context, p theme.Palette, doc *godeplugin.DocumentView) *godeplugin.ActionButton {
+	return a.pluginTimeDetailsPending(c, p, doc, "")
+}
+
+func (a *App) pluginTimeDetailsPending(c *ui.Context, p theme.Palette, doc *godeplugin.DocumentView, pluginID string) *godeplugin.ActionButton {
 	d := doc.Details
 	var action *godeplugin.ActionButton
 	if d.ProgressActionID != "" {
@@ -130,12 +138,20 @@ func (a *App) pluginTimeDetails(c *ui.Context, p theme.Palette, doc *godeplugin.
 		return nil
 	}
 
+	busy := action != nil && pluginID != "" && a.isPluginActionPending(pluginID, doc.URI, action.ID)
 	var area ui.Element
 	if action != nil {
 		area = ui.ButtonBase(c.Key("pdoc-progress")).Label(a.tr("工时", "Time") + " · " + action.Label).
-			Tooltip(action.Label).Cursor(ui.CursorPointer).Radius(theme.RadiusRow)
-		if area.Hovered() {
-			area.Background(p.Hover)
+			Tooltip(action.Label).Radius(theme.RadiusRow)
+		if busy {
+			area.Cursor(ui.CursorDefault).Opacity(0.84)
+		} else {
+			area.Cursor(ui.CursorPointer)
+			if area.Pressed() {
+				area.Background(p.Selected)
+			} else if area.Hovered() {
+				area.Background(p.Hover)
+			}
 		}
 	} else {
 		area = ui.Box(c)
@@ -151,7 +167,11 @@ func (a *App) pluginTimeDetails(c *ui.Context, p theme.Palette, doc *godeplugin.
 				ui.Box(c).Grow(1)
 				if action != nil {
 					ui.Row(c).Height(22).MaxWidthPercent(52).MinWidth(0).Padding(0, 6).Gap(3).Radius(5).AlignItems(ui.Center).Background(p.Accent.Alpha(0.12)).Children(func() {
-						theme.DrawIcon(c, theme.IconPlus, 12, p.Accent)
+						if busy {
+							wincSpinner(c, 11, p.Accent)
+						} else {
+							theme.DrawIcon(c, theme.IconPlus, 12, p.Accent)
+						}
 						ui.Text(c, action.Label).FontSize(11.5).TextColor(p.Accent).SingleLine().Ellipsis("…").MinWidth(0)
 					})
 				}
@@ -172,7 +192,7 @@ func (a *App) pluginTimeDetails(c *ui.Context, p theme.Palette, doc *godeplugin.
 			})
 		})
 	})
-	if action != nil && area.Clicked() {
+	if action != nil && !busy && area.Clicked() {
 		return action
 	}
 	return nil

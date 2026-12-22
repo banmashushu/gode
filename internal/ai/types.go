@@ -2,6 +2,8 @@ package ai
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -105,13 +107,15 @@ type QuestionOption struct {
 // PendingQuestion describes an interactive question posed by an AI Agent waiting
 // for the user to choose an option or enter a custom answer.
 type PendingQuestion struct {
-	ID          string           `json:"id"`
-	SessionID   string           `json:"session_id"`
-	Header      string           `json:"header,omitempty"`
-	Question    string           `json:"question"`
-	Options     []QuestionOption `json:"options,omitempty"`
-	AllowMulti  bool             `json:"allow_multi,omitempty"`
-	RequestedAt time.Time        `json:"requested_at"`
+	ID           string           `json:"id"`
+	SessionID    string           `json:"session_id"`
+	Header       string           `json:"header,omitempty"`
+	Question     string           `json:"question"`
+	Options      []QuestionOption `json:"options,omitempty"`
+	AllowMulti   bool             `json:"allow_multi,omitempty"`
+	RequestedAt  time.Time        `json:"requested_at"`
+	Snoozed      bool             `json:"snoozed,omitempty"`
+	SnoozedUntil time.Time        `json:"snoozed_until,omitempty"`
 }
 
 // EventKind identifies one streaming UI event emitted during an Agent turn.
@@ -145,6 +149,373 @@ type QueuedPrompt struct {
 	Text        string              `json:"text"`
 	Attachments []ContextAttachment `json:"attachments,omitempty"`
 	QueuedAt    time.Time           `json:"queued_at"`
+}
+
+// ReconfirmOriginKey captures the immutable provenance identity of a pending
+// re-confirmation entry at the moment it was originally queued or isolated.
+// Unlike OwnerSessionEpoch (which migrates across legitimate continuous
+// remounts of the same logical session), OriginKey NEVER changes after
+// creation so composer spans and ambiguity resolution always match their
+// original source without text or index fallbacks. Zero epoch values are
+// valid epochs (distinguished by Has* flags) and are never wildcards.
+type ReconfirmOriginKey struct {
+	SessionID       string
+	SessionEpoch    uint64
+	DeleteEpoch     uint64
+	QueueID         string
+	SegmentID       uint64
+	HasSessionEpoch bool
+	HasDeleteEpoch  bool
+	HasSegmentID    bool
+	NoSpanItem      bool // true for plain pending entries that never had a composer ambiguity span
+}
+
+// PendingReconfirmRef pairs an immutable ReconfirmOriginKey with its live
+// ownership and version counters inside Manager. UI actions capture this
+// snapshot at render time and submit it verbatim to
+// Manager.CompareAndRemovePendingReconfirm so stale clicks from an older
+// mount epoch, list revision, or cleared-and-reinserted entry are rejected
+// atomically with zero mutation.
+type PendingReconfirmRef struct {
+	EntryID           string // stable entry ID (QueueID or generated unique ID)
+	OriginKey         ReconfirmOriginKey
+	OwnerSessionEpoch uint64 // current mounted SessionRuntime epoch
+	ListRevision      uint64 // monotonic revision of the session's pending reconfirm list
+	EntryVersion      uint64 // monotonic version assigned on insert (guards clear+reinsert same ID)
+	Prompt            QueuedPrompt
+}
+
+// Clone returns a deep-copied PendingReconfirmRef.
+func (r PendingReconfirmRef) Clone() PendingReconfirmRef {
+	r.Prompt.Attachments = append([]ContextAttachment(nil), r.Prompt.Attachments...)
+	return r
+}
+
+// ScopeBinding freezes the effective workspace scope and physical root
+// identities captured when a prompt is enqueued or a turn batch is admitted.
+// It is strictly in-process (never JSON-serialized with os.FileInfo) so
+// adding, removing, replacing, or symlink-retargeting a workspace root cannot
+// silently widen or transfer prior authorization.
+//
+// VisibleAtAdmission records the immutable upper bound of workspace roots
+// visible when the turn was admitted, while AllowedRoots records the turn's
+// default in-scope roots (identical to VisibleAtAdmission in All Projects and
+// isolated worktree modes, or the single selected/active root in explicit
+// single-root and FollowActiveFile modes).
+type ScopeBinding struct {
+	ScopeRoot          string                `json:"-"`
+	FollowActiveFile   bool                  `json:"-"`
+	ScopeEpoch         uint64                `json:"-"`
+	EffectiveRoot      string                `json:"-"`
+	AllowedRoots       []engine.RootIdentity `json:"-"`
+	VisibleAtAdmission []engine.RootIdentity `json:"-"`
+	RootsVersion       uint64                `json:"-"`
+	EngineRef          *engine.Engine        `json:"-"`
+	Captured           bool                  `json:"-"`
+}
+
+func strictSameRootIdentity(a, b engine.RootIdentity) bool {
+	if !a.Active || !b.Active {
+		return false
+	}
+	if a.RootID != b.RootID || a.CanonDir != b.CanonDir || a.RawDir != b.RawDir {
+		return false
+	}
+	return a.SamePhysicalRoot(b)
+}
+
+func (b ScopeBinding) effectiveVisibleRoots() []engine.RootIdentity {
+	if len(b.VisibleAtAdmission) > 0 {
+		return b.VisibleAtAdmission
+	}
+	return b.AllowedRoots
+}
+
+// Clone returns a deep-copied ScopeBinding value.
+func (b ScopeBinding) Clone() ScopeBinding {
+	if len(b.AllowedRoots) > 0 {
+		b.AllowedRoots = append([]engine.RootIdentity(nil), b.AllowedRoots...)
+	}
+	if len(b.VisibleAtAdmission) > 0 {
+		b.VisibleAtAdmission = append([]engine.RootIdentity(nil), b.VisibleAtAdmission...)
+	}
+	return b
+}
+
+// VisibleRoots returns a cloned copy of the workspace roots frozen as visible
+// when this ScopeBinding was admitted (falling back to AllowedRoots for legacy
+// bindings that did not populate VisibleAtAdmission separately).
+func (b ScopeBinding) VisibleRoots() []engine.RootIdentity {
+	src := b.effectiveVisibleRoots()
+	if len(src) == 0 {
+		return nil
+	}
+	return append([]engine.RootIdentity(nil), src...)
+}
+
+// VisibleRootDirs returns the ordered raw (or canonical) directory paths of
+// every workspace root frozen as visible at admission time.
+func (b ScopeBinding) VisibleRootDirs() []string {
+	src := b.effectiveVisibleRoots()
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(src))
+	for _, r := range src {
+		dir := r.RawDir
+		if dir == "" {
+			dir = r.CanonDir
+		}
+		if dir != "" {
+			out = append(out, dir)
+		}
+	}
+	return out
+}
+
+// VisibleWorkspaceRoots returns the ordered engine.WorkspaceRoot view derived
+// strictly from the roots frozen as visible at admission time.
+func (b ScopeBinding) VisibleWorkspaceRoots() []engine.WorkspaceRoot {
+	src := b.effectiveVisibleRoots()
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]engine.WorkspaceRoot, 0, len(src))
+	for _, r := range src {
+		dir := r.RawDir
+		if dir == "" {
+			dir = r.CanonDir
+		}
+		if dir != "" {
+			out = append(out, engine.WorkspaceRoot{Name: r.RootID, Dir: dir})
+		}
+	}
+	return out
+}
+
+// LookupVisibleRoot finds the frozen RootIdentity in b.VisibleRoots() matching
+// rootDirOrID by exact root alias (RootID), raw directory (RawDir), or
+// canonical directory (CanonDir).
+func (b ScopeBinding) LookupVisibleRoot(rootDirOrID string) (engine.RootIdentity, bool) {
+	sel := strings.TrimSpace(rootDirOrID)
+	if sel == "" {
+		return engine.RootIdentity{}, false
+	}
+	roots := b.effectiveVisibleRoots()
+	if len(roots) == 0 {
+		return engine.RootIdentity{}, false
+	}
+	if !filepath.IsAbs(sel) {
+		trimmed := strings.TrimSuffix(filepath.ToSlash(sel), "/")
+		for _, r := range roots {
+			if r.RootID == sel || r.RootID == trimmed {
+				return r, true
+			}
+		}
+		return engine.RootIdentity{}, false
+	}
+	cleanSel := filepath.Clean(sel)
+	for _, r := range roots {
+		if r.RawDir != "" && filepath.Clean(r.RawDir) == cleanSel {
+			return r, true
+		}
+	}
+	for _, r := range roots {
+		if r.CanonDir != "" && filepath.Clean(r.CanonDir) == cleanSel {
+			return r, true
+		}
+	}
+	if eval, err := filepath.EvalSymlinks(cleanSel); err == nil && eval != "" {
+		cleanEval := filepath.Clean(eval)
+		for _, r := range roots {
+			if r.CanonDir != "" && filepath.Clean(r.CanonDir) == cleanEval {
+				return r, true
+			}
+		}
+	}
+	return engine.RootIdentity{}, false
+}
+
+// MatchVisibleTarget returns the exact frozen RootIdentity from
+// b.VisibleRoots() matching target (same RootID, RawDir, CanonDir, registration
+// attachSeq, and physical/Git identity).
+func (b ScopeBinding) MatchVisibleTarget(target engine.RootIdentity) (engine.RootIdentity, bool) {
+	for _, r := range b.effectiveVisibleRoots() {
+		if strictSameRootIdentity(r, target) {
+			return r, true
+		}
+	}
+	return engine.RootIdentity{}, false
+}
+
+// AuthorizeVisibleTarget proves that target belonged to the workspace root set
+// visible when this ScopeBinding was admitted. Engine-less pure chat (Captured
+// with zero visible roots) cannot authorize any physical workspace root.
+func (b ScopeBinding) AuthorizeVisibleTarget(target engine.RootIdentity) error {
+	if !b.Captured {
+		return nil
+	}
+	if _, ok := b.MatchVisibleTarget(target); !ok {
+		return fmt.Errorf("%w: target workspace root %q was not visible when this turn was admitted", ErrSessionPolicyDrift, target.RootID)
+	}
+	return nil
+}
+
+// AuthorizeDefaultScope proves that target belongs to b.AllowedRoots (the
+// turn's default in-scope root set without cross-root escalation).
+func (b ScopeBinding) AuthorizeDefaultScope(target engine.RootIdentity) error {
+	if !b.Captured {
+		return nil
+	}
+	for _, r := range b.AllowedRoots {
+		if strictSameRootIdentity(r, target) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: target workspace root %q is outside turn default scope", ErrSessionPolicyDrift, target.RootID)
+}
+
+// SameAllowedScope reports whether b and other represent the exact same
+// effective scope mode, monotonic ScopeEpoch, EffectiveRoot, and AllowedRoots
+// physical identity set (ignoring unrelated changes in VisibleAtAdmission).
+func (b ScopeBinding) SameAllowedScope(other ScopeBinding) bool {
+	if !b.Captured || !other.Captured {
+		return false
+	}
+	if b.ScopeRoot != other.ScopeRoot ||
+		b.FollowActiveFile != other.FollowActiveFile ||
+		b.ScopeEpoch != other.ScopeEpoch ||
+		b.EffectiveRoot != other.EffectiveRoot {
+		return false
+	}
+	if b.EngineRef != nil && other.EngineRef != nil && b.EngineRef != other.EngineRef {
+		return false
+	}
+	if len(b.AllowedRoots) != len(other.AllowedRoots) {
+		return false
+	}
+	for i := range b.AllowedRoots {
+		if !strictSameRootIdentity(b.AllowedRoots[i], other.AllowedRoots[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Equal reports whether b and other represent the exact same effective scope,
+// monotonic ScopeEpoch, physical AllowedRoots, AND VisibleAtAdmission set so
+// queued entries with differing visible root upper bounds are never unioned
+// into the same batch.
+func (b ScopeBinding) Equal(other ScopeBinding) bool {
+	if !b.SameAllowedScope(other) {
+		return false
+	}
+	visA := b.effectiveVisibleRoots()
+	visB := other.effectiveVisibleRoots()
+	if len(visA) != len(visB) {
+		return false
+	}
+	for i := range visA {
+		if !strictSameRootIdentity(visA[i], visB[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Verify checks that every frozen physical RootIdentity in b.AllowedRoots still
+// matches its live workspace registration and on-disk physical/Git identity.
+// Unused sibling roots in VisibleAtAdmission are intentionally NOT checked here
+// (they are verified individually on target admission via AuthorizeTargetRoot)
+// so attaching or mutating an unrelated third root never breaks an in-flight
+// turn targeting an authorized root.
+func (b ScopeBinding) Verify(eng *engine.Engine) error {
+	if !b.Captured {
+		return nil
+	}
+	if b.EngineRef != nil && eng != nil && b.EngineRef != eng {
+		return fmt.Errorf("%w: workspace engine instance changed", ErrSessionPolicyDrift)
+	}
+	for _, root := range b.AllowedRoots {
+		if err := eng.VerifyRootIdentity(root); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeliveryOutcome reports the authoritative transport-boundary outcome of an
+// admitted delegation delivery turn.
+type DeliveryOutcome string
+
+const (
+	// DeliveryOutcomeDelivered indicates the delivery crossed the outbound
+	// transport handoff and completed cleanly; durable dedup remains committed.
+	DeliveryOutcomeDelivered DeliveryOutcome = "delivered"
+	// DeliveryOutcomeGuaranteedUnsent indicates the delivery batch was proven
+	// never to have crossed any real outbound transport handoff (e.g. invalid
+	// URL, missing model/API key, pre-handoff setup error, or stop/drift prior
+	// to send). Its receipt has been compensated so the caller may retry.
+	DeliveryOutcomeGuaranteedUnsent DeliveryOutcome = "guaranteed_unsent"
+	// DeliveryOutcomeUnknown indicates the delivery crossed or may have crossed
+	// the outbound transport boundary before an error/disconnect occurred;
+	// durable dedup stays intact and automatic replay is forbidden.
+	DeliveryOutcomeUnknown DeliveryOutcome = "unknown"
+)
+
+// DeliveryAttempt records the provenance and terminal transport outcome of one
+// delegation delivery dispatch attempt, separate from user follow-up queues.
+type DeliveryAttempt struct {
+	DeliveryID      string
+	ClaimToken      string
+	BatchID         uint64
+	SessionID       string
+	SessionEpoch    uint64
+	DelEpoch        uint64
+	SessionReplaced bool
+	Outcome         DeliveryOutcome
+	Err             error
+}
+
+// QueuedItemOrigin freezes the authoritative execution route, backend instance,
+// model, context epoch, workdir/target binding, and scope snapshot captured at
+// the moment a prompt was submitted or enqueued. Production classification paths
+// fail closed (quarantining to PendingReconfirmEntries) whenever Captured or
+// ContextEpochCaptured is false.
+type QueuedItemOrigin struct {
+	Captured             bool         `json:"-"`
+	SessionID            string       `json:"session_id,omitempty"`
+	SessionEpoch         uint64       `json:"session_epoch,omitempty"`
+	DelEpoch             uint64       `json:"del_epoch,omitempty"`
+	BackendID            string       `json:"backend_id,omitempty"`
+	BackendKind          BackendKind  `json:"backend_kind,omitempty"`
+	BackendInst          Backend      `json:"-"` // in-process instance identity only
+	BackendGen           uint64       `json:"backend_gen,omitempty"`
+	MissingAtQueue       bool         `json:"missing_at_queue,omitempty"`
+	Model                string       `json:"model,omitempty"`
+	ContextEpoch         uint64       `json:"context_epoch,omitempty"`
+	ContextEpochCaptured bool         `json:"context_epoch_captured,omitempty"` // distinguishes captured epoch 0 from unknown
+	Workdir              string       `json:"workdir,omitempty"`
+	TargetID             string       `json:"target_id,omitempty"`
+	ScopeRoot            string       `json:"scope_root,omitempty"`
+	FollowActiveFile     bool         `json:"follow_active_file,omitempty"`
+	ScopeEpoch           uint64       `json:"scope_epoch,omitempty"`
+	Scope                ScopeBinding `json:"-"`
+}
+
+// QueuedItem pairs one QueuedPrompt with its monotonic submission sequence and
+// immutable origin provenance so queuing, steering reservation, abort recovery,
+// and Stop reclamation always preserve exact chronological order and origin.
+type QueuedItem struct {
+	Prompt QueuedPrompt
+	Seq    uint64
+	Origin QueuedItemOrigin
+}
+
+func (it QueuedItem) clone() QueuedItem {
+	it.Prompt.Attachments = append([]ContextAttachment(nil), it.Prompt.Attachments...)
+	it.Origin.Scope = it.Origin.Scope.Clone()
+	return it
 }
 
 // Event is the unified streaming event emitted by every AI backend (Claude CLI,
@@ -190,6 +561,7 @@ type Event struct {
 
 	// PlanUpdate / PlanProposal
 	PlanSteps       []PlanStep       `json:"plan_steps,omitempty"`
+	PlanIntro       string           `json:"plan_intro,omitempty"`
 	PlanProposal    *PlanProposal    `json:"plan_proposal,omitempty"`
 	Subagent        *SubagentRun     `json:"subagent,omitempty"`
 	BackgroundTasks []BackgroundTask `json:"-"`
@@ -222,6 +594,8 @@ type TurnRequest struct {
 	SessionID          string                 `json:"session_id"`
 	TurnID             string                 `json:"turn_id"`
 	CLISessionID       string                 `json:"cli_session_id,omitempty"`
+	CLISessionEpoch    uint64                 `json:"cli_session_epoch,omitempty"`
+	ContextEpoch       uint64                 `json:"context_epoch,omitempty"`
 	ForkCLISession     bool                   `json:"fork_cli_session,omitempty"`
 	Prompt             string                 `json:"prompt"`
 	Mode               AgentMode              `json:"mode"`
@@ -240,6 +614,12 @@ type TurnRequest struct {
 	// this turn is running so multi-step backends (e.g. Direct API tool loops)
 	// can inject them into the active turn at safe boundaries without cancelling.
 	DrainSteer func() []QueuedPrompt `json:"-"`
+
+	// Internal execution guard, initial dispatch tracker, and two-phase steered
+	// follow-up reserver installed by Manager (never serialized).
+	guard        *TurnGuard
+	dispatch     *DispatchBatch
+	reserveSteer func() *SteeredBatch
 }
 
 // Only interactive Agent turns can delegate. Utility prompts, scheduled
@@ -311,6 +691,7 @@ type Message struct {
 	CheckpointID     string              `json:"checkpoint_id,omitempty"` // user message pre-turn checkpoint for "↺ 回到此处"
 	Blocks           []ContentBlock      `json:"blocks,omitempty"`        // ordered assistant blocks
 	PlanSteps        []PlanStep          `json:"plan_steps,omitempty"`
+	PlanIntro        string              `json:"plan_intro,omitempty"`
 	Subagents        []SubagentRun       `json:"subagents,omitempty"`
 	BackgroundTasks  []BackgroundTask    `json:"-"`
 	Error            string              `json:"error,omitempty"`

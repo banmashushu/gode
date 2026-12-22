@@ -103,7 +103,8 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 					ui.Box(c).Grow(1)
 					for _, act := range doc.Actions {
 						actCopy := act
-						if wincPillBtn(c, p, "pdoc-act-"+actCopy.ID, actCopy.Label, actCopy.Primary) {
+						busy := a.isPluginActionPending(pt.PluginID, doc.URI, actCopy.ID) || (pt.Loading && actCopy.ID == "refresh")
+						if wincPillBtnBusy(c, p, "pdoc-act-"+actCopy.ID, actCopy.Label, actCopy.Primary, busy) {
 							a.executePluginAction(pt.PluginID, godeplugin.ActionExecuteParams{
 								ActionID:    actCopy.ID,
 								DocumentURI: doc.URI,
@@ -117,7 +118,14 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 		}
 		// Body + Optional right TOC Outline
 		opts, cmOpts := a.ensurePluginMarkdownOptions(c.Services(), p, pt)
-		headings := extractMarkdownHeadings(doc.MarkdownBody)
+		if pt.headings == nil || pt.headingsBody != doc.MarkdownBody {
+			pt.headings = extractMarkdownHeadings(doc.MarkdownBody)
+			if pt.headings == nil {
+				pt.headings = []mdHeading{}
+			}
+			pt.headingsBody = doc.MarkdownBody
+		}
+		headings := pt.headings
 
 		renderMain := func(inRow bool) {
 			sc := ui.Scroll(c.Key("pdoc-scroll:" + pt.Key)).Grow(1).MinWidth(0).MinHeight(0).Clip()
@@ -255,6 +263,8 @@ func (a *App) pluginWorkflowProgressBanner(c *ui.Context, p theme.Palette) {
 	switch wf.Stage {
 	case workflow.StageFailed:
 		bg, fg = p.Error.Alpha(0.12), p.Error
+	case workflow.StageCanceled:
+		bg, fg = p.Warning.Alpha(0.10), p.TextMuted
 	case workflow.StageReviewReady:
 		if !wf.HasCheck || wf.CheckOK {
 			bg, fg = p.Success.Alpha(0.12), p.Success
@@ -266,9 +276,12 @@ func (a *App) pluginWorkflowProgressBanner(c *ui.Context, p theme.Palette) {
 		Background(bg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		badge := a.tr("任务执行中", "Running")
 		if wf.Done {
-			if wf.Err != "" {
+			switch {
+			case wf.Stage == workflow.StageCanceled:
+				badge = a.tr("已取消", "Canceled")
+			case wf.Err != "" || wf.Stage == workflow.StageFailed:
 				badge = a.tr("执行失败", "Failed")
-			} else {
+			default:
 				badge = a.tr("待审阅", "Review Ready")
 			}
 		}

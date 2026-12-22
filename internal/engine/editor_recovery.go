@@ -177,6 +177,9 @@ func (e *Engine) recoverySource(doc *Document) (*editorTarget, error) {
 	if doc == nil || doc.ExternalReadOnly || doc.VirtualURI != "" {
 		return nil, ErrReadOnlyExternal
 	}
+	if err := e.verifyLiveDocument(doc); err != nil {
+		return nil, os.ErrClosed
+	}
 	doc.mu.Lock()
 	path := doc.AbsPath
 	doc.mu.Unlock()

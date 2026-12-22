@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -359,5 +360,127 @@ func TestClientCloseDoesNotHangWhenGrandchildHoldsStderr(t *testing.T) {
 	elapsed := time.Since(start)
 	if elapsed > 4*time.Second {
 		t.Fatalf("Client.Close() hung waiting for grandchild stderr: took %v", elapsed)
+	}
+}
+
+func TestApplyServerEnvAppliesToolchainAndPrependsGOROOTBin(t *testing.T) {
+	t.Setenv("GOMEMLIMIT", "")
+	tmp := t.TempDir()
+	customGoroot := filepath.Join(tmp, "go1.24.2")
+	customGoBinDir := filepath.Join(customGoroot, "bin")
+	if err := os.MkdirAll(customGoBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir custom goroot bin: %v", err)
+	}
+	goName := "go"
+	if runtime.GOOS == "windows" {
+		goName = "go.exe"
+	}
+	if err := os.WriteFile(filepath.Join(customGoBinDir, goName), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake go binary: %v", err)
+	}
+
+	oldGoDir := filepath.Join(tmp, "old-go", "bin")
+	goplsDir := filepath.Join(tmp, "gopls-bin")
+	cfg := GoplsConfig()
+	cfg.Env = map[string]string{
+		"GOROOT":    customGoroot,
+		"GOPROXY":   "https://goproxy.cn,direct",
+		"GOPRIVATE": "corp.example.com/*",
+	}
+
+	baseEnv := []string{
+		"HOME=" + tmp,
+		"PATH=" + oldGoDir + string(filepath.ListSeparator) + "/usr/bin",
+	}
+	got := applyServerEnv(baseEnv, cfg, filepath.Join(goplsDir, "gopls"))
+
+	if v := envValue(got, "GOROOT"); v != customGoroot {
+		t.Fatalf("GOROOT = %q, want %q", v, customGoroot)
+	}
+	if v := envValue(got, "GOPROXY"); v != "https://goproxy.cn,direct" {
+		t.Fatalf("GOPROXY = %q, want https://goproxy.cn,direct", v)
+	}
+	if v := envValue(got, "GOPRIVATE"); v != "corp.example.com/*" {
+		t.Fatalf("GOPRIVATE = %q, want corp.example.com/*", v)
+	}
+	pathParts := filepath.SplitList(envValue(got, "PATH"))
+	if len(pathParts) == 0 || filepath.Clean(pathParts[0]) != filepath.Clean(customGoBinDir) {
+		t.Fatalf("expected custom GOROOT/bin (%q) at front of PATH, got %v", customGoBinDir, pathParts)
+	}
+	if !slices.Contains(pathParts, goplsDir) {
+		t.Fatalf("expected gopls bin dir (%q) in PATH, got %v", goplsDir, pathParts)
+	}
+
+	// Verify JAVA_HOME override prepends <JAVA_HOME>/bin for jdtls.
+	customJavaHome := filepath.Join(tmp, "jdk21")
+	customJavaBin := filepath.Join(customJavaHome, "bin")
+	if err := os.MkdirAll(customJavaBin, 0o755); err != nil {
+		t.Fatalf("mkdir custom java bin: %v", err)
+	}
+	javaCfg := ServerConfig{
+		Name:       "jdtls",
+		Command:    "jdtls",
+		LanguageID: "java",
+		Env:        map[string]string{"JAVA_HOME": customJavaHome},
+	}
+	javaGot := applyServerEnv(baseEnv, javaCfg, filepath.Join(tmp, "jdtls-bin", "jdtls"))
+	if v := envValue(javaGot, "JAVA_HOME"); v != customJavaHome {
+		t.Fatalf("JAVA_HOME = %q, want %q", v, customJavaHome)
+	}
+	javaPathParts := filepath.SplitList(envValue(javaGot, "PATH"))
+	if len(javaPathParts) == 0 || filepath.Clean(javaPathParts[0]) != filepath.Clean(customJavaBin) {
+		t.Fatalf("expected custom JAVA_HOME/bin (%q) at front of PATH, got %v", customJavaBin, javaPathParts)
+	}
+}
+
+func TestFindToolFallbackDiscoversVersionManagedGoSDKs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX HOME-based fallback discovery test")
+	}
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("GOROOT", "")
+	t.Setenv("GOPATH", "")
+
+	// Use a unique synthetic tool name so host binaries in /opt/homebrew/bin or /usr/local/go/bin cannot interfere.
+	const toolName = "gode-synthetic-go-tool"
+	mkBin := func(relDir string) string {
+		dir := filepath.Join(fakeHome, relDir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		p := filepath.Join(dir, toolName)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+		return p
+	}
+
+	// 1. GoLand / golang.org/dl ~/sdk/go*/bin should pick newest version naturally (1.24.11 > 1.24.2 > 1.9.7).
+	mkBin(filepath.Join("sdk", "go1.9.7", "bin"))
+	mkBin(filepath.Join("sdk", "go1.24.2", "bin"))
+	newestSDK := mkBin(filepath.Join("sdk", "go1.24.11", "bin"))
+	if got := findToolFallback(toolName); got != newestSDK {
+		t.Fatalf("findToolFallback(%q) = %q, want newest SDK %q", toolName, got, newestSDK)
+	}
+
+	// 2. mise XDG shims directory (~/.local/share/mise/shims) takes precedence over globbed installs.
+	miseShim := mkBin(filepath.Join(".local", "share", "mise", "shims"))
+	if got := findToolFallback(toolName); got != miseShim {
+		t.Fatalf("findToolFallback(%q) with mise shim = %q, want %q", toolName, got, miseShim)
+	}
+
+	// 3. goenv shims (~/.goenv/shims) are discovered.
+	goenvShim := mkBin(filepath.Join(".goenv", "shims"))
+	if got := findToolFallback(toolName); got != goenvShim {
+		t.Fatalf("findToolFallback(%q) with goenv shim = %q, want %q", toolName, got, goenvShim)
+	}
+
+	// 4. Explicit GOROOT env takes top priority.
+	envGoroot := filepath.Join(fakeHome, "custom-goroot")
+	gorootBin := mkBin(filepath.Join("custom-goroot", "bin"))
+	t.Setenv("GOROOT", envGoroot)
+	if got := findToolFallback(toolName); got != gorootBin {
+		t.Fatalf("findToolFallback(%q) with GOROOT = %q, want %q", toolName, got, gorootBin)
 	}
 }

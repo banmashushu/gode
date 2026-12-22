@@ -149,6 +149,9 @@ func (a *App) surfacePanelView(c *ui.Context, p theme.Palette, key string) {
 			theme.DrawIcon(c, theme.IconPluginCenter, 13, p.Accent)
 			ui.Text(c, slot.reg.Value.Title).SingleLine().Ellipsis("…").Bold().FontSize(12).Grow(1).MinWidth(0).Tooltip(key)
 			if e.session != nil {
+				a.surfaceRendererSwitchBtn(c, p, e.session, e.busy, "", func(kind string) {
+					a.switchPanelRenderer(slot, kind)
+				})
 				a.surfaceTitleActions(c, e, 0, "panel.title")
 			}
 			if wincIconBtn(c, p, "close-panel", theme.IconClose, 21, false, false, a.tr("关闭面板", "Close Panel")) {
@@ -230,4 +233,69 @@ func (a *App) surfacePickerResult(pick *plugins.PickedFile) {
 		return
 	}
 	a.chooseFileEditor(path, ref.QualifiedID(), true, "")
+}
+
+func alternateRendererKind(session *plugins.EditorSession) (string, bool) {
+	if session == nil || !session.Alive() {
+		return "", false
+	}
+	avail := session.AvailableRenderers()
+	if len(avail) < 2 {
+		return "", false
+	}
+	cur := session.Renderer()
+	for _, kind := range avail {
+		if kind != cur {
+			return kind, true
+		}
+	}
+	return "", false
+}
+
+func (a *App) surfaceRendererSwitchBtn(c *ui.Context, p theme.Palette, session *plugins.EditorSession, disabled bool, disabledTip string, onSwitch func(kind string)) {
+	target, ok := alternateRendererKind(session)
+	if !ok {
+		return
+	}
+	label := a.tr("切到原生", "Native")
+	tip := a.tr("当前：WebView 渲染 · 点击切换为原生渲染（自动记住此视图偏好）", "Current: WebView · Switch to native rendering (remembered for this view)")
+	if target == plugins.RendererPreferenceWebView {
+		label = a.tr("切到 WebView", "WebView")
+		tip = a.tr("当前：原生渲染 · 点击切换为 WebView 渲染（自动记住此视图偏好）", "Current: Native · Switch to WebView rendering (remembered for this view)")
+	}
+	if disabled && disabledTip != "" {
+		tip = disabledTip
+	}
+	btn := ui.Row(c.Key("surface-switch-renderer-"+target)).Height(22).Padding(0, 8).Center().Shrink(0).
+		Radius(theme.RadiusRow).Role(ui.RoleButton).Label(label).Tooltip(tip).
+		Background(p.Hover).BorderWidth(1).BorderColor(p.Border).Transition(theme.HoverTransition())
+	if !disabled {
+		btn.Cursor(ui.CursorPointer)
+		if btn.Hovered() {
+			btn.Background(p.CurrentFile).BorderColor(p.Accent.Alpha(0.5))
+		}
+	}
+	textCol := p.TextMuted
+	if disabled {
+		textCol = p.TextDim
+	}
+	btn.Children(func() {
+		ui.Text(c, label).FontSize(11).TextColor(textCol).SingleLine()
+	})
+	if !disabled && btn.Clicked() && onSwitch != nil {
+		onSwitch(target)
+	}
+}
+
+func (a *App) switchPanelRenderer(slot *surfacePanel, kind string) {
+	if slot == nil || a.plugins.mgr == nil {
+		return
+	}
+	a.setProviderRendererOverride(slot.reg.QualifiedID(), kind)
+	a.startPanel(slot)
+	msg := a.tr("已切换为原生渲染", "Switched to Native Renderer")
+	if kind == plugins.RendererPreferenceWebView {
+		msg = a.tr("已切换为 WebView 渲染", "Switched to WebView Renderer")
+	}
+	a.notifyToast(msg, slot.reg.Value.Title, "info")
 }

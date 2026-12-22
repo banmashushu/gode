@@ -423,3 +423,48 @@ func TestParseAndDisplayTextStrokes(t *testing.T) {
 		t.Errorf("displayStroke(Ctrl+Shift+F8, PC) = %q, want %q", got, "Ctrl+Shift+F8")
 	}
 }
+
+func TestMultiAgentActionsPresentAndConflictFree(t *testing.T) {
+	preserved := map[string]map[ActionID]string{
+		"idea":   {ActionToggleSidebar: "⌘1", ActionToggleAI: "⌘I", ActionSendSelectionToAI: "⇧⌘L"},
+		"vscode": {ActionToggleSidebar: "⌘B", ActionToggleAI: "⌘I", ActionSendSelectionToAI: "⇧⌘L"},
+		"winc":   {ActionToggleSidebar: "⌥⌘S", ActionToggleAI: "⌘I", ActionSendSelectionToAI: "⇧⌘L"},
+	}
+
+	for _, plat := range []struct {
+		name      string
+		ctrlIsCmd bool
+		cmd       ui.Modifiers
+	}{
+		{"macOS", false, ui.Super},
+		{"Linux/Windows", true, ui.Ctrl},
+	} {
+		withCmd(plat.cmd, func() {
+			for _, p := range Presets() {
+				bindings := baseBindingsForPlatform(p.ID, plat.ctrlIsCmd)
+				if conflicts := FindConflicts(bindings); len(conflicts) > 0 {
+					t.Errorf("[%s] preset %q has conflicts: %v", plat.name, p.ID, conflicts)
+				}
+				byID := make(map[ActionID]string, len(bindings))
+				for _, b := range bindings {
+					byID[b.ID] = b.Stroke
+				}
+				for _, id := range []ActionID{ActionToggleAgents, ActionDelegateAgent} {
+					stroke, ok := byID[id]
+					if !ok || stroke == "" {
+						t.Errorf("[%s] preset %q missing binding for %s", plat.name, p.ID, id)
+						continue
+					}
+					if _, _, parsed := ParseStroke(stroke); !parsed {
+						t.Errorf("[%s] preset %q action %s has unparseable stroke %q", plat.name, p.ID, id, stroke)
+					}
+				}
+				for id, wantStroke := range preserved[p.ID] {
+					if got := byID[id]; got != wantStroke {
+						t.Errorf("[%s] preset %q action %s = %q, want preserved %q", plat.name, p.ID, id, got, wantStroke)
+					}
+				}
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
@@ -1510,19 +1511,117 @@ func formatCompactParentDir(dir string) string {
 // changesSidebarBody renders Winc's pixel-accurate Git Source Control sidebar (View 2):
 // top branch/sync bar, optional operation banner, scrollable checkbox changes list with live +N/-M,
 // pinned collapsible Worktrees & Stashes sections, and bottom-pinned Commit Composer.
+type mergedGitMemo struct {
+	sigA      uint64
+	sigB      uint64
+	rootCount int
+	snap      git.StatusSnapshot
+}
+
+var (
+	mergedGitMemoMu sync.Mutex
+	mergedGitMemos  = map[*App]*mergedGitMemo{}
+)
+
+func hashMixStr(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= 1099511628211
+	}
+	h ^= 0xff
+	h *= 1099511628211
+	return h
+}
+
+func hashMixU64(h, v uint64) uint64 {
+	h ^= v
+	h *= 1099511628211
+	return h
+}
+
+func hashFileStatusSlice(hA, hB uint64, list []git.FileStatus) (uint64, uint64) {
+	n := len(list)
+	hA = hashMixU64(hA, uint64(n))
+	hB = hashMixU64(hB, uint64(uintptr(unsafe.Pointer(unsafe.SliceData(list)))))
+	if n > 0 {
+		first := list[0]
+		last := list[n-1]
+		hA = hashMixStr(hA, first.RelPath)
+		hA = hashMixStr(hA, first.Code)
+		if first.Conflict {
+			hA = hashMixU64(hA, 1)
+		}
+		hB = hashMixStr(hB, last.RelPath)
+		hB = hashMixStr(hB, last.Code)
+		if last.Conflict {
+			hB = hashMixU64(hB, 1)
+		}
+	}
+	return hA, hB
+}
+
 // mergedTreeGitStatus returns a unified Git status snapshot for the file tree:
 // in single-root mode it returns a.gitStatus directly; in multi-root mode it
 // prefixes each root's changed/ignored paths with "<rootAlias>/" so every
-// attached project renders live Git badges simultaneously.
+// attached project renders live Git badges simultaneously. Results are cached
+// per App by a lightweight O(roots) fingerprint to avoid rebuilding the merged
+// slices and Ignored map on every UI frame.
 func (a *App) mergedTreeGitStatus() git.StatusSnapshot {
 	if a.eng == nil || !a.eng.IsMultiRoot() {
 		return a.gitStatus
 	}
-	out := git.StatusSnapshot{
-		Branch:  a.gitStatus.Branch,
-		Ignored: make(map[string]bool),
+	roots := a.eng.WorkspaceRoots()
+	var sigA uint64 = 14695981039346656037
+	var sigB uint64 = 1099511628211
+	sigA = hashMixStr(sigA, a.gitStatus.Branch)
+	sigB = hashMixU64(sigB, uint64(len(a.gitStatusByRoot)))
+	for _, r := range roots {
+		cleanDir := filepath.Clean(r.Dir)
+		sigA = hashMixStr(sigA, r.Name)
+		sigB = hashMixStr(sigB, cleanDir)
+		st, ok := a.gitStatusByRoot[cleanDir]
+		if !ok || !st.IsRepo {
+			sigA = hashMixU64(sigA, 0)
+			continue
+		}
+		sigA = hashMixU64(sigA, 1)
+		sigA = hashMixStr(sigA, st.Branch)
+		sigB = hashMixStr(sigB, st.HeadSHA)
+		sigA, sigB = hashFileStatusSlice(sigA, sigB, st.Conflicts)
+		sigA, sigB = hashFileStatusSlice(sigA, sigB, st.Staged)
+		sigA, sigB = hashFileStatusSlice(sigA, sigB, st.Unstaged)
+		sigA = hashMixU64(sigA, uint64(len(st.Ignored)))
 	}
-	for _, r := range a.eng.WorkspaceRoots() {
+
+	mergedGitMemoMu.Lock()
+	if memo := mergedGitMemos[a]; memo != nil && memo.sigA == sigA && memo.sigB == sigB && memo.rootCount == len(roots) {
+		snap := memo.snap
+		mergedGitMemoMu.Unlock()
+		return snap
+	}
+	mergedGitMemoMu.Unlock()
+
+	totalIgnored := 0
+	totalConflicts, totalStaged, totalUnstaged := 0, 0, 0
+	for _, r := range roots {
+		st, ok := a.gitStatusByRoot[filepath.Clean(r.Dir)]
+		if !ok || !st.IsRepo {
+			continue
+		}
+		totalConflicts += len(st.Conflicts)
+		totalStaged += len(st.Staged)
+		totalUnstaged += len(st.Unstaged)
+		totalIgnored += len(st.Ignored)
+	}
+
+	out := git.StatusSnapshot{
+		Branch:    a.gitStatus.Branch,
+		Conflicts: make([]git.FileStatus, 0, totalConflicts),
+		Staged:    make([]git.FileStatus, 0, totalStaged),
+		Unstaged:  make([]git.FileStatus, 0, totalUnstaged),
+		Ignored:   make(map[string]bool, totalIgnored),
+	}
+	for _, r := range roots {
 		st, ok := a.gitStatusByRoot[filepath.Clean(r.Dir)]
 		if !ok || !st.IsRepo {
 			continue
@@ -1548,6 +1647,18 @@ func (a *App) mergedTreeGitStatus() git.StatusSnapshot {
 			out.Ignored[prefix+strings.TrimPrefix(filepath.ToSlash(ign), "/")] = true
 		}
 	}
+
+	mergedGitMemoMu.Lock()
+	if len(mergedGitMemos) > 32 {
+		clear(mergedGitMemos)
+	}
+	mergedGitMemos[a] = &mergedGitMemo{
+		sigA:      sigA,
+		sigB:      sigB,
+		rootCount: len(roots),
+		snap:      out,
+	}
+	mergedGitMemoMu.Unlock()
 	return out
 }
 

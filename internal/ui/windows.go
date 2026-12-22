@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gode/internal/ai"
 	"gode/internal/config"
 	"gode/internal/engine"
 	"gode/internal/plugins"
@@ -22,6 +23,8 @@ var (
 	winRegMu                   sync.Mutex
 	windowApps                 = map[*mygo.Window]*App{}
 	windowOrder                []*mygo.Window
+	windowHubIDs               = map[*App]string{}
+	hubWindowSeq               atomic.Uint64
 	lastFocusedWin             *mygo.Window
 	primaryApp                 *App
 	menuInstalled              bool
@@ -49,17 +52,10 @@ func restoreAndFocus(w interface {
 }
 
 func canonicalWorkspaceKey(dir string) string {
-	clean := filepath.Clean(strings.TrimSpace(dir))
-	if clean == "" || clean == "." {
+	if isEmptyWorkspacePath(dir) || dir == "." {
 		return ""
 	}
-	if abs, err := filepath.Abs(clean); err == nil {
-		clean = filepath.Clean(abs)
-	}
-	if eval, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(eval) != "" {
-		clean = filepath.Clean(eval)
-	}
-	return clean
+	return canonicalRawWorkspaceKey(dir)
 }
 
 // liveWindowAppLocked returns an editor that still owns this native window.
@@ -75,15 +71,70 @@ func liveWindowAppLocked(w *mygo.Window) *App {
 	return app
 }
 
-// FocusExistingWindow brings an already-open Gode workspace window for dir to
-// the foreground instead of opening a duplicate window / second gopls process.
-func FocusExistingWindow(dir string) bool {
-	target := canonicalWorkspaceKey(dir)
-	if target == "" {
+// FocusWindowByIDWith brings the live window whose Hub window ID matches winID
+// to the foreground (refusing to target excludeWinID so cross-window callers
+// can never forward to themselves) and, if fn is non-nil, schedules
+// fn(targetApp) once on that window's UI thread via targetApp.postUI.
+func FocusWindowByIDWith(winID, excludeWinID string, fn func(*App)) bool {
+	targetID := strings.TrimSpace(winID)
+	excludeID := strings.TrimSpace(excludeWinID)
+	if targetID == "" || (excludeID != "" && targetID == excludeID) {
 		return false
 	}
 	winRegMu.Lock()
 	var match *mygo.Window
+	var matchApp *App
+	for _, w := range windowOrder {
+		app := liveWindowAppLocked(w)
+		if app == nil {
+			continue
+		}
+		if windowHubIDs[app] == targetID {
+			match = w
+			matchApp = app
+			break
+		}
+	}
+	winRegMu.Unlock()
+	if match == nil {
+		return false
+	}
+	markWindowFocused(match)
+	focusWindowFunc(match)
+	if fn != nil && matchApp != nil {
+		matchApp.postUI(func() {
+			fn(matchApp)
+		})
+	}
+	return true
+}
+
+// FocusExistingWindow brings an already-open Gode workspace window for dir to
+// the foreground instead of opening a duplicate window / second gopls process.
+func FocusExistingWindow(dir string) bool {
+	return FocusExistingWindowWith(dir, nil)
+}
+
+// FocusExistingWindowWith brings an already-open Gode workspace window for dir
+// to the foreground and, if fn is non-nil, schedules fn(targetApp) safely on
+// that window's UI thread via targetApp.postUI. When multiple windows share
+// primary/secondary mounts of dir, it prefers the authoritative Hub Owner
+// window (primary-root precedence) before falling back to scanning windowOrder.
+func FocusExistingWindowWith(dir string, fn func(*App)) bool {
+	target := canonicalWorkspaceKey(dir)
+	if target == "" {
+		return false
+	}
+	if ownerWinID := ai.GlobalHub().OwnerWindowForRoot(target); ownerWinID != "" {
+		if FocusWindowByIDWith(ownerWinID, "", fn) {
+			return true
+		}
+	}
+	winRegMu.Lock()
+	var match *mygo.Window
+	var matchApp *App
+	var secondaryMatch *mygo.Window
+	var secondaryApp *App
 	for _, w := range windowOrder {
 		app := liveWindowAppLocked(w)
 		if app == nil {
@@ -95,8 +146,22 @@ func FocusExistingWindow(dir string) bool {
 		}
 		if canonicalWorkspaceKey(eng.RootDir()) == target {
 			match = w
+			matchApp = app
 			break
 		}
+		if secondaryMatch == nil {
+			for _, r := range eng.WorkspaceRoots() {
+				if canonicalWorkspaceKey(r.Dir) == target {
+					secondaryMatch = w
+					secondaryApp = app
+					break
+				}
+			}
+		}
+	}
+	if match == nil {
+		match = secondaryMatch
+		matchApp = secondaryApp
 	}
 	winRegMu.Unlock()
 	if match == nil {
@@ -104,7 +169,66 @@ func FocusExistingWindow(dir string) bool {
 	}
 	markWindowFocused(match)
 	focusWindowFunc(match)
+	if fn != nil && matchApp != nil {
+		matchApp.postUI(func() {
+			fn(matchApp)
+		})
+	}
 	return true
+}
+
+func (a *App) hubWindowID() string {
+	if a == nil {
+		return ""
+	}
+	winRegMu.Lock()
+	defer winRegMu.Unlock()
+	if id := windowHubIDs[a]; id != "" {
+		return id
+	}
+	id := fmt.Sprintf("win-%d", hubWindowSeq.Add(1))
+	windowHubIDs[a] = id
+	return id
+}
+
+func collectWindowRoots(a *App) []string {
+	if a == nil {
+		return nil
+	}
+	eng := a.activeEngine()
+	if eng == nil {
+		return nil
+	}
+	wsRoots := eng.WorkspaceRoots()
+	roots := make([]string, 0, max(1, len(wsRoots)))
+	if primary := strings.TrimSpace(eng.RootDir()); primary != "" {
+		roots = append(roots, primary)
+	}
+	for _, r := range wsRoots {
+		if dir := strings.TrimSpace(r.Dir); dir != "" {
+			roots = append(roots, dir)
+		}
+	}
+	return roots
+}
+
+func syncWindowHubRoot(a *App) {
+	if a == nil {
+		return
+	}
+	winRegMu.Lock()
+	winID := windowHubIDs[a]
+	winRegMu.Unlock()
+	if winID == "" {
+		return
+	}
+	if roots := collectWindowRoots(a); len(roots) > 0 {
+		hub := a.appHub()
+		hub.RegisterWindowRoots(winID, roots)
+		if hub != ai.GlobalHub() {
+			ai.GlobalHub().RegisterWindowRoots(winID, roots)
+		}
+	}
 }
 
 // MarkAppQuitting freezes the saved open-windows snapshot so closing windows
@@ -183,7 +307,24 @@ func registerWindowApp(win *mygo.Window, app *App) {
 	if primaryApp == nil {
 		primaryApp = app
 	}
+	var hubWinID string
+	if app != nil {
+		hubWinID = windowHubIDs[app]
+		if hubWinID == "" {
+			hubWinID = fmt.Sprintf("win-%d", hubWindowSeq.Add(1))
+			windowHubIDs[app] = hubWinID
+		}
+	}
 	winRegMu.Unlock()
+	if hubWinID != "" && app != nil {
+		if roots := collectWindowRoots(app); len(roots) > 0 {
+			hub := app.appHub()
+			hub.RegisterWindowRoots(hubWinID, roots)
+			if hub != ai.GlobalHub() {
+				ai.GlobalHub().RegisterWindowRoots(hubWinID, roots)
+			}
+		}
+	}
 	persistOpenWindowsSnapshot()
 	ensureGoplsMemLoopRunning()
 }
@@ -232,7 +373,27 @@ func unregisterWindowApp(win *mygo.Window) {
 			primaryApp = windowApps[windowOrder[0]]
 		}
 	}
+	var hubWinID string
+	if app != nil {
+		hubWinID = windowHubIDs[app]
+		delete(windowHubIDs, app)
+	}
 	winRegMu.Unlock()
+	var oldMgr *ai.Manager
+	if app != nil {
+		oldMgr = app.ai.mgrAtomic.Load()
+	}
+	if hubWinID != "" {
+		if app != nil {
+			if hub := app.appHub(); hub != nil && hub != ai.GlobalHub() {
+				releaseWindowLiveSchedulerWithMgr(hub, hubWinID, oldMgr)
+				hub.UnregisterWindow(hubWinID)
+			}
+		}
+		releaseWindowLiveSchedulerWithMgr(ai.GlobalHub(), hubWinID, oldMgr)
+		ai.GlobalHub().UnregisterWindow(hubWinID)
+		unregisterWindowHubMgr(hubWinID, oldMgr)
+	}
 
 	// Only shrink the persisted open-windows list when the user explicitly closed
 	// an individual window while other windows stay open. During Cmd+Q (appQuitting)

@@ -283,8 +283,7 @@ func (a *App) tryHandleReadOnlyMCPSlash(sess ai.Session, raw string) bool {
 	if (sub != "" && sub != "status") || target != "" {
 		return false
 	}
-	a.ai.input = ""
-	a.ai.lastObservedInput = ""
+	a.clearComposerTextProgrammatic(ComposerEditProgram)
 	a.ai.popover = ""
 	var rtSess *ai.Session
 	if a.ai.mgr != nil {
