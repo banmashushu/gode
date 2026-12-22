@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.7.32 (2026-12-22)
+
+### 中文
+
+- **原生插件 `tabs` 组件新增通用可关闭标签能力（`ui.tabs.close/1`）**：
+  - 协议层的 `NodeProps` 新增可选 `Closable` 属性与 `tabs.close` 事件（`ui.tabs.close/1` 宿主能力，100% 向后兼容旧版插件与宿主）。
+  - Gode 原生 `drawTabs` 为可关闭标签渲染带边框的药丸胶囊并在胶囊内部右侧原生绘制无边框 `×` 图标（悬停高亮，点击 `×` 仅触发 `tabs.close` 不误触切换），同时统一 `32px` 高度以与同行按钮和徽章齐平。
+- **AI 计划清单与跨平台测试稳定性修复**：
+  - 修复 AI 回复前清单收尾、跨轮计划更新支持与计划工具展示标签，并修正 Windows 上 `canonicalSchedulePath` 大小写断言。
+
+### English
+
+- **Add general-purpose closable pill tabs (`ui.tabs.close/1`) for native plugin surfaces**:
+  - Extended `NodeProps` with optional `Closable` and the `tabs.close` event gated by the `ui.tabs.close/1` host capability (100% backwards-compatible with existing plugins and older hosts).
+  - Updated Gode's native `drawTabs` renderer to style closable tabs as bordered pills with an inline borderless `×` close button inside each pill (hover-highlighted and isolated from tab selection) at a uniform `32px` height aligned with sibling buttons and badges.
+- **AI checklist & cross-platform test fixes**:
+  - Finalize checklists before AI replies, support cross-turn plan updates, fix plan tool labeling, and normalize Windows `canonicalSchedulePath` test expectations.
+
+
 ## v0.7.31 (2026-12-22)
 
 ### 中文
@@ -45,7 +64,6 @@
   - Enforced strict `http`/`https` URL validation across plugin action `OpenURL` results and sidebar `open_browser` context menu actions.
 - **Prevent false plugin startup circuit-breaker trips from short caller deadlines**:
   - `Instance.EnsureStarted` now rejects already-expired caller contexts after acquiring the lifecycle lock without spawning subprocesses or counting against the crash circuit breaker, while `plugin/initialize` uses a dedicated 15s budget that can still be cancelled immediately by `Stop()` or `retire()`.
-
 
 ## v0.7.29 (2026-12-21)
 
