@@ -19,7 +19,7 @@ import (
 )
 
 func DesktopCapabilities(web bool) []string {
-	caps := append(NativeEditorCapabilities(), gp.CapabilityProviders, gp.CapabilityPanel, gp.CapabilityEvents, gp.CapabilityMenus, gp.CapabilityKeybindings, gp.CapabilityWorkspaceList, gp.CapabilityWorkspacePick, gp.CapabilityStorage, gp.CapabilityAction)
+	caps := append(NativeEditorCapabilities(), gp.CapabilityProviders, gp.CapabilityPanel, gp.CapabilityEvents, gp.CapabilityMenus, gp.CapabilityKeybindings, gp.CapabilityWorkspaceList, gp.CapabilityWorkspacePick, gp.CapabilityStorage, gp.CapabilityAction, gp.CapabilityTabsClose)
 	if web {
 		caps = append(caps, gp.CapabilityWebView)
 	}

@@ -561,3 +561,40 @@ func TestNativeSurfacePendingCompositionDoesNotUnlockBusyActions(t *testing.T) {
 	f.tt.Frame()
 	f.check(t)
 }
+
+func TestNativeSurfaceClosableTabs(t *testing.T) {
+	t.Parallel()
+	f := newNativeTestForm(godeplugin.Node{
+		ID:     "open_tabs",
+		Type:   "tabs",
+		Events: []string{"select", "tabs.close"},
+		Props: godeplugin.NodeProps{
+			Selected: "a",
+			Closable: true,
+			Items: []godeplugin.Option{
+				{ID: "a", Title: "Issue-A"},
+				{ID: "b", Title: "Issue-B"},
+			},
+		},
+	})
+	f.tt.Frame()
+	rB, ok := f.tt.Find("Issue-B")
+	if !ok {
+		t.Fatalf("expected Issue-B tab in %v", f.tt.Texts())
+	}
+	// Clicking title selects Issue-B
+	f.tt.ClickAt(rB.X+rB.W/2, rB.Y+rB.H/2)
+	f.check(t, `open_tabs select {"id":"b"}`)
+	f.view.Resolve("open_tabs", nil)
+	f.root.Children[0].Props.Selected = "b"
+	f.tt.Frame()
+
+	// Clicking the inline close icon on the right of Issue-A emits tabs.close (not select!)
+	rA, ok := f.tt.Find("Issue-A")
+	if !ok {
+		t.Fatalf("expected Issue-A tab in %v", f.tt.Texts())
+	}
+	// Close box sits 6px gap to the right of Issue-A text, 16px wide.
+	f.tt.ClickAt(rA.X+rA.W+14, rA.Y+rA.H/2)
+	f.check(t, `open_tabs select {"id":"b"}`, `open_tabs tabs.close {"id":"a"}`)
+}

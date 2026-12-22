@@ -221,7 +221,7 @@ func (v *nativeSurfaceView) dispatch(emit nativeSurfaceEmitter, save bool) (bool
 			req.Payload = raw
 		} else {
 			key := "value"
-			if ev.typ == "select" || ev.typ == "list.select" || ev.typ == "list.activate" ||
+			if ev.typ == "select" || ev.typ == "tabs.close" || ev.typ == "list.select" || ev.typ == "list.activate" ||
 				ev.typ == "tree.select" || ev.typ == "tree.activate" || ev.typ == "tree.toggle" {
 				key = "id"
 			}

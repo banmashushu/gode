@@ -25,6 +25,7 @@ const (
 	CapabilityWorkspacePick = "workspace.pick/1"
 	CapabilityStorage       = "storage/1"
 	CapabilityAction        = "action/1"
+	CapabilityTabsClose     = "ui.tabs.close/1"
 
 	PermissionDocumentRead  = "document:read"
 	PermissionDocumentWrite = "document:write"

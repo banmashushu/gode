@@ -125,6 +125,7 @@ type NodeProps struct {
 	Options       []Option        `json:"options,omitempty"`
 	Items         []Option        `json:"items,omitempty"`
 	Selected      string          `json:"selected,omitempty"`
+	Closable      bool            `json:"closable,omitempty"`
 	Disabled      bool            `json:"disabled,omitempty"`
 	ReadOnly      bool            `json:"readOnly,omitempty"`
 	Gap           float32         `json:"gap,omitempty"`

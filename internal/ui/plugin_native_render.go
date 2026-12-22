@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"fmt"
+	"slices"
 
 	"github.com/egoist/mygo/ui"
 	"gode/internal/theme"
@@ -315,23 +316,67 @@ func (v *nativeSurfaceView) drawTabs(c *ui.Context, p theme.Palette, n *godeplug
 			break
 		}
 	}
+	hasClosable := n.Props.Closable
+	showClose := hasClosable && slices.Contains(n.Events, "tabs.close")
 	var selected ui.Element
-	ui.ScrollHorizontal(c.Key(f)).FillWidth().Height(36).Clip().Children(func() {
+	closedID := ""
+	ui.ScrollHorizontal(c.Key(f)).FillWidth().Height(32).Clip().Children(func() {
 		tabs := ui.TabsBase(c, &index, len(n.Props.Items))
-		tabs.List.Label(f.label).Gap(3).Children(func() {
+		tabs.List.Label(f.label).Gap(4).AlignItems(ui.Center).Children(func() {
 			for i, opt := range n.Props.Items {
 				c.Key(opt.ID)
-				tab := tabs.Tab(i).Padding(6, 10).Disabled(!edit).Radius(theme.RadiusRow)
-				if i == index {
-					selected = tab
-					tab.Background(p.Accent.Alpha(.13)).TextColor(p.Accent)
-				} else if tab.Hovered() {
-					tab.Background(p.Hover)
+				active := i == index
+				tab := tabs.Tab(i).Height(30).Gap(6).AlignItems(ui.Center).Disabled(!edit).Radius(theme.RadiusRow)
+				if showClose {
+					tab.Padding(0, 6, 0, 10)
+				} else {
+					tab.Padding(0, 10)
 				}
-				tab.Children(func() { ui.Text(c, opt.Title).SingleLine() })
+				hovered := tab.Hovered()
+				if hasClosable {
+					if active {
+						selected = tab
+						tab.Background(p.Accent.Alpha(.14)).BorderWidth(1).BorderColor(p.Accent.Alpha(.45)).TextColor(p.Accent)
+					} else if hovered {
+						tab.Background(p.Hover).BorderWidth(1).BorderColor(p.Border).TextColor(p.Text)
+					} else {
+						tab.Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).TextColor(p.TextMuted)
+					}
+				} else {
+					if active {
+						selected = tab
+						tab.Background(p.Accent.Alpha(.13)).TextColor(p.Accent)
+					} else if hovered {
+						tab.Background(p.Hover)
+					}
+				}
+				tab.Children(func() {
+					ui.Text(c, opt.Title).SingleLine()
+					if showClose {
+						closeBox := ui.Row(c.Key("tab-close:" + opt.ID)).Width(16).Height(16).Shrink(0).Center().Radius(4).Cursor(ui.CursorPointer)
+						if edit && closeBox.Hovered() {
+							closeBox.Background(p.Hover)
+						}
+						closeBox.Children(func() {
+							col := p.TextDim
+							if active || hovered {
+								col = p.TextMuted
+							}
+							if edit && closeBox.Hovered() {
+								col = p.Text
+							}
+							theme.DrawIcon(c, theme.IconClose, 9.5, col)
+						})
+						if edit && closeBox.Clicked() {
+							closedID = opt.ID
+						}
+					}
+				})
 			}
 		})
-		if tabs.List.Changed() && edit {
+		if closedID != "" && edit && showClose {
+			v.action = &nativeInteraction{f.id, "tabs.close", closedID}
+		} else if tabs.List.Changed() && edit && slices.Contains(n.Events, "select") {
 			v.action = &nativeInteraction{f.id, "select", n.Props.Items[index].ID}
 		}
 	})
