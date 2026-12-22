@@ -601,8 +601,19 @@ func shortSHA(s string) string {
 	return s
 }
 
-// Status collects branch, ahead/behind, staged, unstaged, conflicts, operation state, and stashes.
+// Status collects branch, ahead/behind, staged, unstaged, conflicts, operation state, stashes, and ignored paths.
 func (r *Repo) Status(ctx context.Context) StatusSnapshot {
+	return r.status(ctx, true)
+}
+
+// StatusFast collects the same working-tree/index status as Status but omits
+// `--ignored=matching`, avoiding expensive scans of ignored directory trees
+// (such as vendor/node_modules/build caches) during incremental status updates.
+func (r *Repo) StatusFast(ctx context.Context) StatusSnapshot {
+	return r.status(ctx, false)
+}
+
+func (r *Repo) status(ctx context.Context, includeIgnored bool) StatusSnapshot {
 	snap := StatusSnapshot{Ignored: make(map[string]bool)}
 	if !hasGitRepoOnDisk(r.root) {
 		return snap
@@ -618,7 +629,11 @@ func (r *Repo) Status(ctx context.Context) StatusSnapshot {
 	statusWG.Add(3)
 	go func() {
 		defer statusWG.Done()
-		out, err = r.run(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--ignored=matching")
+		args := []string{"--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch"}
+		if includeIgnored {
+			args = append(args, "--ignored=matching")
+		}
+		out, err = r.run(ctx, args...)
 	}()
 	go func() {
 		defer statusWG.Done()

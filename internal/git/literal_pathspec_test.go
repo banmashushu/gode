@@ -304,3 +304,76 @@ func TestResetMissingRefNeverTouchesSameNamedFile(t *testing.T) {
 		t.Fatalf("Reset(feature) unstaged the same-named file:\n%s", out)
 	}
 }
+
+func TestDiscardFilesExactBatchMixedTrackedUntrackedAndGlobSafety(t *testing.T) {
+	repo, dir := initTestRepo(t)
+	ctx := context.Background()
+
+	writeTestFile(t, dir, "dir/a1.go", "v1\n")
+	writeTestFile(t, dir, "dir/a[1].go", "v1\n")
+	writeTestFile(t, dir, "dir/tracked2.go", "v1\n")
+	commitAll(t, repo, "dir/a1.go", "dir/a[1].go", "dir/tracked2.go")
+
+	// Modify tracked files + create untracked files including a glob-like sibling.
+	writeTestFile(t, dir, "dir/a1.go", "keep sibling edit\n")
+	writeTestFile(t, dir, "dir/a[1].go", "discard me\n")
+	writeTestFile(t, dir, "dir/tracked2.go", "discard me 2\n")
+	writeTestFile(t, dir, "dir/u1.txt", "keep untracked sibling\n")
+	writeTestFile(t, dir, "dir/u[1].txt", "delete me\n")
+	writeTestFile(t, dir, "dir/new2.txt", "delete me 2\n")
+
+	if err := repo.DiscardFilesExact(ctx, "dir/a[1].go", "dir/tracked2.go", "dir/u[1].txt", "dir/new2.txt", "dir/a[1].go"); err != nil {
+		t.Fatalf("DiscardFilesExact: %v", err)
+	}
+
+	if got := readTestFile(t, dir, "dir/a1.go"); got != "keep sibling edit\n" {
+		t.Fatalf("DiscardFilesExact touched glob sibling a1.go: %q", got)
+	}
+	if got := readTestFile(t, dir, "dir/a[1].go"); got != "v1\n" {
+		t.Fatalf("dir/a[1].go not restored: %q", got)
+	}
+	if got := readTestFile(t, dir, "dir/tracked2.go"); got != "v1\n" {
+		t.Fatalf("dir/tracked2.go not restored: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "dir", "u1.txt")); err != nil {
+		t.Fatalf("DiscardFilesExact deleted untracked sibling u1.txt: %v", err)
+	}
+	for _, deleted := range []string{"dir/u[1].txt", "dir/new2.txt"} {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(deleted))); !os.IsNotExist(err) {
+			t.Fatalf("expected %s deleted, stat err=%v", deleted, err)
+		}
+	}
+
+	if err := repo.DiscardFilesExact(ctx, "../escape.txt"); err == nil {
+		t.Fatalf("expected unsafe path error for ../escape.txt")
+	}
+}
+
+func TestStatusFastMatchesStatusWithoutIgnoredScan(t *testing.T) {
+	repo, dir := initTestRepo(t)
+	ctx := context.Background()
+
+	writeTestFile(t, dir, ".gitignore", "ignored_dir/\n")
+	writeTestFile(t, dir, "tracked.go", "v1\n")
+	commitAll(t, repo, ".gitignore", "tracked.go")
+
+	writeTestFile(t, dir, "tracked.go", "v2\n")
+	writeTestFile(t, dir, "untracked.go", "new\n")
+	writeTestFile(t, dir, "ignored_dir/cache.bin", "cached\n")
+
+	full := repo.Status(ctx)
+	fast := repo.StatusFast(ctx)
+
+	if !fast.IsRepo || fast.Branch != full.Branch || fast.HeadSHA != full.HeadSHA {
+		t.Fatalf("StatusFast header mismatch: fast=%+v full=%+v", fast, full)
+	}
+	if len(fast.Unstaged) != len(full.Unstaged) || len(fast.Staged) != len(full.Staged) {
+		t.Fatalf("StatusFast file list mismatch: fast=%+v full=%+v", fast, full)
+	}
+	if !full.Ignored["ignored_dir"] {
+		t.Fatalf("expected full Status to report ignored_dir, got %+v", full.Ignored)
+	}
+	if len(fast.Ignored) != 0 {
+		t.Fatalf("expected StatusFast to omit ignored scan, got %+v", fast.Ignored)
+	}
+}

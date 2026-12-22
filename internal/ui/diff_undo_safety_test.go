@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/engine"
+	"gode/internal/git"
 )
 
 const (
@@ -380,5 +382,109 @@ func TestDiffUndoRedoKeyRepeatIgnored(t *testing.T) {
 	r.app.redoDiffOpKey(dt, false)
 	if got := readWS(t, r.ws, "demo.go"); got != diffSafetyOrig {
 		t.Fatalf("redo key press failed; disk=%q", got)
+	}
+}
+
+func TestGitDiscardOptimisticRemovalBatchDirAndLiveAsyncRefresh(t *testing.T) {
+	t.Parallel()
+	r := newDiffSafetyRepo(t,
+		map[string]string{
+			"dir/tracked.go": "package dir\nfunc A() {}\n",
+			"other.go":       "package main\nfunc B() {}\n",
+		},
+		map[string]string{
+			"dir/tracked.go": "package dir\nfunc A() { println(1) }\n",
+			"dir/new1.go":    "package dir\nfunc N1() {}\n",
+			"dir/new2.go":    "package dir\nfunc N2() {}\n",
+			"other.go":       "package main\nfunc B() { println(2) }\n",
+		},
+	)
+	// Also stage a separate change on other.go so we confirm optimistic removal
+	// only clears Unstaged and leaves Staged + sibling root cache intact.
+	runGitIn(t, r.ws, "add", "other.go")
+	writeWS(t, r.ws, "other.go", "package main\nfunc B() { println(3) }\n")
+	r.app.refreshGit()
+
+	siblingRoot := filepath.Join(t.TempDir(), "sibling")
+	r.app.gitStatusByRoot[siblingRoot] = git.StatusSnapshot{IsRepo: true, Branch: "sib-branch"}
+
+	// Open clean tracked buffer before batch discard so we verify disk sync.
+	trackedAbs := filepath.Join(r.ws, "dir", "tracked.go")
+	r.app.openFileTab(trackedAbs)
+	if got := r.app.tabs[trackedAbs].doc.Buffer.String(); !strings.Contains(got, "println(1)") {
+		t.Fatalf("expected dirty tracked.go loaded in tab, got %q", got)
+	}
+
+	// Simulate live desktop window with async postUI queue.
+	callbacks := make(chan func(), 64)
+	r.app.hasLiveWindow.Store(true)
+	r.app.testPostUIHook = func(fn func()) { callbacks <- fn }
+	t.Cleanup(func() {
+		r.app.winClosed.Store(true)
+		r.app.testPostUIHook = nil
+	})
+
+	// 1. Batch directory discard via runGitDiscardOp + DiscardFilesExact.
+	dirPaths := []string{"dir/tracked.go", "dir/new1.go", "dir/new2.go"}
+	repoRoot := r.app.gitRepo.Root()
+	r.app.runGitDiscardOp(
+		"放弃目录 dir",
+		func() { r.app.optimisticallyRemoveUnstagedPaths(repoRoot, dirPaths...) },
+		dirPaths,
+		func(ctx context.Context) error {
+			return r.app.gitRepo.DiscardFilesExact(ctx, dirPaths...)
+		},
+	)
+
+	// Drain only the first callback (runGitDiscardOp completion): before
+	// refreshGitStatusOnly even finishes, dir/* must already be gone from
+	// a.gitStatus.Unstaged, other.go must remain in both Staged & Unstaged,
+	// and siblingRoot must remain preserved in gitStatusByRoot!
+	select {
+	case fn := <-callbacks:
+		fn()
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for runGitDiscardOp completion callback")
+	}
+
+	for _, f := range r.app.gitStatus.Unstaged {
+		if strings.HasPrefix(f.RelPath, "dir/") {
+			t.Fatalf("expected optimistic removal of %q from Unstaged immediately, got %+v", f.RelPath, r.app.gitStatus.Unstaged)
+		}
+	}
+	if len(r.app.gitStatus.Staged) != 1 || r.app.gitStatus.Staged[0].RelPath != "other.go" {
+		t.Fatalf("expected Staged other.go preserved, got %+v", r.app.gitStatus.Staged)
+	}
+	if sib, ok := r.app.gitStatusByRoot[siblingRoot]; !ok || sib.Branch != "sib-branch" {
+		t.Fatalf("expected sibling root status preserved, got %+v", r.app.gitStatusByRoot)
+	}
+	if got := r.app.tabs[trackedAbs].doc.Buffer.String(); got != "package dir\nfunc A() {}\n" {
+		t.Fatalf("expected clean open buffer synced after batch discard, got %q", got)
+	}
+	for _, deleted := range []string{"dir/new1.go", "dir/new2.go"} {
+		if _, err := os.Stat(filepath.Join(r.ws, filepath.FromSlash(deleted))); !os.IsNotExist(err) {
+			t.Fatalf("expected untracked %s deleted, err=%v", deleted, err)
+		}
+	}
+
+	// 2. Single-file discard via runDiffGitOp must also optimistically remove
+	// other.go from Unstaged while keeping Staged other.go intact.
+	r.app.runDiffGitOp(nil, "other.go", "放弃更改 other.go", func(ctx context.Context) error {
+		return r.app.gitRepo.DiscardFileExact(ctx, "other.go")
+	})
+	deadline := time.After(5 * time.Second)
+	for len(r.app.gitStatus.Unstaged) > 0 || r.app.isDiffOpBusy() {
+		select {
+		case fn := <-callbacks:
+			fn()
+		case <-deadline:
+			t.Fatalf("timed out draining single-file discard callbacks; unstaged=%+v busy=%v", r.app.gitStatus.Unstaged, r.app.isDiffOpBusy())
+		}
+	}
+	if len(r.app.gitStatus.Unstaged) != 0 {
+		t.Fatalf("expected Unstaged empty after discarding other.go, got %+v", r.app.gitStatus.Unstaged)
+	}
+	if len(r.app.gitStatus.Staged) != 1 || r.app.gitStatus.Staged[0].RelPath != "other.go" {
+		t.Fatalf("expected Staged other.go still intact after unstaged discard, got %+v", r.app.gitStatus.Staged)
 	}
 }

@@ -780,6 +780,113 @@ func (r *Repo) DiscardFileExact(ctx context.Context, relPath string) error {
 	return err
 }
 
+// DiscardFilesExact discards multiple paths in batched git invocations instead
+// of spawning ls-files + checkout/clean per file. Every path is validated and
+// passed as a literal pathspec so glob-like names never match sibling files.
+func (r *Repo) DiscardFilesExact(ctx context.Context, relPaths ...string) error {
+	if len(relPaths) == 0 {
+		return nil
+	}
+	cleaned := make([]string, 0, len(relPaths))
+	seen := make(map[string]struct{}, len(relPaths))
+	for _, rp := range relPaths {
+		clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rp)))
+		if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || filepath.IsAbs(rp) {
+			return fmt.Errorf("refusing to discard unsafe path %q", rp)
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		cleaned = append(cleaned, clean)
+	}
+	if len(cleaned) == 1 {
+		return r.DiscardFileExact(ctx, cleaned[0])
+	}
+
+	const batchSize = 200
+	trackedSet := make(map[string]bool, len(cleaned))
+	var trackedAll []string
+	for i := 0; i < len(cleaned); i += batchSize {
+		end := i + batchSize
+		if end > len(cleaned) {
+			end = len(cleaned)
+		}
+		args := make([]string, 0, 3+(end-i))
+		args = append(args, "-c", "core.quotepath=false", "ls-files", "-z", "--")
+		for _, p := range cleaned[i:end] {
+			args = append(args, literalPathspec(p))
+		}
+		out, err := r.run(ctx, args...)
+		if err != nil {
+			// Fall back to per-file discard if batched ls-files unexpectedly fails.
+			for _, p := range cleaned {
+				if dErr := r.DiscardFileExact(ctx, p); dErr != nil {
+					return dErr
+				}
+			}
+			return nil
+		}
+		for _, raw := range strings.Split(out, "\x00") {
+			if raw == "" {
+				continue
+			}
+			sl := filepath.ToSlash(raw)
+			trackedSet[sl] = true
+			trackedAll = append(trackedAll, sl)
+		}
+	}
+
+	var tracked, untracked []string
+	for _, p := range cleaned {
+		isTracked := trackedSet[p]
+		if !isTracked {
+			prefix := p + "/"
+			for _, tp := range trackedAll {
+				if strings.HasPrefix(tp, prefix) {
+					isTracked = true
+					break
+				}
+			}
+		}
+		if isTracked {
+			tracked = append(tracked, p)
+		} else {
+			untracked = append(untracked, p)
+		}
+	}
+
+	for i := 0; i < len(tracked); i += batchSize {
+		end := i + batchSize
+		if end > len(tracked) {
+			end = len(tracked)
+		}
+		args := make([]string, 0, 2+(end-i))
+		args = append(args, "checkout", "--")
+		for _, p := range tracked[i:end] {
+			args = append(args, literalPathspec(p))
+		}
+		if _, err := r.run(ctx, args...); err != nil {
+			return err
+		}
+	}
+	for i := 0; i < len(untracked); i += batchSize {
+		end := i + batchSize
+		if end > len(untracked) {
+			end = len(untracked)
+		}
+		args := make([]string, 0, 3+(end-i))
+		args = append(args, "clean", "-fd", "--")
+		for _, p := range untracked[i:end] {
+			args = append(args, literalPathspec(p))
+		}
+		if _, err := r.run(ctx, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ShowHEADFile reads the file content from HEAD.
 func (r *Repo) ShowHEADFile(ctx context.Context, relPath string) (string, error) {
 	return r.ShowFileAtRef(ctx, "HEAD", relPath)

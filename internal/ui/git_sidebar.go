@@ -37,12 +37,16 @@ func (a *App) scheduleGitRefreshFromWatcher() {
 	}
 	repo := a.gitRepo
 	delay := 150 * time.Millisecond
-	if len(a.activeGitOps()) > 0 {
-		delay = 280 * time.Millisecond
+	if len(a.activeGitOps()) > 0 || a.isDiffOpBusy() {
+		delay = 350 * time.Millisecond
 	}
 	uiSt.watcherRefreshTimer = time.AfterFunc(delay, func() {
 		a.postUI(func() {
 			if a.gitRepo != repo {
+				return
+			}
+			if len(a.activeGitOps()) > 0 || a.isDiffOpBusy() {
+				a.scheduleGitRefreshFromWatcher()
 				return
 			}
 			a.refreshGit()
@@ -425,8 +429,9 @@ func (a *App) refreshGit() {
 		defer stage1Cancel()
 		defer stage2Cancel()
 
-		// Stage 1: Status + NumStat (fast, publishes immediately to statusbar & sidebar).
-		st, byRoot, numStaged, numUnstaged := fetchStage1(stage1Ctx)
+		// Stage 1: Active repo Status publishes immediately so the sidebar never waits
+		// on NumStat or slower sibling workspace repositories.
+		st := repo.Status(stage1Ctx)
 		if stage1Ctx.Err() != nil {
 			a.postUI(func() {
 				if a.gitRefreshSeq == refreshSeq {
@@ -440,6 +445,7 @@ func (a *App) refreshGit() {
 			})
 			return
 		}
+		isDirty := st.IsRepo && (len(st.Staged) > 0 || len(st.Unstaged) > 0 || len(st.Conflicts) > 0)
 		stage1Posted := make(chan bool, 1)
 		a.postUI(func() {
 			var rerun bool
@@ -454,9 +460,11 @@ func (a *App) refreshGit() {
 			if a.gitRepo == repo && uiSt.statusRefreshSeq == statusSeq {
 				prevStatus := a.gitStatus
 				a.gitStatus = st
-				a.gitStatusByRoot = byRoot
-				a.gitNumStatStaged = numStaged
-				a.gitNumStatUnstaged = numUnstaged
+				a.mergeActiveRootGitStatus(activeRoot, st, roots)
+				if !isDirty {
+					a.gitNumStatStaged = map[string]git.LineStat{}
+					a.gitNumStatUnstaged = map[string]git.LineStat{}
+				}
 				invalidateTreeModTimeCache()
 				if !st.IsRepo {
 					a.gitLocalBranches = nil
@@ -511,14 +519,68 @@ func (a *App) refreshGit() {
 			}
 		})
 
-		if !st.IsRepo || stage2Ctx.Err() != nil {
+		ctx := stage2Ctx
+		var stage2WG sync.WaitGroup
+
+		// Refresh sibling workspace roots concurrently without blocking the active repo.
+		if len(roots) > 1 && ctx.Err() == nil {
+			for _, r := range roots {
+				cleanDir := filepath.Clean(r.Dir)
+				if cleanDir == activeRoot {
+					continue
+				}
+				stage2WG.Add(1)
+				go func(dir string) {
+					defer stage2WG.Done()
+					extraSt := git.NewRepo(dir).Status(ctx)
+					if ctx.Err() != nil {
+						return
+					}
+					a.postUI(func() {
+						if a.gitRepo != repo || uiSt.statusRefreshSeq != statusSeq {
+							return
+						}
+						if a.gitStatusByRoot == nil {
+							a.gitStatusByRoot = make(map[string]git.StatusSnapshot, len(roots))
+						}
+						a.gitStatusByRoot[dir] = extraSt
+						invalidateTreeModTimeCache()
+					})
+				}(cleanDir)
+			}
+		}
+
+		if !st.IsRepo || ctx.Err() != nil {
+			stage2WG.Wait()
 			return
 		}
 
-		// Stage 2: Branches/Worktrees, Commit Log + Detail, and DistinctAuthors run concurrently
-		// and each publishes immediately when ready.
-		ctx := stage2Ctx
-		var stage2WG sync.WaitGroup
+		// Stage 2: NumStat (when dirty), Branches/Worktrees, Commit Log + Detail, and
+		// DistinctAuthors run concurrently and each publishes immediately when ready.
+
+		if isDirty {
+			stage2WG.Add(1)
+			go func() {
+				defer stage2WG.Done()
+				numStaged, numUnstaged, _ := repo.NumStat(ctx)
+				if ctx.Err() != nil {
+					return
+				}
+				if numStaged == nil {
+					numStaged = map[string]git.LineStat{}
+				}
+				if numUnstaged == nil {
+					numUnstaged = map[string]git.LineStat{}
+				}
+				a.postUI(func() {
+					if a.gitRepo != repo || uiSt.statusRefreshSeq != statusSeq {
+						return
+					}
+					a.gitNumStatStaged = numStaged
+					a.gitNumStatUnstaged = numUnstaged
+				})
+			}()
+		}
 
 		// 2A: Branches + Tags + Worktrees
 		stage2WG.Add(1)
@@ -878,8 +940,105 @@ func (a *App) refreshGitLogOnly() {
 	}()
 }
 
+func (a *App) mergeActiveRootGitStatus(activeRoot string, st git.StatusSnapshot, roots []engine.WorkspaceRoot) {
+	next := make(map[string]git.StatusSnapshot, max(1, len(roots)))
+	if len(roots) > 0 {
+		for _, r := range roots {
+			cleanDir := filepath.Clean(r.Dir)
+			if cleanDir == activeRoot {
+				continue
+			}
+			if prev, ok := a.gitStatusByRoot[cleanDir]; ok {
+				next[cleanDir] = prev
+			}
+		}
+	} else {
+		for k, v := range a.gitStatusByRoot {
+			if k != activeRoot {
+				next[k] = v
+			}
+		}
+	}
+	next[activeRoot] = st
+	a.gitStatusByRoot = next
+}
+
+// optimisticallyRemoveUnstagedPaths immediately prunes discarded paths from the
+// active repo's unstaged list so the Git sidebar responds with zero perceived lag
+// while refreshGitStatusOnly reconciles exact Git state in the background.
+func (a *App) optimisticallyRemoveUnstagedPaths(repoRoot string, relPaths ...string) {
+	if len(relPaths) == 0 {
+		return
+	}
+	drop := make(map[string]struct{}, len(relPaths))
+	for _, rp := range relPaths {
+		if norm := filepath.ToSlash(strings.TrimSpace(rp)); norm != "" {
+			drop[norm] = struct{}{}
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	a.optimisticallyRemoveUnstagedFilter(repoRoot, func(f git.FileStatus) bool {
+		_, removed := drop[filepath.ToSlash(f.RelPath)]
+		return !removed
+	})
+}
+
+func (a *App) optimisticallyRemoveUnstagedFilter(repoRoot string, keep func(git.FileStatus) bool) {
+	if a.gitRepo == nil || !git.SamePath(a.gitRepo.Root(), repoRoot) || len(a.gitStatus.Unstaged) == 0 {
+		return
+	}
+	filtered := make([]git.FileStatus, 0, len(a.gitStatus.Unstaged))
+	changed := false
+	for _, f := range a.gitStatus.Unstaged {
+		if keep(f) {
+			filtered = append(filtered, f)
+			continue
+		}
+		changed = true
+		delete(a.gitNumStatUnstaged, f.RelPath)
+		delete(a.gitNumStatUnstaged, filepath.ToSlash(f.RelPath))
+	}
+	if !changed {
+		return
+	}
+	a.gitStatus.Unstaged = filtered
+	activeRoot := filepath.Clean(a.activeGitRootDir())
+	if a.gitStatusByRoot == nil {
+		a.gitStatusByRoot = make(map[string]git.StatusSnapshot, 1)
+	}
+	a.gitStatusByRoot[activeRoot] = a.gitStatus
+	invalidateTreeModTimeCache()
+}
+
+func (a *App) syncCleanOpenBuffersAfterDiscard(repoRoot string, relPaths []string) {
+	if a.eng == nil || a.gitRepo == nil || !git.SamePath(a.gitRepo.Root(), repoRoot) {
+		return
+	}
+	if len(relPaths) > 0 {
+		for _, rp := range relPaths {
+			a.syncOpenBufferFromDisk(rp)
+		}
+		return
+	}
+	cleanRoot := filepath.Clean(a.activeGitRootDir())
+	prefix := cleanRoot + string(filepath.Separator)
+	for abs := range a.tabs {
+		cleanAbs := filepath.Clean(abs)
+		if !strings.HasPrefix(cleanAbs, prefix) {
+			continue
+		}
+		if rel, err := filepath.Rel(cleanRoot, cleanAbs); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+			a.syncOpenBufferFromDisk(filepath.ToSlash(rel))
+		}
+	}
+}
+
 // refreshGitStatusOnly incrementally refreshes ONLY working-tree status & numstat
-// (used after stage/unstage operations so checkbox toggling feels instantaneous).
+// (used after stage/unstage/discard/revert/save operations so sidebar updates feel
+// instantaneous without running full branch/log/worktree rescans or blocking on
+// sibling workspace repositories).
 func (a *App) refreshGitStatusOnly() {
 	if a.gitRepo == nil || a.winClosed.Load() {
 		return
@@ -893,40 +1052,35 @@ func (a *App) refreshGitStatusOnly() {
 	uiSt := a.gitLogState()
 	uiSt.statusRefreshSeq++
 	seq := uiSt.statusRefreshSeq
-
-	type statusSnap struct {
-		status      git.StatusSnapshot
-		byRoot      map[string]git.StatusSnapshot
-		numStaged   map[string]git.LineStat
-		numUnstaged map[string]git.LineStat
+	useFastStatus := a.gitStatus.IsRepo && a.gitStatus.Ignored != nil
+	var missingExtraRoots []string
+	if len(roots) > 1 {
+		for _, r := range roots {
+			cleanDir := filepath.Clean(r.Dir)
+			if cleanDir == activeRoot {
+				continue
+			}
+			if _, ok := a.gitStatusByRoot[cleanDir]; !ok {
+				missingExtraRoots = append(missingExtraRoots, cleanDir)
+			}
+		}
 	}
 
-	run := func() statusSnap {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	if a.isHeadless() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		var st git.StatusSnapshot
-		var numStaged, numUnstaged map[string]git.LineStat
-		byRoot := make(map[string]git.StatusSnapshot, len(roots))
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			st = repo.Status(ctx)
-		}()
-		go func() {
-			defer wg.Done()
-			numStaged, numUnstaged, _ = repo.NumStat(ctx)
-		}()
-		wg.Wait()
-		byRoot[activeRoot] = st
-		if len(roots) > 1 {
-			for _, r := range roots {
-				cleanDir := filepath.Clean(r.Dir)
-				if cleanDir == activeRoot {
-					continue
-				}
-				byRoot[cleanDir] = git.NewRepo(cleanDir).Status(ctx)
+		if useFastStatus {
+			st = repo.StatusFast(ctx)
+			if st.IsRepo {
+				st.Ignored = a.gitStatus.Ignored
 			}
+		} else {
+			st = repo.Status(ctx)
+		}
+		var numStaged, numUnstaged map[string]git.LineStat
+		if st.IsRepo && (len(st.Staged) > 0 || len(st.Unstaged) > 0 || len(st.Conflicts) > 0) {
+			numStaged, numUnstaged, _ = repo.NumStat(ctx)
 		}
 		if numStaged == nil {
 			numStaged = map[string]git.LineStat{}
@@ -934,34 +1088,134 @@ func (a *App) refreshGitStatusOnly() {
 		if numUnstaged == nil {
 			numUnstaged = map[string]git.LineStat{}
 		}
-		return statusSnap{
-			status:      st,
-			byRoot:      byRoot,
-			numStaged:   numStaged,
-			numUnstaged: numUnstaged,
+		a.gitStatus = st
+		a.mergeActiveRootGitStatus(activeRoot, st, roots)
+		for _, dir := range missingExtraRoots {
+			a.gitStatusByRoot[dir] = git.NewRepo(dir).Status(ctx)
 		}
-	}
-
-	if a.isHeadless() {
-		snap := run()
-		a.gitStatus = snap.status
-		a.gitStatusByRoot = snap.byRoot
-		a.gitNumStatStaged = snap.numStaged
-		a.gitNumStatUnstaged = snap.numUnstaged
+		a.gitNumStatStaged = numStaged
+		a.gitNumStatUnstaged = numUnstaged
 		invalidateTreeModTimeCache()
 		return
 	}
+
 	go func() {
-		snap := run()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var st git.StatusSnapshot
+		if useFastStatus {
+			st = repo.StatusFast(ctx)
+		} else {
+			st = repo.Status(ctx)
+		}
+		isDirty := st.IsRepo && (len(st.Staged) > 0 || len(st.Unstaged) > 0 || len(st.Conflicts) > 0)
 		a.postUI(func() {
 			if a.gitRepo != repo || uiSt.statusRefreshSeq != seq {
 				return
 			}
-			a.gitStatus = snap.status
-			a.gitStatusByRoot = snap.byRoot
-			a.gitNumStatStaged = snap.numStaged
-			a.gitNumStatUnstaged = snap.numUnstaged
+			if useFastStatus && st.IsRepo && a.gitStatus.Ignored != nil {
+				st.Ignored = a.gitStatus.Ignored
+			}
+			a.gitStatus = st
+			a.mergeActiveRootGitStatus(activeRoot, st, roots)
+			if !isDirty {
+				a.gitNumStatStaged = map[string]git.LineStat{}
+				a.gitNumStatUnstaged = map[string]git.LineStat{}
+			}
 			invalidateTreeModTimeCache()
+		})
+
+		if isDirty {
+			numStaged, numUnstaged, _ := repo.NumStat(ctx)
+			if numStaged == nil {
+				numStaged = map[string]git.LineStat{}
+			}
+			if numUnstaged == nil {
+				numUnstaged = map[string]git.LineStat{}
+			}
+			a.postUI(func() {
+				if a.gitRepo != repo || uiSt.statusRefreshSeq != seq {
+					return
+				}
+				a.gitNumStatStaged = numStaged
+				a.gitNumStatUnstaged = numUnstaged
+			})
+		}
+
+		for _, dir := range missingExtraRoots {
+			go func(extraDir string) {
+				extraCtx, extraCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer extraCancel()
+				extraSt := git.NewRepo(extraDir).Status(extraCtx)
+				a.postUI(func() {
+					if a.gitRepo != repo {
+						return
+					}
+					if a.gitStatusByRoot == nil {
+						a.gitStatusByRoot = make(map[string]git.StatusSnapshot, len(roots))
+					}
+					a.gitStatusByRoot[extraDir] = extraSt
+					invalidateTreeModTimeCache()
+				})
+			}(dir)
+		}
+	}()
+}
+
+// runGitDiscardOp executes working-tree discard/clean actions off the UI thread,
+// optimistically removes discarded entries from the sidebar as soon as git finishes,
+// reloads affected clean open buffers, and reconciles via lightweight refreshGitStatusOnly.
+func (a *App) runGitDiscardOp(label string, optimisticRemove func(), syncPaths []string, fn func(ctx context.Context) error) {
+	repo := a.gitRepo
+	if repo == nil || a.winClosed.Load() {
+		return
+	}
+	repoRoot := repo.Root()
+	opID := a.beginGitOp(label)
+	a.statusMsg = label + "..."
+	execFn := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		return fn(ctx)
+	}
+	finish := func(err error, elapsed time.Duration) {
+		if a.gitRepo != repo {
+			if err != nil {
+				a.notifyToast(label+" · "+filepath.Base(repo.Root()), err.Error(), "error")
+			}
+			return
+		}
+		if err != nil {
+			a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
+			a.notifyGitOpError(label, err, func() { a.runGitDiscardOp(label, optimisticRemove, syncPaths, fn) })
+			a.refreshGitStatusOnly()
+			return
+		}
+		a.statusMsg = label + a.tr("完成", " done")
+		a.notifyToast(label+a.tr(" 完成", " Complete"), a.formatGitOpElapsed(elapsed), "success")
+		if optimisticRemove != nil {
+			optimisticRemove()
+		}
+		a.syncCleanOpenBuffersAfterDiscard(repoRoot, syncPaths)
+		a.requestFilesRefresh()
+		a.refreshGitStatusOnly()
+		if dt := a.activeDiffTab(); dt != nil {
+			a.loadGitDiffIntoTab(dt)
+		} else if a.page == 1 && a.gitDiffRelPath != "" {
+			a.loadGitDiff(a.gitDiffRelPath, a.gitDiffStaged)
+		}
+	}
+	if a.isHeadless() {
+		err := execFn()
+		elapsed := a.endGitOp(opID)
+		finish(err, elapsed)
+		return
+	}
+	go func() {
+		err := execFn()
+		elapsed := a.endGitOp(opID)
+		a.postUI(func() {
+			finish(err, elapsed)
 		})
 	}()
 }
@@ -2458,14 +2712,15 @@ func (a *App) gitRenderFileList(c *ui.Context, p theme.Palette, sectionKey strin
 					a.tr("放弃更改", "Discard"),
 					true,
 					func() {
-						a.runGitOp(a.tr("放弃目录 ", "Discard ")+dirNode.Name, func(ctx context.Context) error {
-							for _, rp := range ps {
-								if err := targetRepo.DiscardFileExact(ctx, rp); err != nil {
-									return err
-								}
-							}
-							return nil
-						})
+						repoRoot := targetRepo.Root()
+						a.runGitDiscardOp(
+							a.tr("放弃目录 ", "Discard ")+dirNode.Name,
+							func() { a.optimisticallyRemoveUnstagedPaths(repoRoot, ps...) },
+							ps,
+							func(ctx context.Context) error {
+								return targetRepo.DiscardFilesExact(ctx, ps...)
+							},
+						)
 					},
 				)
 			}
@@ -3333,9 +3588,19 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 							a.tr("放弃更改", "Discard All"),
 							true,
 							func() {
-								a.runGitOp(a.tr("放弃全部未暂存更改", "Discard All Unstaged"), func(ctx context.Context) error {
-									return targetRepo.DiscardAllUnstaged(ctx)
-								})
+								repoRoot := targetRepo.Root()
+								a.runGitDiscardOp(
+									a.tr("放弃全部未暂存更改", "Discard All Unstaged"),
+									func() {
+										a.optimisticallyRemoveUnstagedFilter(repoRoot, func(f git.FileStatus) bool {
+											return f.Code == "U" || f.Code == "?"
+										})
+									},
+									nil,
+									func(ctx context.Context) error {
+										return targetRepo.DiscardAllUnstaged(ctx)
+									},
+								)
 							},
 						)
 					}
@@ -3346,9 +3611,19 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 							a.tr("清理文件", "Clean Untracked"),
 							true,
 							func() {
-								a.runGitOp(a.tr("清理未跟踪文件", "Clean Untracked"), func(ctx context.Context) error {
-									return targetRepo.CleanUntracked(ctx)
-								})
+								repoRoot := targetRepo.Root()
+								a.runGitDiscardOp(
+									a.tr("清理未跟踪文件", "Clean Untracked"),
+									func() {
+										a.optimisticallyRemoveUnstagedFilter(repoRoot, func(f git.FileStatus) bool {
+											return f.Code != "U" && f.Code != "?"
+										})
+									},
+									nil,
+									func(ctx context.Context) error {
+										return targetRepo.CleanUntracked(ctx)
+									},
+								)
 							},
 						)
 					}
