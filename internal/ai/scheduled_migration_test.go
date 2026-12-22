@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,8 +20,12 @@ func TestCanonicalSchedulePathRecoversCaseAndMissingLeaf(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := canonicalSchedulePath(mixed)
-	if filepath.Base(want) != "MixedCaseDir" {
-		t.Fatalf("expected MixedCaseDir basename, got %q", want)
+	wantBase := "MixedCaseDir"
+	if runtime.GOOS == "windows" {
+		wantBase = "mixedcasedir"
+	}
+	if filepath.Base(want) != wantBase {
+		t.Fatalf("expected %s basename, got %q", wantBase, want)
 	}
 	lower := filepath.Join(root, "mixedcasedir")
 	if info1, err1 := os.Stat(mixed); err1 == nil {
