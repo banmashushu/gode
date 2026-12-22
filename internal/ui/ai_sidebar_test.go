@@ -135,6 +135,7 @@ func (f *fakeUIAIBackend) RunTurn(ctx context.Context, req ai.TurnRequest, emit 
 }
 
 func TestAISidebarTogglePopoversAndSmallScreenAutoCollapse(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mainPath := filepath.Join(ws, "main.go")
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
@@ -243,6 +244,7 @@ func TestAISidebarTogglePopoversAndSmallScreenAutoCollapse(t *testing.T) {
 }
 
 func TestAISidebarPermissionPickerAndSlashCommands(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mainPath := filepath.Join(ws, "main.go")
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
@@ -352,6 +354,7 @@ func TestAISidebarPermissionPickerAndSlashCommands(t *testing.T) {
 }
 
 func TestAISidebarStreamingToolsApprovalCheckpointAndHunkReview(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mainPath := filepath.Join(ws, "main.go")
 	diskSrc := "package main\n\nfunc value() int { return 1 }\n"
@@ -460,6 +463,7 @@ func TestAISidebarStreamingToolsApprovalCheckpointAndHunkReview(t *testing.T) {
 }
 
 func TestAIGodeEntriesSelectionTestsQuickFixAndSettings(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mainPath := filepath.Join(ws, "main.go")
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
@@ -550,6 +554,7 @@ func TestAIGodeEntriesSelectionTestsQuickFixAndSettings(t *testing.T) {
 }
 
 func TestAISidebarACPBackendDiscoveryAndSettings(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644)
@@ -641,6 +646,7 @@ func TestAISidebarACPBackendDiscoveryAndSettings(t *testing.T) {
 }
 
 func TestAISidebarImportProjectHistoryModal(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	otherWS := filepath.Join(t.TempDir(), "other-service")
 	_ = os.MkdirAll(otherWS, 0o755)
@@ -763,6 +769,7 @@ type uiRoundTripFunc func(*http.Request) (*http.Response, error)
 func (f uiRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644)
@@ -995,6 +1002,7 @@ func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
 }
 
 func TestEditorInlineAIEditFIMAndGitAICommit(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
 	mainPath := filepath.Join(ws, "main.go")
@@ -1155,6 +1163,7 @@ func TestEditorInlineAIEditFIMAndGitAICommit(t *testing.T) {
 }
 
 func TestAIDefaultApprovalUsedByNewSessionsAndSyncsEmptyDraft(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
 

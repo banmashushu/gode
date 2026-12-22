@@ -56,6 +56,7 @@ func (h *pageHarness) drain(t *testing.T) {
 }
 
 func TestGridPagerViewportCacheAndVersions(t *testing.T) {
+	t.Parallel()
 	h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) {
 		return fixturePage(q, 100000, 100), nil
 	})
@@ -101,6 +102,7 @@ func TestGridPagerViewportCacheAndVersions(t *testing.T) {
 }
 
 func TestGridPagerFastScrollCancelsAndRejectsLateReplies(t *testing.T) {
+	t.Parallel()
 	waiting := make(chan int, 2)
 	continueRead := make(chan struct{})
 	h := newPageHarness(t, func(ctx context.Context, q gp.RangeRequest) (gp.RangeResult, error) {
@@ -129,6 +131,7 @@ func TestGridPagerFastScrollCancelsAndRejectsLateReplies(t *testing.T) {
 }
 
 func TestGridPagerAdaptivePageAndPermanentError(t *testing.T) {
+	t.Parallel()
 	h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) {
 		if q.Rows*q.Cols > 256 {
 			return gp.RangeResult{}, &gp.RPCError{Code: gp.CodeLimit, Message: "too large"}
@@ -167,6 +170,7 @@ func TestGridPagerAdaptivePageAndPermanentError(t *testing.T) {
 }
 
 func TestGridPagerCrossPageIdentityAndEmptyDimensions(t *testing.T) {
+	t.Parallel()
 	h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) {
 		p := fixturePage(q, 100, 40)
 		if q.Col > 0 {
@@ -200,6 +204,7 @@ func TestGridPagerCrossPageIdentityAndEmptyDimensions(t *testing.T) {
 }
 
 func TestGridPagerRechecksAuthorizationOnDelivery(t *testing.T) {
+	t.Parallel()
 	h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) {
 		return fixturePage(q, 100, 16), nil
 	})
@@ -219,6 +224,7 @@ func TestGridPagerRechecksAuthorizationOnDelivery(t *testing.T) {
 }
 
 func TestGridPagerViewWideBudget(t *testing.T) {
+	t.Parallel()
 	h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) {
 		return fixturePage(q, 4000, 16), nil
 	})
@@ -237,6 +243,7 @@ func TestGridPagerViewWideBudget(t *testing.T) {
 }
 
 func TestGridPagerSameVersionRefreshReplacesPage(t *testing.T) {
+	t.Parallel()
 	h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) { return fixturePage(q, 32, 8), nil })
 	h.s.Viewport(0, 0, 5, 5)
 	h.drain(t)
@@ -250,6 +257,7 @@ func TestGridPagerSameVersionRefreshReplacesPage(t *testing.T) {
 }
 
 func TestGridPagerCanceledBeforeServiceResponse(t *testing.T) {
+	t.Parallel()
 	block := make(chan struct{})
 	canceled := make(chan struct{})
 	h := newPageHarness(t, func(ctx context.Context, q gp.RangeRequest) (gp.RangeResult, error) {

@@ -16,6 +16,7 @@ import (
 )
 
 func TestProfilerM2ComputeFlameLayoutGeometry(t *testing.T) {
+	t.Parallel()
 	hot := &gotools.FlameNode{
 		Name:  "example.com/app.Hot",
 		Short: "app.Hot",
@@ -168,6 +169,7 @@ func TestProfilerM2ComputeFlameLayoutGeometry(t *testing.T) {
 }
 
 func TestProfilerM2FlamegraphInteractionsAndDiffUI(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/fm2\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {\n\tRun()\n}\n\nfunc Run() {\n\tHotWork()\n}\n",
@@ -450,6 +452,7 @@ func TestProfilerM2FlamegraphInteractionsAndDiffUI(t *testing.T) {
 }
 
 func TestProfilerM2BenchstatTabUI(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/benchui\n\ngo 1.24\n",
 		"main.go": "package benchui\n\nfunc Work() int { return 1 }\n",
@@ -597,6 +600,7 @@ func TestProfilerM2BenchstatTabUI(t *testing.T) {
 }
 
 func TestProfilerM2FlamegraphDoubleClickWithJitterJumpsToOriginalFrame(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/fmjitter\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {\n\tRun()\n}\n\nfunc Run() {\n\tHotWork()\n}\n",
@@ -754,6 +758,7 @@ func TestProfilerM2FlamegraphDoubleClickWithJitterJumpsToOriginalFrame(t *testin
 }
 
 func TestProfilerM2RecaptureClearsStaleProfileDiffState(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/profrecap\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc Work() int { return 1 }\n",
@@ -826,6 +831,7 @@ func TestProfilerM2RecaptureClearsStaleProfileDiffState(t *testing.T) {
 }
 
 func TestProfilerM2BenchstatDynamicMetricColumns(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/benchdyn\n\ngo 1.24\n",
 		"main.go": "package benchdyn\n\nfunc Work() int { return 1 }\n",

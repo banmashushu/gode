@@ -19,7 +19,7 @@ type surfacePeer struct {
 
 func (p *surfacePeer) SetServer(s *gp.Server) { p.server = s }
 func (p *surfacePeer) Initialize(_ context.Context, req gp.InitParams) (gp.InitResult, error) {
-	return gp.InitResult{ProtocolVersion: 1, Capabilities: []string{gp.CapabilityMenus, gp.CapabilityKeybindings, gp.CapabilityWorkspaceList, gp.CapabilityWorkspacePick, gp.CapabilityStorage}}, nil
+	return gp.InitResult{ProtocolVersion: 1, Capabilities: []string{gp.CapabilityMenus, gp.CapabilityKeybindings, gp.CapabilityWorkspaceList, gp.CapabilityWorkspacePick, gp.CapabilityStorage, gp.CapabilityAction}}, nil
 }
 
 func (p *surfacePeer) ExecuteAction(_ context.Context, r gp.ActionExecuteParams) (gp.ActionExecuteResult, error) {
@@ -44,7 +44,11 @@ type peerModel struct {
 }
 
 func (m *peerModel) View(_ context.Context, r gp.ViewRequest) (gp.ViewResult, error) {
-	n := &gp.Node{Type: "column", ID: "main", Children: []gp.Node{{Type: "button", ID: "browse", Props: gp.NodeProps{Text: "List"}, Events: []string{"activate"}}, {Type: "text", ID: "result", Props: gp.NodeProps{Text: m.last}}}}
+	n := &gp.Node{Type: "column", ID: "main", Children: []gp.Node{
+		{Type: "button", ID: "browse", Props: gp.NodeProps{Text: "List"}, Events: []string{"activate"}},
+		{Type: "text", ID: "result", Props: gp.NodeProps{Text: m.last}},
+		{Type: "button", ID: "dispatch", Props: gp.NodeProps{Text: "Action"}, Events: []string{"activate"}},
+	}}
 	if m.req.Renderer == "webview" {
 		n = &gp.Node{Type: "webview", ID: "page", Props: gp.NodeProps{Data: json.RawMessage(`{"label":"ok"}`)}, Events: []string{"message"}}
 	}
@@ -54,7 +58,11 @@ func (m *peerModel) View(_ context.Context, r gp.ViewRequest) (gp.ViewResult, er
 func (m *peerModel) Event(_ context.Context, r gp.EventRequest) (gp.EventResult, error) {
 	out := gp.EventResult{State: gp.State{StateID: "home"}, Refresh: "none"}
 	if r.Type == "activate" {
-		out.Effects = &gp.EffectList{{ID: "list", Type: "workspace.list"}}
+		if r.NodeID == "dispatch" {
+			out.Effects = &gp.EffectList{{ID: "act1", Type: "plugin.action", ActionID: "run_task", Payload: "YAAS-25083", DocumentURI: "gode-plugin://test/jira/YAAS-25083"}}
+		} else {
+			out.Effects = &gp.EffectList{{ID: "list", Type: "workspace.list"}}
+		}
 	}
 	return out, nil
 }

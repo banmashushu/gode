@@ -33,6 +33,7 @@ func prosePreview(a *App, src *string) *ui.Tester {
 }
 
 func TestMarkdownProseScroll(t *testing.T) {
+	t.Parallel()
 	src := proseFixture(10000)
 	a := &App{}
 	a.cfg.MarkdownMaxWidth = true
@@ -72,6 +73,7 @@ func TestMarkdownProseScroll(t *testing.T) {
 }
 
 func TestMarkdownProseCopyAcrossScreens(t *testing.T) {
+	t.Parallel()
 	src := proseFixture(2000)
 	tt := prosePreview(&App{}, &src)
 	tt.Frame()
@@ -99,6 +101,7 @@ func TestMarkdownProseCopyAcrossScreens(t *testing.T) {
 }
 
 func TestMarkdownProseKeepsPartialSelection(t *testing.T) {
+	t.Parallel()
 	src := proseFixture(2000)
 	tt := prosePreview(&App{}, &src)
 	tt.Frame()
@@ -123,6 +126,7 @@ func TestMarkdownProseKeepsPartialSelection(t *testing.T) {
 }
 
 func TestMarkdownProseFallback(t *testing.T) {
+	t.Parallel()
 	src := proseFixture(1400)
 	if indexMarkdownProse(src, parser.Default) == nil {
 		t.Fatal("fixture must optimize before appending markup")
@@ -142,6 +146,7 @@ func TestMarkdownProseFallback(t *testing.T) {
 }
 
 func TestMarkdownProseBufferChanges(t *testing.T) {
+	t.Parallel()
 	var d markdownDocument
 	buf := editor.NewBuffer(proseFixture(1500))
 	d.text(buf)
@@ -160,6 +165,7 @@ func TestMarkdownProseBufferChanges(t *testing.T) {
 }
 
 func TestMarkdownProseJumpToRepeatedHeading(t *testing.T) {
+	t.Parallel()
 	src := "## 重复\n\n" + proseFixture(1500) + "## 重复\n\n目标段落\n\n" + proseFixture(1500)
 	a := &App{}
 	tt := prosePreview(a, &src)
@@ -178,6 +184,7 @@ func TestMarkdownProseJumpToRepeatedHeading(t *testing.T) {
 }
 
 func TestMarkdownProseReflowKeepsReadingPosition(t *testing.T) {
+	t.Parallel()
 	src := strings.ReplaceAll(proseFixture(2000), "scrolling.", strings.Repeat("scrolling. ", 8)+"end")
 	a := &App{}
 	tt := prosePreview(a, &src)
@@ -206,6 +213,7 @@ func TestMarkdownProseReflowKeepsReadingPosition(t *testing.T) {
 }
 
 func TestMarkdownProseMatchesNormalLayout(t *testing.T) {
+	t.Parallel()
 	// A mix of wrapping text, short rows and headings crosses several page
 	// boundaries. Compare the real positions before and after scrolling.
 	var doc strings.Builder
@@ -253,6 +261,7 @@ func TestMarkdownProseMatchesNormalLayout(t *testing.T) {
 }
 
 func TestMarkdownProseSwitchesToRichContentAndBack(t *testing.T) {
+	t.Parallel()
 	src := proseFixture(1200)
 	a := &App{}
 	tt := prosePreview(a, &src)
@@ -271,6 +280,7 @@ func TestMarkdownProseSwitchesToRichContentAndBack(t *testing.T) {
 }
 
 func TestMarkdownProseSplitUsesLatestSnapshot(t *testing.T) {
+	t.Parallel()
 	a, dir := newMediaTestApp(t, map[string][]byte{"notes.md": []byte(proseFixture(1200))})
 	t.Cleanup(a.closePlugins)
 	path := filepath.Join(dir, "notes.md")
@@ -298,6 +308,7 @@ func TestMarkdownProseSplitUsesLatestSnapshot(t *testing.T) {
 }
 
 func TestMarkdownProseRejectsStaleSelection(t *testing.T) {
+	t.Parallel()
 	p := indexMarkdownProse(proseFixture(1200), parser.Default)
 	parts := []ui.SelectedText{{ID: 1, Text: "stale", Start: 1, End: 3}}
 	if text, md := p.selection(parts); text != "" || md != "" {

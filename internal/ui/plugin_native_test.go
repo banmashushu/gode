@@ -50,6 +50,7 @@ func (f *nativeTestForm) check(t *testing.T, events ...string) {
 }
 
 func TestNativeSurfaceCompositionReorderAndRejection(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("one", "标题", "old"), nativeTestInput("two", "名称", ""))
 	f.view.Focus("one")
 	f.tt.Frame()
@@ -99,6 +100,7 @@ func TestNativeSurfaceCompositionReorderAndRejection(t *testing.T) {
 }
 
 func TestNativeSurfaceFlushProtectsNewerDraft(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("path", "路径", ""))
 	f.view.Focus("")
 	f.tt.Frame()
@@ -135,6 +137,7 @@ func TestNativeSurfaceFlushProtectsNewerDraft(t *testing.T) {
 }
 
 func TestNativeSurfaceNeverReplaysRemovedOrReadOnlyDraft(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("name", "名称", "initial"))
 	f.view.Focus("name")
 	f.tt.Frame()
@@ -176,6 +179,7 @@ func (f *nativeTestForm) click(t *testing.T, label string) {
 }
 
 func TestNativeSurfaceTypedEventsAndKeyboard(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestWidgets()...)
 	f.click(t, "Enabled")
 	const change = "switch change {\"value\":true}"
@@ -214,6 +218,7 @@ func TestNativeSurfaceTypedEventsAndKeyboard(t *testing.T) {
 }
 
 func TestNativeSurfaceReadOnlyAndDisabledControls(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"document", "ancestor", "disabled", "undeclared", "busy"} {
 		t.Run(mode, func(t *testing.T) {
 			widgets := append(nativeTestWidgets(), nativeTestInput("name", "Name", ""))
@@ -256,6 +261,7 @@ func TestNativeSurfaceReadOnlyAndDisabledControls(t *testing.T) {
 }
 
 func TestNativeSurfaceNarrowScrollAndFocus(t *testing.T) {
+	t.Parallel()
 	children := []godeplugin.Node{{ID: "info", Type: "text", Props: godeplugin.NodeProps{Tone: "warning", Text: "Require confirmation"}}, {ID: "row", Type: "row", Props: godeplugin.NodeProps{Gap: 6}, Children: []godeplugin.Node{nativeTestInput("a", "Left", ""), nativeTestInput("b", "Right", "")}}}
 	for i := 0; i < 20; i++ {
 		children = append(children, nativeTestInput(fmt.Sprint(i), fmt.Sprintf("Field %d", i), ""))
@@ -300,6 +306,7 @@ func TestNativeSurfaceNarrowScrollAndFocus(t *testing.T) {
 }
 
 func TestNativeSurfaceBlurBeforeButtonAndCancelOnError(t *testing.T) {
+	t.Parallel()
 	for _, fail := range []bool{false, true} {
 		f := newNativeTestForm(nativeTestInput("user", "User", ""), nativeTestWidgets()[3])
 		f.view.Focus("user")
@@ -322,6 +329,7 @@ func TestNativeSurfaceBlurBeforeButtonAndCancelOnError(t *testing.T) {
 }
 
 func TestNativeSurfaceDraftCannotOverwriteOtherViewOnBlur(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("a", "Value", ""), nativeTestInput("b", "Other", ""))
 	f.view.Focus("a")
 	f.tt.Frame()
@@ -345,6 +353,7 @@ func TestNativeSurfaceDraftCannotOverwriteOtherViewOnBlur(t *testing.T) {
 }
 
 func TestNativeSurfaceReversingInFlightToggle(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestWidgets()[1])
 	f.click(t, "Enabled")
 	f.busy = true
@@ -360,6 +369,7 @@ func TestNativeSurfaceReversingInFlightToggle(t *testing.T) {
 }
 
 func TestNativeSurfacePointerSelectByID(t *testing.T) {
+	t.Parallel()
 	pick := nativeTestWidgets()[2]
 	pick.Props.Options = []godeplugin.Option{{ID: "x", Title: "Online"}, {ID: "y", Title: "Offline"}}
 	f := newNativeTestForm(pick)
@@ -374,6 +384,7 @@ func TestNativeSurfacePointerSelectByID(t *testing.T) {
 }
 
 func TestNativeSurfaceDetachedDraftCanBeRecoveredAndDiscarded(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("key", "Key", ""))
 	f.view.Focus("key")
 	f.tt.Frame()
@@ -391,6 +402,7 @@ func TestNativeSurfaceDetachedDraftCanBeRecoveredAndDiscarded(t *testing.T) {
 }
 
 func TestNativeSurfaceReparentedFieldRetainsKeyboard(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("id", "Editable", ""))
 	f.view.Focus("id")
 	f.tt.Frame()
@@ -403,6 +415,7 @@ func TestNativeSurfaceReparentedFieldRetainsKeyboard(t *testing.T) {
 }
 
 func TestNativeSurfaceEscapeKeepsSubmittedValue(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("field", "Name", ""))
 	f.view.Focus("field")
 	f.tt.Frame()
@@ -420,6 +433,7 @@ func TestNativeSurfaceEscapeKeepsSubmittedValue(t *testing.T) {
 }
 
 func TestNativeSurfaceRowGivesFreeWidthToGrowingInput(t *testing.T) {
+	t.Parallel()
 	field := nativeTestInput("a", "Editable", "")
 	field.Props.Grow = 1
 	row := godeplugin.Node{ID: "line", Type: "row", Props: godeplugin.NodeProps{Gap: 8}, Children: []godeplugin.Node{field, nativeTestWidgets()[3]}}
@@ -436,6 +450,7 @@ func TestNativeSurfaceRowGivesFreeWidthToGrowingInput(t *testing.T) {
 }
 
 func TestNativeSurfaceStaleQueuedActionIsNotSent(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("a", "Text", ""), nativeTestWidgets()[3])
 	f.view.Focus("a")
 	f.tt.Frame()
@@ -451,6 +466,7 @@ func TestNativeSurfaceStaleQueuedActionIsNotSent(t *testing.T) {
 }
 
 func TestNativeSurfaceCompositionDuringStructuralRefresh(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("a", "Text", ""))
 	f.view.Focus("a")
 	f.tt.Frame()
@@ -467,6 +483,7 @@ func TestNativeSurfaceCompositionDuringStructuralRefresh(t *testing.T) {
 }
 
 func TestNativeSurfaceFocusFallbackAndReadOnlyCopy(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestWidgets()...)
 	f.view.Focus("")
 	f.tt.Frame()
@@ -487,6 +504,7 @@ func TestNativeSurfaceFocusFallbackAndReadOnlyCopy(t *testing.T) {
 }
 
 func TestNativeSurfaceSplitViewsKeepDraftsPrivate(t *testing.T) {
+	t.Parallel()
 	var left, right nativeSurfaceView
 	root := nativeTestInput("same", "Field", "")
 	var edits []string
@@ -518,6 +536,7 @@ func TestNativeSurfaceSplitViewsKeepDraftsPrivate(t *testing.T) {
 }
 
 func TestNativeSurfaceOversizeLocalEventIsNeverEmitted(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("value", "Value", ""))
 	f.view.fields["value"].text = string(make([]byte, godeplugin.MaxViewBytes/4))
 	pending, err := f.view.Flush(f.emit)
@@ -528,6 +547,7 @@ func TestNativeSurfaceOversizeLocalEventIsNeverEmitted(t *testing.T) {
 }
 
 func TestNativeSurfacePendingCompositionDoesNotUnlockBusyActions(t *testing.T) {
+	t.Parallel()
 	f := newNativeTestForm(nativeTestInput("a", "Text", ""), nativeTestWidgets()[3])
 	f.view.Focus("a")
 	f.tt.Frame()
@@ -540,4 +560,41 @@ func TestNativeSurfacePendingCompositionDoesNotUnlockBusyActions(t *testing.T) {
 	f.busy = false
 	f.tt.Frame()
 	f.check(t)
+}
+
+func TestNativeSurfaceClosableTabs(t *testing.T) {
+	t.Parallel()
+	f := newNativeTestForm(godeplugin.Node{
+		ID:     "open_tabs",
+		Type:   "tabs",
+		Events: []string{"select", "tabs.close"},
+		Props: godeplugin.NodeProps{
+			Selected: "a",
+			Closable: true,
+			Items: []godeplugin.Option{
+				{ID: "a", Title: "Issue-A"},
+				{ID: "b", Title: "Issue-B"},
+			},
+		},
+	})
+	f.tt.Frame()
+	rB, ok := f.tt.Find("Issue-B")
+	if !ok {
+		t.Fatalf("expected Issue-B tab in %v", f.tt.Texts())
+	}
+	// Clicking title selects Issue-B
+	f.tt.ClickAt(rB.X+rB.W/2, rB.Y+rB.H/2)
+	f.check(t, `open_tabs select {"id":"b"}`)
+	f.view.Resolve("open_tabs", nil)
+	f.root.Children[0].Props.Selected = "b"
+	f.tt.Frame()
+
+	// Clicking the inline close icon on the right of Issue-A emits tabs.close (not select!)
+	rA, ok := f.tt.Find("Issue-A")
+	if !ok {
+		t.Fatalf("expected Issue-A tab in %v", f.tt.Texts())
+	}
+	// Close box sits 6px gap to the right of Issue-A text, 16px wide.
+	f.tt.ClickAt(rA.X+rA.W+14, rA.Y+rA.H/2)
+	f.check(t, `open_tabs select {"id":"b"}`, `open_tabs tabs.close {"id":"a"}`)
 }

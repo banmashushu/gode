@@ -197,9 +197,24 @@ func summarizeActivity(blocks []ai.ContentBlock, live bool) activitySummary {
 	switch {
 	case len(reads) == len(blocks):
 		if UILocale() == "en" {
-			s.label = fmt.Sprintf("Explored %d items", len(reads))
-			if len(reads) == 1 {
-				s.label = "Explored 1 item"
+			planCount := 0
+			for _, t := range reads {
+				if ai.ClassifyTool(t.Name, "").Category == "plan" {
+					planCount++
+				}
+			}
+			if planCount == len(reads) {
+				if len(reads) == 1 {
+					s.label = "Updated task checklist"
+				} else {
+					s.label = fmt.Sprintf("Updated task checklist (%d)", len(reads))
+				}
+			} else {
+				nonPlan := len(reads) - planCount
+				s.label = fmt.Sprintf("Explored %d items", nonPlan)
+				if nonPlan == 1 {
+					s.label = "Explored 1 item"
+				}
 			}
 		} else {
 			s.label = ai.SummarizeReadOnlyTools(reads)

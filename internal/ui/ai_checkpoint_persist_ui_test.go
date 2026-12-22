@@ -13,6 +13,7 @@ import (
 )
 
 func TestAISidebarRestoresReviewTrayAndCheckpointRestoreButtonAcrossRestart(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	cpStorePath := filepath.Join(t.TempDir(), "ws-ai-checkpoints.json.gz")
 	sessDir := t.TempDir()

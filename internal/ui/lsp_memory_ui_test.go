@@ -16,6 +16,7 @@ import (
 )
 
 func TestPreviewTabReplacementClosesOldDocumentNoLeak(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	var paths []string
 	for i := 1; i <= 4; i++ {
@@ -56,6 +57,7 @@ func TestPreviewTabReplacementClosesOldDocumentNoLeak(t *testing.T) {
 }
 
 func TestUIGoplsMemorySettingsAndScopeModal(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	for _, rel := range []string{"app/a.go", "cmd/serve/main.go", "pkg/util/u.go", "docs/readme.md"} {
 		full := filepath.Join(ws, filepath.FromSlash(rel))
@@ -168,6 +170,7 @@ func TestUIGoplsMemorySettingsAndScopeModal(t *testing.T) {
 //  4. Returning focus wakes window 1's gopls seamlessly with a fresh PID
 //  5. Switching GOMEMLIMIT profile restarts only window 1 without touching window 2
 func TestLiveDualWindowGoplsIsolationRSSAndHibernate(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("GODE_LIVE_GOPLS_TEST") != "1" {
 		t.Skip("set GODE_LIVE_GOPLS_TEST=1 to run live dual-window gopls verification")
 	}

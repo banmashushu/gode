@@ -13,6 +13,7 @@ import (
 )
 
 func TestMCPControlCenterGlobalGatewayFourClientsAndSourceFilter(t *testing.T) {
+	t.Parallel()
 	wsA := t.TempDir()
 	wsB := t.TempDir()
 	engA, err := engine.New(wsA, "gui")

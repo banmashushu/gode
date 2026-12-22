@@ -180,6 +180,7 @@ func TestSurfaceToolRoutingAndLifecycle(t *testing.T) {
 }
 
 func TestSurfaceConcurrentPanelAndEditorPaging(t *testing.T) {
+	t.Parallel()
 	a := new(App)
 	editor, side, dock := &gridPager{}, &gridPager{}, &gridPager{}
 	a.trackGrid(editor)

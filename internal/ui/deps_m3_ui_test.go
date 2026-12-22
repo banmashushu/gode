@@ -16,6 +16,7 @@ import (
 )
 
 func TestDepsM3SidebarRenderingFilteringAndOutputDrawer(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/demo\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {}\n",
@@ -301,6 +302,7 @@ func (s *stubDepsProvider) CheckUpdates(context.Context, deps.ModuleDescriptor) 
 }
 
 func TestDepsM3GraphDecorationMergeAndToolchainEnv(t *testing.T) {
+	t.Parallel()
 	// 1. Verify applyOutdatedToGraph, applyVulnsToGraph, and preserveGraphDecorations.
 	oldGraph := &deps.DependencyGraph{
 		Nodes: []*deps.DependencyNode{
@@ -385,6 +387,7 @@ func TestDepsM3GraphDecorationMergeAndToolchainEnv(t *testing.T) {
 }
 
 func TestDepsM3SettingsToolchainPersistence(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/tc\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {}\n",
@@ -473,6 +476,7 @@ func TestDepsM3SettingsToolchainPersistence(t *testing.T) {
 }
 
 func TestDepsM3MultiModuleAndEmptyStateRendering(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"README.md": "# empty workspace\n",
 	})

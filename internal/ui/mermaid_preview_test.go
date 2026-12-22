@@ -15,6 +15,7 @@ import (
 )
 
 func TestLocalMermaidPreview(t *testing.T) {
+	t.Parallel()
 	diagram := "gantt\n    title 版本排期\n    设计评审 :done, design, 2026-12-11, 1d\n    实现 :active, after design, 2d\n"
 	flow := "flowchart LR\nA --> B"
 	doc := "# Roadmap\n\n" + "```mermaid\n" + diagram + "```\n\n" + "```mermaid\n" + flow + "\n```\n\n```go\nvar unchanged = true\n```\n"
@@ -42,6 +43,7 @@ func TestLocalMermaidPreview(t *testing.T) {
 }
 
 func TestMermaidAssetsAreLocal(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		path, content string
 		status        int
@@ -57,6 +59,7 @@ func TestMermaidAssetsAreLocal(t *testing.T) {
 }
 
 func TestMermaidPreservesRawFile(t *testing.T) {
+	t.Parallel()
 	src := "sequenceDiagram\nA->>B: hello\n```\n![image](https://example.org)\n"
 	app := &App{}
 	tt := ui.NewTester(func(c *ui.Context) {

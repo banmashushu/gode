@@ -11,6 +11,7 @@ import (
 )
 
 func TestErrorLogsPanelAndStatusBarBadge(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	initPath := filepath.Join(ws, "init.go")
 	if err := os.WriteFile(initPath, []byte("package main\nfunc main() {}\n"), 0o644); err != nil {

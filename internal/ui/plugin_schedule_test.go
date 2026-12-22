@@ -14,6 +14,7 @@ import (
 )
 
 func TestPluginScheduleBars(t *testing.T) {
+	t.Parallel()
 	s := &godeplugin.ScheduleView{
 		Days: []godeplugin.ScheduleDay{
 			{Date: "2026-12-18"}, {Date: "2026-12-21"}, {Date: "2026-12-22"},
@@ -101,6 +102,7 @@ func TestPluginScheduleDocument(t *testing.T) {
 }
 
 func TestPluginScheduleMonthScroll(t *testing.T) {
+	t.Parallel()
 	s := &godeplugin.ScheduleView{Period: "month", Today: "2026-12-14"}
 	for day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC); day.Month() == time.December; day = day.AddDate(0, 0, 1) {
 		if day.Weekday() != time.Sunday && day.Weekday() != time.Saturday {

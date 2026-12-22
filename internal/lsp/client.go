@@ -649,6 +649,69 @@ func compareNaturalPath(a, b string) int {
 	return strings.Compare(a, b)
 }
 
+type fallbackGlobSpec struct {
+	parent   string
+	wildcard string
+	suffix   string
+}
+
+type fallbackGlobCacheEntry struct {
+	modUnixNano int64
+	matches     []string
+}
+
+var (
+	fallbackGlobMu    sync.Mutex
+	fallbackGlobCache = map[string]fallbackGlobCacheEntry{}
+)
+
+// expandFallbackGlob caches wildcard directory listings keyed by the parent
+// directory's mtime so repeated ResolveBinary calls do not re-read large
+// directories (such as /opt/homebrew/opt) while still seeing newly created
+// version directories or subdirectories immediately.
+func expandFallbackGlob(spec fallbackGlobSpec) []string {
+	info, err := os.Stat(spec.parent)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	modNano := info.ModTime().UnixNano()
+	key := spec.parent + "\x00" + spec.wildcard
+
+	fallbackGlobMu.Lock()
+	ent, ok := fallbackGlobCache[key]
+	fallbackGlobMu.Unlock()
+
+	var matchedRoots []string
+	if ok && ent.modUnixNano == modNano {
+		matchedRoots = ent.matches
+	} else {
+		raw, gerr := filepath.Glob(filepath.Join(spec.parent, spec.wildcard))
+		if gerr == nil && len(raw) > 0 {
+			sort.Slice(raw, func(i, j int) bool {
+				return compareNaturalPath(raw[i], raw[j]) > 0
+			})
+			matchedRoots = raw
+		}
+		fallbackGlobMu.Lock()
+		if len(fallbackGlobCache) > 64 {
+			clear(fallbackGlobCache)
+		}
+		fallbackGlobCache[key] = fallbackGlobCacheEntry{
+			modUnixNano: modNano,
+			matches:     matchedRoots,
+		}
+		fallbackGlobMu.Unlock()
+	}
+	if len(matchedRoots) == 0 {
+		return nil
+	}
+	out := make([]string, len(matchedRoots))
+	for i, root := range matchedRoots {
+		out[i] = filepath.Join(root, spec.suffix)
+	}
+	return out
+}
+
 func findToolFallback(name string) string {
 	var dirs []string
 	if goroot := strings.TrimSpace(os.Getenv("GOROOT")); goroot != "" {
@@ -701,36 +764,31 @@ func findToolFallback(name string) string {
 
 	// Probe version-managed Go (GoLand/golang.org/dl ~/sdk/go*, mise, gvm, asdf,
 	// goenv, Homebrew keg-only go@*) and Node.js (nvm / fnm) installations newest first.
-	var globPatterns []string
+	var globSpecs []fallbackGlobSpec
 	if home != "" {
-		globPatterns = append(globPatterns,
-			filepath.Join(home, "sdk", "go*", "bin"),
-			filepath.Join(home, ".local", "share", "mise", "installs", "go", "*", "bin"),
-			filepath.Join(home, ".gvm", "gos", "go*", "bin"),
-			filepath.Join(home, ".asdf", "installs", "golang", "*", "go", "bin"),
-			filepath.Join(home, ".goenv", "versions", "*", "bin"),
+		globSpecs = append(globSpecs,
+			fallbackGlobSpec{filepath.Join(home, "sdk"), "go*", "bin"},
+			fallbackGlobSpec{filepath.Join(home, ".local", "share", "mise", "installs", "go"), "*", "bin"},
+			fallbackGlobSpec{filepath.Join(home, ".gvm", "gos"), "go*", "bin"},
+			fallbackGlobSpec{filepath.Join(home, ".asdf", "installs", "golang"), "*", filepath.Join("go", "bin")},
+			fallbackGlobSpec{filepath.Join(home, ".goenv", "versions"), "*", "bin"},
 		)
 	}
-	globPatterns = append(globPatterns,
-		"/opt/homebrew/opt/go@*/bin",
-		"/opt/homebrew/opt/go@*/libexec/bin",
-		"/usr/local/opt/go@*/bin",
-		"/usr/local/opt/go@*/libexec/bin",
+	globSpecs = append(globSpecs,
+		fallbackGlobSpec{"/opt/homebrew/opt", "go@*", "bin"},
+		fallbackGlobSpec{"/opt/homebrew/opt", "go@*", filepath.Join("libexec", "bin")},
+		fallbackGlobSpec{"/usr/local/opt", "go@*", "bin"},
+		fallbackGlobSpec{"/usr/local/opt", "go@*", filepath.Join("libexec", "bin")},
 	)
 	if home != "" {
-		globPatterns = append(globPatterns,
-			filepath.Join(home, ".nvm", "versions", "node", "*", "bin"),
-			filepath.Join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin"),
-			filepath.Join(home, "Library", "Application Support", "fnm", "node-versions", "*", "installation", "bin"),
+		globSpecs = append(globSpecs,
+			fallbackGlobSpec{filepath.Join(home, ".nvm", "versions", "node"), "*", "bin"},
+			fallbackGlobSpec{filepath.Join(home, ".local", "share", "fnm", "node-versions"), "*", filepath.Join("installation", "bin")},
+			fallbackGlobSpec{filepath.Join(home, "Library", "Application Support", "fnm", "node-versions"), "*", filepath.Join("installation", "bin")},
 		)
 	}
-	for _, pat := range globPatterns {
-		if matches, gerr := filepath.Glob(pat); gerr == nil && len(matches) > 0 {
-			sort.Slice(matches, func(i, j int) bool {
-				return compareNaturalPath(matches[i], matches[j]) > 0
-			})
-			dirs = append(dirs, matches...)
-		}
+	for _, spec := range globSpecs {
+		dirs = append(dirs, expandFallbackGlob(spec)...)
 	}
 	for _, dir := range dirs {
 		if p := findExecutableInDir(dir, name); p != "" {

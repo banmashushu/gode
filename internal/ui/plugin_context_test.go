@@ -8,6 +8,7 @@ import (
 )
 
 func TestPluginDeferredWorkflowPreservesEdits(t *testing.T) {
+	t.Parallel()
 	a := new(App)
 	loading := &pluginContextLoad{pluginID: "example"}
 	m := &a.plugins.wfModal
@@ -30,6 +31,7 @@ func TestPluginDeferredWorkflowPreservesEdits(t *testing.T) {
 }
 
 func TestPluginDeferredAIRespectsSession(t *testing.T) {
+	t.Parallel()
 	a := new(App)
 	load := &pluginContextLoad{session: "first", forAI: true}
 	a.ai.contextLoad = load
@@ -54,6 +56,7 @@ func TestPluginDeferredAIRespectsSession(t *testing.T) {
 }
 
 func TestPluginRefreshMarksOnlyRelatedDocuments(t *testing.T) {
+	t.Parallel()
 	a := new(App)
 	for _, uri := range []string{"jira/EX-1", "jira/EX-10", "workload/week/2026-12-14", "time/EX-1"} {
 		a.plugins.tabs = append(a.plugins.tabs, &pluginDocTab{PluginID: "example", URI: "gode-plugin://example/" + uri})

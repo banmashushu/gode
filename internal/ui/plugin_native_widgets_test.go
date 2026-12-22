@@ -26,6 +26,7 @@ func makeWidgetTestPNG(t *testing.T, w, h int) []byte {
 }
 
 func TestPluginMarkdownURLValidation(t *testing.T) {
+	t.Parallel()
 	if got, ok := validatePluginMarkdownURL("https://example.com/docs?a=1"); !ok || got != "https://example.com/docs?a=1" {
 		t.Fatalf("valid https URL rejected: %q %v", got, ok)
 	}
@@ -46,6 +47,7 @@ func TestPluginMarkdownURLValidation(t *testing.T) {
 }
 
 func TestDecodePluginRGBARejectsOversizedImageBeforeFullDecode(t *testing.T) {
+	t.Parallel()
 	okPNG := makeWidgetTestPNG(t, 16, 16)
 	rgba, err := decodePluginRGBA(okPNG, []string{"png"}, 64, 1024)
 	if err != nil || rgba.Bounds().Dx() != 16 || rgba.Bounds().Dy() != 16 {
@@ -66,6 +68,7 @@ func TestDecodePluginRGBARejectsOversizedImageBeforeFullDecode(t *testing.T) {
 }
 
 func TestNativeWidgetsRenderSyncAndEmitNamespacedEvents(t *testing.T) {
+	t.Parallel()
 	half := 0.4
 	imgB64 := base64.StdEncoding.EncodeToString(makeWidgetTestPNG(t, 8, 8))
 	root := &gp.Node{

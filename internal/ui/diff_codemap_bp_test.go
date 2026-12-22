@@ -18,6 +18,7 @@ import (
 )
 
 func TestDiffViewUndoAfterRevertToZeroDiff(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
@@ -104,6 +105,7 @@ func TestDiffViewUndoAfterRevertToZeroDiff(t *testing.T) {
 }
 
 func TestBreakpointsModalAndCodeNavigationMap(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	codeAbs := filepath.Join(ws, "service.go")
 	src := `package svc
@@ -180,6 +182,7 @@ func ValidateOrder() bool {
 }
 
 func TestDiffTabIDEAEditableLiveEditSaveRevertAndModeToggle(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
@@ -309,6 +312,7 @@ func TestDiffTabIDEAEditableLiveEditSaveRevertAndModeToggle(t *testing.T) {
 }
 
 func TestEditableDiffRevertHunkPersistsAndClearsGitStatus(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()

@@ -14,6 +14,7 @@ import (
 // panel once, but while it stays paused, unrelated engine changes (gopls diagnostics,
 // debuggee output, breakpoint toggles) must not yank the user back from the Terminal tab.
 func TestPausedDebuggerDoesNotHijackTerminalTab(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mainPath := filepath.Join(ws, "main.go")
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/hijack\n\ngo 1.22\n"), 0o644); err != nil {

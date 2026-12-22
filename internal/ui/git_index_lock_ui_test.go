@@ -13,6 +13,7 @@ import (
 )
 
 func TestGitIndexLockSidebarBannerAndToastUnlockRetry(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()

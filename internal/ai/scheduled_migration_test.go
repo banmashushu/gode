@@ -5,12 +5,42 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"gode/internal/engine"
 )
+
+func TestCanonicalSchedulePathRecoversCaseAndMissingLeaf(t *testing.T) {
+	root := t.TempDir()
+	mixed := filepath.Join(root, "MixedCaseDir")
+	if err := os.MkdirAll(mixed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := canonicalSchedulePath(mixed)
+	wantBase := "MixedCaseDir"
+	if runtime.GOOS == "windows" {
+		wantBase = "mixedcasedir"
+	}
+	if filepath.Base(want) != wantBase {
+		t.Fatalf("expected %s basename, got %q", wantBase, want)
+	}
+	lower := filepath.Join(root, "mixedcasedir")
+	if info1, err1 := os.Stat(mixed); err1 == nil {
+		if info2, err2 := os.Stat(lower); err2 == nil && os.SameFile(info1, info2) {
+			if got := canonicalSchedulePath(lower); got != want {
+				t.Fatalf("case-insensitive canonicalSchedulePath(%q) = %q, want %q", lower, got, want)
+			}
+			missing := filepath.Join(lower, "future", "leaf")
+			wantMissing := filepath.Join(want, "future", "leaf")
+			if got := canonicalSchedulePath(missing); got != wantMissing {
+				t.Fatalf("missing leaf canonicalSchedulePath(%q) = %q, want %q", missing, got, wantMissing)
+			}
+		}
+	}
+}
 
 func TestScheduleAliasAdoptsOldStoreWithoutMovingWorktrees(t *testing.T) {
 	base, real := canonicalSchedulePath(t.TempDir()), canonicalSchedulePath(t.TempDir())

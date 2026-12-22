@@ -137,19 +137,19 @@ func ClassifyTool(rawName, inputJSON string) ToolMeta {
 	case "debug_list_breakpoints", "debug_state":
 		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "查看调试状态", ReadOnly: true}
 	case "update_plan", "TodoWrite", "update_steps":
-		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "更新任务计划", ReadOnly: true}
+		return ToolMeta{CanonicalName: canon, Category: "plan", Verb: "更新任务计划", ReadOnly: true}
 	case "TaskCreate":
-		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "创建任务步骤", Target: strArg("subject", "title"), ReadOnly: true}
+		return ToolMeta{CanonicalName: canon, Category: "plan", Verb: "创建任务步骤", Target: strArg("subject", "title"), ReadOnly: true}
 	case "TaskUpdate":
-		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "更新任务进度", Target: strArg("subject", "status"), ReadOnly: true}
+		return ToolMeta{CanonicalName: canon, Category: "plan", Verb: "更新任务进度", Target: strArg("subject", "status"), ReadOnly: true}
 	case "TaskList", "TaskGet":
-		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "查看任务列表", ReadOnly: true}
+		return ToolMeta{CanonicalName: canon, Category: "plan", Verb: "查看任务列表", ReadOnly: true}
 	case "EnterPlanMode":
-		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "进入规划模式", ReadOnly: true}
+		return ToolMeta{CanonicalName: canon, Category: "plan", Verb: "进入规划模式", ReadOnly: true}
 	case "ExitPlanMode":
-		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "提交实施规划", ReadOnly: true}
+		return ToolMeta{CanonicalName: canon, Category: "plan", Verb: "提交实施规划", ReadOnly: true}
 	case "ask_user_question", "AskUserQuestion":
-		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "等待用户回答", Target: strArg("header", "question"), ReadOnly: true}
+		return ToolMeta{CanonicalName: canon, Category: "meta", Verb: "等待用户回答", Target: strArg("header", "question"), ReadOnly: true}
 
 	// --- Side-effect / mutating tools ---
 	case "editor_edit", "Edit":
@@ -287,7 +287,7 @@ func (t *ToolCallBlock) CommandText() (text string, shell bool) {
 // SummarizeReadOnlyTools builds the compact 1-line summary for a collapsed group
 // of consecutive read-only tool calls (e.g. "已探索 4 个文件 · 2 次 LSP 查询 · 1 次搜索").
 func SummarizeReadOnlyTools(tools []*ToolCallBlock) string {
-	var reads, searches, lsps, gits, others int
+	var reads, searches, lsps, gits, plans, others int
 	for _, t := range tools {
 		if t == nil {
 			continue
@@ -302,6 +302,8 @@ func SummarizeReadOnlyTools(tools []*ToolCallBlock) string {
 			lsps++
 		case "git_read":
 			gits++
+		case "plan":
+			plans++
 		default:
 			others++
 		}
@@ -318,6 +320,17 @@ func SummarizeReadOnlyTools(tools []*ToolCallBlock) string {
 	}
 	if gits > 0 {
 		parts = append(parts, fmt.Sprintf("%d 次 Git 查询", gits))
+	}
+	if plans > 0 {
+		if len(parts) == 0 && others == 0 && plans == 1 {
+			if len(tools) == 1 && tools[0] != nil {
+				if verb := ClassifyTool(tools[0].Name, "").Verb; verb != "" {
+					return verb
+				}
+			}
+			return "更新任务计划"
+		}
+		parts = append(parts, fmt.Sprintf("更新了 %d 次任务进度", plans))
 	}
 	if others > 0 {
 		parts = append(parts, fmt.Sprintf("%d 次只读查询", others))

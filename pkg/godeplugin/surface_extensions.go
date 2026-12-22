@@ -97,16 +97,19 @@ func (r EventResult) RequestedEffects() []Effect {
 // Effects are requests for a host decision, not RPC methods exposed to a page.
 // Only the immediate result of a native user activation can request one.
 type Effect struct {
-	ID         string   `json:"id"`
-	Type       string   `json:"type"`
-	Mode       string   `json:"mode,omitempty"`
-	Extensions []string `json:"extensions,omitempty"`
-	RootID     string   `json:"rootId,omitempty"`
-	Path       string   `json:"path,omitempty"`
-	Cursor     string   `json:"cursor,omitempty"`
-	Limit      int      `json:"limit,omitempty"`
-	Key        string   `json:"key,omitempty"`
-	Value      string   `json:"value,omitempty"`
+	ID          string   `json:"id"`
+	Type        string   `json:"type"`
+	Mode        string   `json:"mode,omitempty"`
+	Extensions  []string `json:"extensions,omitempty"`
+	RootID      string   `json:"rootId,omitempty"`
+	Path        string   `json:"path,omitempty"`
+	Cursor      string   `json:"cursor,omitempty"`
+	Limit       int      `json:"limit,omitempty"`
+	Key         string   `json:"key,omitempty"`
+	Value       string   `json:"value,omitempty"`
+	ActionID    string   `json:"actionId,omitempty"`
+	Payload     string   `json:"payload,omitempty"`
+	DocumentURI string   `json:"documentUri,omitempty"`
 }
 
 type EffectResult struct {
@@ -146,6 +149,8 @@ func (e Effect) Capability() string {
 		return CapabilityWorkspacePick
 	case "storage.get", "storage.set", "storage.delete":
 		return CapabilityStorage
+	case "plugin.action":
+		return CapabilityAction
 	}
 	return ""
 }
@@ -201,9 +206,10 @@ func (e Effect) Validate() error {
 	workspace := e.RootID != "" || e.Path != "" || e.Cursor != "" || e.Limit != 0
 	pick := e.Mode != "" || len(e.Extensions) > 0
 	storage := e.Key != "" || e.Value != ""
+	action := e.ActionID != "" || e.Payload != "" || e.DocumentURI != ""
 	switch e.Type {
 	case "workspace.list":
-		if pick || storage || e.Limit < 0 || e.Limit > 100 || len(e.Path) > 1024 || strings.ContainsAny(e.Path, "\\:\x00") || e.RootID == "" && e.Path != "" ||
+		if pick || storage || action || e.Limit < 0 || e.Limit > 100 || len(e.Path) > 1024 || strings.ContainsAny(e.Path, "\\:\x00") || e.RootID == "" && e.Path != "" ||
 			e.RootID != "" && !ValidSurfaceID(e.RootID) || e.Cursor != "" && !ValidSurfaceID(e.Cursor) {
 			return viewError(CodeValidation, "Invalid workspace list")
 		}
@@ -215,7 +221,7 @@ func (e Effect) Validate() error {
 			}
 		}
 	case "workspace.pick":
-		if workspace || storage || e.Mode != "read" || len(e.Extensions) == 0 || len(e.Extensions) > 16 {
+		if workspace || storage || action || e.Mode != "read" || len(e.Extensions) == 0 || len(e.Extensions) > 16 {
 			return viewError(CodeValidation, "Only read-only selection is supported")
 		}
 		for _, ext := range e.Extensions {
@@ -223,8 +229,24 @@ func (e Effect) Validate() error {
 				return viewError(CodeValidation, "Invalid file extension")
 			}
 		}
+	case "plugin.action":
+		hasControl := func(s string) bool {
+			for _, r := range s {
+				if r < 0x20 || r == 0x7f {
+					return true
+				}
+			}
+			return false
+		}
+		trimmedAction := strings.TrimSpace(e.ActionID)
+		if pick || workspace || storage || trimmedAction == "" || trimmedAction != e.ActionID || len(e.ActionID) > 128 ||
+			hasControl(e.ActionID) || hasControl(e.DocumentURI) ||
+			!utf8.ValidString(e.ActionID) || !utf8.ValidString(e.Payload) || !utf8.ValidString(e.DocumentURI) ||
+			len(e.Payload) > 4096 || len(e.DocumentURI) > 1024 {
+			return viewError(CodeValidation, "Invalid plugin action request")
+		}
 	default:
-		if pick || workspace || !editorID.MatchString(e.Key) || len(e.Value) > 8192 || e.Type != "storage.set" && e.Value != "" {
+		if pick || workspace || action || !editorID.MatchString(e.Key) || len(e.Value) > 8192 || e.Type != "storage.set" && e.Value != "" {
 			return viewError(CodeValidation, "Invalid storage request")
 		}
 	}

@@ -27,6 +27,7 @@ func (b proposalTestBackend) RunTurn(_ context.Context, _ ai.TurnRequest, emit f
 }
 
 func TestConversationalScheduleReviewAndCreate(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	eng, err := engine.New(root, "gui")
 	if err != nil {
@@ -105,6 +106,7 @@ func TestConversationalScheduleReviewAndCreate(t *testing.T) {
 }
 
 func TestConversationalAutomaticScheduleRequiresExplicitCreate(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	eng, err := engine.New(root, "gui")
 	if err != nil {

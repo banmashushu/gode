@@ -85,12 +85,13 @@
 | `menus/1`、`keybindings/1` | 各自独立协商，缺失时隐藏对应入口，命令仍可从命令面板调用 |
 | `events/1` | 订阅受限的宿主状态通知。未协商时照常响应用户请求，不发送订阅通知 |
 | `workspace.pick/1`、`workspace.list/1`、`storage/1` | 可选宿主服务，分别开放选择额外资源、列出授权目录与插件私有存储。首版表格编辑不依赖这些能力 |
+| `action/1` | 可选宿主服务，允许原生按钮通过 `plugin.action` 效果安全派发插件 `action/execute` 动作（如触发 AI、工作流、虚拟文档与外链） |
 
 - 按清单顺序选择首个可用渲染器。`native` 隐含 `ui.native/1`，`webview` 隐含 `ui.webview/1`，每个渲染器的 `requires` 必须全部满足。未知能力仅淘汰依赖它的候选。WebView 还需系统支持、资源校验通过和单独授权。没有可用候选时不发送文件。
 - 新增权限 `document:read`、`document:write`、`ui:webview` 和 `storage:read-write`。使用[已授予权限](../internal/plugins/manager.go)与清单声明的交集。市场安装记录缺失时，新能力默认不授权。开发插件也要经过信任确认。文件授权绑定插件、工作区、文档和会话，不能拿旧的 `workspace:read` 自动换取写入权限。
 - 无文档读权限则不可打开。缺写权限、外部只读文件或用户选择只读时，宿主只发 `mode: "read"`，禁止编辑事件和保存。插件不能支持只读时可拒绝打开。面板不会随焦点变化自动收到当前文件。
 - 新旧双方任一缺少能力列表，按原 v1 运行，不试探调用新方法。新宿主校验握手返回的协议版本。老插件遗漏版本时只走旧路径。仅依赖新界面的插件在发版时把首个支持版本写入 `engines.gode` 与市场 `minGodeVersion`，并在初始化时检测能力。示例不虚构尚未发布的最低版本。旧宿主可能忽略未知清单字段，插件不能依靠清单自动获得权限。
-- 保留 `action/execute`。菜单调用可附加 `context: {providerId, sessionId?, viewId?, documentId?}`，只传宿主签发的标识。结果可选 `openSurface: {providerId}` 请求打开本插件面板或为本次选中的文件启动匹配编辑器，宿主重做权限和选择器校验。已有 `openDocumentUri` 仍表示虚拟文档，禁止用它传本地路径来代替授权。
+- 保留 `action/execute`。菜单调用可附加 `context: {providerId, sessionId?, viewId?, documentId?}`，只传宿主签发的标识。结果可选 `openSurface: {providerId}` 请求打开本插件面板或为本次选中的文件启动匹配编辑器，宿主重做权限和选择器校验。已有 `openDocumentUri` 仍表示虚拟文档，禁止用它传本地路径来代替授权。`ViewItem`、`LinkedItem` 与 `ScheduleTask` 可附带可选 `clickAction` 字段（保留 `documentUri` 兼容旧宿主），支持点击直连 `action/execute`（如聚焦面板）。宿主对 `openUrl` 与侧栏 `open_browser` 强制校验仅允许 `http`/`https` 绝对地址。
 
 ### 2.3 可选的运行时入口清单
 
@@ -286,6 +287,7 @@ SDK 根据注册函数自动生成入口清单。宿主按入口缩小进程的�
 | `workspace.list` | `workspace:read`。不带参数列出工作区根目录。之后使用 `rootId` 和相对目录 `path`，可传 `cursor` 和 `limit`，默认 50 项，最多 100 项。单目录超过 50,000 项拒绝扫描。跳过隐藏项、非普通项和符号链接 | `entries[]` 返回 `id, name, kind, size?`，有下一页时返回 `next`。仅元信息 |
 | `workspace.pick` | `document:read`。要求 `mode: "read"` 和 1 至 16 个扩展名。系统选择器确认后，重新校验目录、文件身份和本插件的后缀匹配 | 返回不透明 ID、名称、类型与大小。宿主在 30 秒内消费一次选择，在独立只读标签复用 `surface/open` 和分块快照。没有按 ID 任意读写的接口 |
 | `storage.get`、`storage.set`、`storage.delete` | `storage:read-write`。按插件和工作区隔离，键符合本地 ID 规则。单个字符串最多 8 KiB，最多 256 键，序列化合计 64 KiB | `found`、`value?`。个人偏好保存在插件私有目录。禁止存放凭据 |
+| `plugin.action` | 需协商 `action/1`，仅限原生 `button` 的 `activate` 触发。`actionId` 非空、无首尾空白与控制字符、≤ 128 字节；`payload` ≤ 4 KiB；`documentUri` ≤ 1 KiB；均须合法 UTF-8。宿主交由标准 `action/execute` 链路执行权限与 `http`/`https` 外链校验 | `{ "ok": true }`（动作本身由宿主异步派发） |
 
 [订阅服务](../internal/plugins/surface_events.go)在视图成功挂载后下发订阅。窗口、工作区与文档范围独立，目录变化只提示 `changed`，文档事件提供不透明标识和版本。相同主题和范围的通知可在 100 毫秒内合并，队列最多 256 项。写入前再校验订阅代次，溢出或序号跳跃时以 `resync` 提醒重新读取状态。关闭最后一个视图取消订阅。主项目变化后更换扩展进程。附加目录变化撤销原有工作区授权和面板，仍然挂载的文件保留编辑历史。
 

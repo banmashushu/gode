@@ -30,6 +30,7 @@ func waitCondition(t *testing.T, timeout time.Duration, desc string, pred func()
 }
 
 func TestBreakpointsModalM1ControlsAndSpecEditing(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/bpm1\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {\n\tx := 1\n\ty := x + 1\n\tz := y + 1\n\tw := z + 1\n\tv := w + 1\n\t_ = v\n}\n",
@@ -171,6 +172,7 @@ func TestBreakpointsModalM1ControlsAndSpecEditing(t *testing.T) {
 }
 
 func TestDebugPanelM1WatchToolbarMuteAndSetVariableUI(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/dbgm1\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {\n\tcount := 7\n\t_ = count\n}\n",

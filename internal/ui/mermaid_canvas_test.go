@@ -10,6 +10,7 @@ import (
 )
 
 func TestMermaidCanvasGesturesAndHit(t *testing.T) {
+	t.Parallel()
 	scene := &diagram.Scene{Width: 600, Height: 320, Items: []diagram.Item{
 		{Shape: diagram.Box, Bounds: diagram.Rect{X: 120, Y: 92, W: 60, H: 36}, Fill: diagram.Accent, Line: 7, ID: "test"},
 	}}

@@ -1,5 +1,230 @@
 # Changelog
 
+## v0.7.32 (2026-12-22)
+
+### 中文
+
+- **原生插件 `tabs` 组件新增通用可关闭标签能力（`ui.tabs.close/1`）**：
+  - 协议层的 `NodeProps` 新增可选 `Closable` 属性与 `tabs.close` 事件（`ui.tabs.close/1` 宿主能力，100% 向后兼容旧版插件与宿主）。
+  - Gode 原生 `drawTabs` 为可关闭标签渲染带边框的药丸胶囊并在胶囊内部右侧原生绘制无边框 `×` 图标（悬停高亮，点击 `×` 仅触发 `tabs.close` 不误触切换），同时统一 `32px` 高度以与同行按钮和徽章齐平。
+- **AI 计划清单与跨平台测试稳定性修复**：
+  - 修复 AI 回复前清单收尾、跨轮计划更新支持与计划工具展示标签，并修正 Windows 上 `canonicalSchedulePath` 大小写断言。
+
+### English
+
+- **Add general-purpose closable pill tabs (`ui.tabs.close/1`) for native plugin surfaces**:
+  - Extended `NodeProps` with optional `Closable` and the `tabs.close` event gated by the `ui.tabs.close/1` host capability (100% backwards-compatible with existing plugins and older hosts).
+  - Updated Gode's native `drawTabs` renderer to style closable tabs as bordered pills with an inline borderless `×` close button inside each pill (hover-highlighted and isolated from tab selection) at a uniform `32px` height aligned with sibling buttons and badges.
+- **AI checklist & cross-platform test fixes**:
+  - Finalize checklists before AI replies, support cross-turn plan updates, fix plan tool labeling, and normalize Windows `canonicalSchedulePath` test expectations.
+
+
+## v0.7.31 (2026-12-22)
+
+### 中文
+
+- **Git 差异还原与左侧变更列表响应大幅提速（消除卡顿与长时间不消失）**：
+  - **消除 UI 主线程阻塞**：将单文件放弃更改、还原改动块及 `⌘Z`/`⇧⌘Z` 撤回/重做后的同步全盘扫描 `refreshFiles()` 改为异步 `requestFilesRefresh()`，并将工作区还原/保存后的刷新从重型全量 `refreshGit()` 切换为轻量 `refreshGitStatusOnly()`。
+  - **批量目录丢弃与忽略目录快判**：新增 `DiscardFilesExact`（`git ls-files -z` 批量分拣后单次 `git checkout --` / `git clean -fd --`，严格使用字面 pathspec 防止误伤兄弟文件）与 `StatusFast`（增量状态刷新省略 `--ignored=matching` 并复用已缓存忽略表），大幅削减大仓库中的 `git` 子进程数与磁盘扫描开销。
+  - **即时乐观更新与多仓库解耦**：单文件/目录/批量丢弃及 Diff 视图还原最后一个改动块后立即从左侧未暂存列表乐观移除并同步干净的已打开缓冲，同时解耦活跃仓库状态发布与 `NumStat`/其他挂载仓库刷新，不再被多根工作区中较慢的兄弟仓库阻塞。
+- **全面优化启动、Git/LSP/macOS 路径探测与单测性能**：
+  - **Git / 路径 / LSP 热路径加速**：新增非 Git 目录快判、`NewRepo`/`gitDir`/`StashList`/`BranchesWithStatus`/`annotateCommitStatus` 磁盘直读与空引用跳过（单次刷新子进程数削减约 3.5 倍）；macOS `canonicalSchedulePath` 改为 O(1) `fcntl(F_GETPATH)` 替代逐级 `os.ReadDir`；LSP `findToolFallback` 按父目录 mtime 缓存 Homebrew/版本管理器 glob 展开；清理合并弹窗、分支选择器和浮卡冗余的毛玻璃软光栅开销。
+  - **UI 测试并发化与稳定性加固**：为 379 条严格隔离的 `internal/ui` 单测开启 `t.Parallel()`，并修复 `platform_keys_test` 键表初始化顺序及异步 MCP 测试清理竞态，使 UI 测试耗时显著缩短。
+- **插件扩展文档完善**：
+  - 补充 `action/1` Surface Effect 与 `ClickAction` 三向联动的 SDK 与协议文档说明。
+
+### English
+
+- **Make Git diff discard/revert and sidebar updates instantaneous**:
+  - **Eliminate UI thread freezes**: Replaced synchronous full-workspace `refreshFiles()` walks after file discard, hunk revert, and diff `⌘Z`/`⇧⌘Z` undo/redo with asynchronous `requestFilesRefresh()`, and switched working-tree revert/save refreshes from heavy full `refreshGit()` to lightweight `refreshGitStatusOnly()`.
+  - **Batched directory discard & fast status scan**: Added `DiscardFilesExact` (batch `git ls-files -z` partitioning followed by a single literal-pathspec `git checkout --` / `git clean -fd --`) and `StatusFast` (omitting `--ignored=matching` during incremental refreshes while preserving cached ignored entries) to avoid redundant subprocesses and ignored-tree walks in large repositories.
+  - **Optimistic UI removal & multi-root decoupling**: Discarding files/directories or reverting the final hunk in Diff View now optimistically prunes `Unstaged` entries and syncs clean open buffers immediately, while decoupling active-repository status publication from `NumStat` and slower sibling workspace repositories.
+- **Accelerate runtime Git/LSP/macOS path hot paths and UI test execution**:
+  - **Git, path, and LSP fast paths**: Added on-disk fast paths for non-Git directories, `NewRepo`, `gitDir`, `StashList`, `BranchesWithStatus`, and `annotateCommitStatus` (~3.5x fewer git forks per refresh); replaced per-segment `os.ReadDir` in macOS `canonicalSchedulePath` with O(1) `fcntl(F_GETPATH)`; cached LSP `findToolFallback` glob expansions by parent directory mtime; and removed unnecessary modal/card glass backdrop blur overhead.
+  - **Safe UI test parallelism & hardening**: Enabled `t.Parallel()` across 379 strictly isolated `internal/ui` tests and fixed latent `platform_keys_test` default-binding initialization ordering and async MCP cleanup races.
+- **Plugin extension documentation**:
+  - Documented the `action/1` surface effect and `ClickAction` three-way linkage across the plugin SDK and protocol docs.
+
+## v0.7.30 (2026-12-21)
+
+### 中文
+
+- **支持插件侧栏、关联文档与排期视图直连原生工作台（`ClickAction` 与 `action/1`）**：
+  - 协议层的 `ViewItem`、`LinkedItem`、`ScheduleTask` 新增可选 `ClickAction` 字段（保留 `DocumentURI` 对旧版 100% 兼容）；点击侧栏工单、Confluence 关联工单或排期任务条时优先执行动作直达对应插件面板，并在侧栏同步高亮当前选中项。
+  - 新增 `action/1` 宿主能力与原生按钮专用 `plugin.action` Surface Effect（`RunEffectsWithHandlers`），使 `panel/1` 原生工作台按钮可复用现有权限体系安全触发 AI 对话、一键工作流、文档跳转与外部链接。
+  - 宿主侧对插件动作返回及右键菜单触发的外部链接（`OpenURL` / `open_browser`）统一强制校验 `http`/`https` 协议与非空 Host，拦截不安全的自定义 scheme。
+- **修复插件启动阶段因短超时/钥匙串等待引发的连锁误熔断**：
+  - `Instance.EnsureStarted` 在获取生命周期锁后若调用方 `ctx` 已过期直接返回，不再拉起子进程或计入 60 秒 3 次崩溃熔断；`plugin/initialize` 握手改用独立 15 秒超时预算，同时支持 `Stop()` / `retire()` 立即中断挂死握手。
+
+### English
+
+- **Enable direct three-way plugin linkage (`ClickAction`) and native surface actions (`action/1`)**:
+  - Added optional `ClickAction` to `ViewItem`, `LinkedItem`, and `ScheduleTask` (keeping `DocumentURI` intact for full backwards compatibility) so clicking sidebar items, linked document references, or schedule task bars can route directly into a plugin's native panel with active sidebar selection highlighting.
+  - Added the `action/1` host capability and native-button-gated `plugin.action` surface effect (`RunEffectsWithHandlers`), allowing `panel/1` native workspace buttons to trigger AI prompts, workflows, virtual documents, and browser links through the existing permission-checked action pipeline.
+  - Enforced strict `http`/`https` URL validation across plugin action `OpenURL` results and sidebar `open_browser` context menu actions.
+- **Prevent false plugin startup circuit-breaker trips from short caller deadlines**:
+  - `Instance.EnsureStarted` now rejects already-expired caller contexts after acquiring the lifecycle lock without spawning subprocesses or counting against the crash circuit breaker, while `plugin/initialize` uses a dedicated 15s budget that can still be cancelled immediately by `Stop()` or `retire()`.
+
+## v0.7.29 (2026-12-21)
+
+### 中文
+
+- **支持 Claude Code CLI 与 Codex ACP 轮内实时注入消息（Mid-Turn Steering）**：
+  - **Claude Code CLI 实时注入**：为持久双向 `stream-json` 会话启用 `--replay-user-messages` 并携带 RFC 4122 UUID 回执，在工具执行或思考期间发送补充说明时，立即写入运行中的 `stdin` 并在当前步骤结束后直接并入本轮对话上屏（`EventUserInjected`），无需干等整轮结束；若恰好赶上纯文本收尾阶段则自动挂起首段 `result` 无缝续接，异常或超时自动丢弃脏进程并无损回退。
+  - **Codex ACP 实时注入**：握手阶段自动识别 `_meta.steering.supported`，在 `session/prompt` 执行期间通过 `_session/steering`（`idleBehavior: "promptRequired"`）将补充指令实时注入当前轮次并直接上屏，同时不打断运行中的工具调用并正确回填其完成状态；若遇到 `promptRequired`、报错或后端不支持，自动无损回退至队列头并在轮末续发。
+  - **在途状态可见且可取消恢复**：已送入流但等待边界回执的补充消息在底部显示「已送达本轮 / 注入中」状态，避免消息短暂消失或误触撤回；若在落地前点击停止，仍会自动恢复回输入框不丢失任何内容。
+
+### English
+
+- **Add mid-turn message steering for Claude Code CLI and Codex ACP**:
+  - **Claude Code CLI live injection**: Enabled `--replay-user-messages` with RFC 4122 UUID acknowledgments on persistent bidirectional `stream-json` sessions so follow-up instructions submitted during tool execution flow directly into live `stdin` and merge into the active turn at the next step boundary (`EventUserInjected`) without waiting for the entire turn to finish. Late steers arriving during final text streaming cleanly hold the interim `result` until acknowledged, with lossless subprocess drop and requeue fallback on timeout or error.
+  - **Codex ACP live injection**: Detected `_meta.steering.supported` during `initialize` and wired concurrent `_session/steering` calls (`idleBehavior: "promptRequired"`) while `session/prompt` is running, injecting messages directly into the transcript without falsely interrupting in-flight tool calls and losslessly requeuing on `promptRequired`, errors, or unsupported adapters.
+  - **In-flight delivery visibility & stop recovery**: Messages already written to a live stream awaiting boundary acknowledgment display an explicit "Joining turn / Injecting" badge instead of vanishing, and stopping the turn before landing still restores them cleanly to the composer.
+
+## v0.7.28 (2026-12-21)
+
+### 中文
+
+- **为插件操作按钮与表单提交按钮增加按压态反馈与异步加载动画**：
+  - 为通用胶囊按钮（`wincPillBtn` / `wincPillBtnBusy`）补充 `Pressed()` 按下态视觉反馈，并支持在异步动作执行期间内联展示旋转加载动画（`wincSpinner`）及自动防重复点击。
+  - 在宿主 `executePluginAction` 中按 `(pluginID, documentURI, actionID)` 追踪进行中的插件异步动作，并在插件停用/卸载时自动清理未完成的挂起状态。
+  - 全面接入插件虚拟文档顶部工具栏（如 Jira 的「一键执行任务」「变更状态」「登记工时」「添加评论」「父子任务视图」「刷新」等）、右侧工时登记卡片及表单弹窗提交按钮，后台刷新文档时顶部面包屑亦同步显示加载指示。
+
+### English
+
+- **Add pressed-state feedback and inline loading spinners for plugin action buttons**:
+  - Added `Pressed()` visual feedback to `wincPillBtn` / `wincPillBtnBusy` along with an inline `wincSpinner` busy state that clearly indicates in-flight work and prevents accidental duplicate clicks.
+  - Tracked in-flight plugin actions by `(pluginID, documentURI, actionID)` inside `executePluginAction`, clearing pending state automatically on completion or plugin disable/uninstall.
+  - Wired live loading indicators across plugin document header actions (such as Jira workflow/transition/worklog/comment/refresh buttons), the right-hand time-tracking card, modal form submit buttons, and the document header breadcrumb during background reloads.
+
+## v0.7.27 (2026-12-21)
+
+### 中文
+
+- **修复发版 CI 在无 `claude` CLI 的 Runner 上误报单测失败的问题**：
+  - 将 `TestCompleteMCPAuthWithOutputSurfacesSanitizedCLIError` 中的桩二进制路径从硬编码 `/bin/false` 改为跨平台必存在的 `os.Executable()`，确保在干净的 macOS / Linux / Windows CI 环境下稳定通过预发测试并完成全平台出包。
+- **本版本完整包含此前合并的更新**：
+  - **AI 任务清单卡片固定于底部并首轮即加载**：为本地 `gode` MCP 配置启用 `"alwaysLoad": true` 且仅预加载 `mcp__gode__update_plan`（其余工具继续延迟加载），将最新一轮任务清单卡片固定停靠在输入区正上方并移除底部重复的紫色进度细条。
+  - **HTTP/SSE 外部 MCP 一键登录与报错透出**：macOS / Linux 后台执行 `claude mcp login` 自动分配纯 Go 伪终端（PTY），并透出清洗 ANSI 及脱敏凭据后的真实 CLI 报错信息。
+  - **模态弹窗流畅度优化**：移除弹窗实时毛玻璃离屏模糊与弹窗期间的根节点指针追踪，并缓存插件 Markdown 文档目录大纲。
+
+### English
+
+- **Fix release CI pre-flight test failure on runners without `claude` CLI installed**:
+  - Replaced the hardcoded `/bin/false` stub path in `TestCompleteMCPAuthWithOutputSurfacesSanitizedCLIError` with `os.Executable()` so pre-release tests pass reliably on clean macOS, Linux, and Windows CI runners.
+- **Includes all accumulated improvements since `v0.7.23`**:
+  - **Eager-loaded, bottom-pinned AI task checklist card**: Enabled `"alwaysLoad": true` on the local `gode` MCP config with only `mcp__gode__update_plan` eagerly loaded (keeping all other tools deferred), pinned the latest turn's checklist card above the composer, and removed the duplicate purple bottom progress bar.
+  - **One-click HTTP/SSE MCP OAuth login & error reporting**: Allocated a pure-Go background PTY on macOS/Linux for `RunMCPLoginCLI` and surfaced sanitized, ANSI-stripped CLI output on non-zero exit.
+  - **Modal dialog frame-rate optimization**: Replaced live `glass.Glass` backdrop blur on `wincDialog` with opaque `PopupBg`, skipped root pointer tracking while modals are open, and cached plugin virtual document Markdown outlines.
+
+## v0.7.26 (2026-12-21)
+
+### 中文
+
+- **修复模态弹窗内鼠标滑动与点击明显掉帧的问题**：
+  - 将 `wincDialog` 从实时毛玻璃材质 `glass.Glass` 改为不透明 `PopupBg` 卡片与轻量化阴影，避免弹窗内每次悬停/点击动画在 Metal 渲染器上触发整窗全量重绘与多 Pass 离屏高斯模糊，恢复局部脏矩形重绘。
+  - 在任意模态弹窗打开期间跳过 `gode-root` 根节点的 `PointerPosition()` 追踪，消除鼠标每移动 1 像素触发整棵 UI 树全量重建的问题。
+  - 缓存插件虚拟文档（Jira/Confluence）的 Markdown 目录大纲提取结果，避免背景文档在每帧重建时重复全量扫描正文。
+
+### English
+
+- **Fix modal dialog hover and click frame drops**:
+  - Switched `wincDialog` from live `glass.Glass` backdrop-blur material to an opaque `PopupBg` card with a lighter elevation shadow, restoring Metal partial dirty-rect redraw instead of forcing full-window redraws and multi-pass offscreen blur on every hover/click animation frame.
+  - Skipped `gode-root` `PointerPosition()` tracking while a blocking modal is open so pointer movement across dialogs no longer triggers full-window UI tree rebuilds on every pixel moved.
+  - Cached parsed Markdown outline headings on plugin virtual document tabs (Jira/Confluence) so background documents no longer rescan the full Markdown body on each frame.
+
+## v0.7.25 (2026-12-21)
+
+### 中文
+
+- **AI 任务清单卡片固定至对话框底部并移除重复进度条（对齐 Claude Desktop）**：
+  - 将当前/最新一轮对话的完整任务清单卡片固定停靠在输入区正上方（消息滚动区之外），无论流式输出多长或向上翻阅历史记录都不会被顶走；默认展开显示自然语言引导句与全部步骤状态，点击卡片头部可一键折叠为紧凑单行（不打断消息滚动位置），超长任务清单在卡片内部独立限高滚动，避免挤占聊天区。
+  - 移除底部原有的紫色 `任务进度 X/Y` 细条（`aiStickyLivePlanBar`），同时避免在最新一轮消息流中重复渲染同一张卡片；发起新一轮对话后，上一轮卡片自动回归对应历史消息内联展示，定时任务日志预览保持原内联行为不受影响。
+
+### English
+
+- **Pin the latest AI task checklist card above the composer & remove duplicate progress strip**:
+  - Pinned the active/latest turn's full Claude Desktop-style task checklist card cleanly above the AI composer (outside the scrollable transcript) so long outputs and scrolling never push it out of view; keeps cards expanded by default with one-click collapse to a compact single-line summary (without disturbing transcript scroll position) and caps expanded body height with internal scrolling for long checklists.
+  - Removed the redundant purple `Tasks X/Y` bottom strip (`aiStickyLivePlanBar`) and suppressed inline duplication for the pinned turn; starting a follow-up turn settles the previous card inline in history while scheduled-task transcript previews continue rendering inline.
+
+## v0.7.24 (2026-12-21)
+
+### 中文
+
+- **修复 Claude CLI 下 `mcp__gode__update_plan` 被延迟加载导致任务卡片未触发的问题**：
+  - 在交互式 Claude 会话的临时 `--mcp-config` 中为本地 `gode` MCP 服务启用 `"alwaysLoad": true`，同时仅为 `update_plan` 标注 `_meta["anthropic/alwaysLoad"] = true`（并将 `update_plan` 加入内置保留工具名防插件覆盖），其余 40+ 个内置及插件 MCP 工具统一标注 `_meta["anthropic/alwaysLoad"] = false` 继续保持 `ToolSearch` 延迟加载，在不增加上下文负担的前提下确保首轮即完整暴露 `mcp__gode__update_plan` schema。
+  - 将 `update_plan` 工具描述与 Claude 指令对齐 Claude Desktop 的并行首调约定——要求模型在改文件或执行多步工具/命令时与首个工具并行发送 `update_plan`（零额外轮次），推进步骤时同步并行发送 `{"advance": true}`。
+- **修复普通 HTTP/SSE 外部 MCP 一键登录报 `exit status 1` 及吞掉真实报错的问题**：
+  - 在 macOS / Linux 下为 `RunMCPLoginCLI` 分配纯 Go 后台伪终端（PTY，无需 CGo，并在上下文取消时干净回收进程组与主设备，失败时自动降级管道），满足 Claude CLI 对 HTTP/SSE MCP 服务 `claude mcp login <name>` 的交互式 TTY 校验，点击「登录」即可直接拉起浏览器完成 OAuth 并自动热重连。
+  - 修复 `CompleteMCPAuthWithOutput` 在登录命令非 0 退出时丢弃 `cliOutput` 的问题，统一清洗 ANSI 转义与回车并脱敏凭据后展示真实失败原因，不再仅显示 `exit status 1`。
+
+### English
+
+- **Fix `mcp__gode__update_plan` being deferred behind Claude CLI's `ToolSearch`**:
+  - Enabled `"alwaysLoad": true` on the local `gode` MCP server entry for interactive Claude turns while opting in only `update_plan` (`_meta["anthropic/alwaysLoad"] = true`, also reserved against plugin shadowing) and marking all other 40+ built-in and plugin MCP tools with `_meta["anthropic/alwaysLoad"] = false` so `mcp__gode__update_plan` is eagerly loaded on Turn 1 with zero extra prompt bloat.
+  - Updated `update_plan`'s tool description and Claude instructions to match Claude Desktop's zero-extra-round-trip convention: emit `update_plan` in parallel with the very first tool call for multi-step/editing turns and send `{"advance": true}` alongside each next step.
+- **Fix one-click HTTP/SSE MCP login failing with `exit status 1` and hiding CLI errors**:
+  - Allocated a pure-Go background PTY (macOS & Linux, zero CGo, with clean process-group cancellation and pipe fallback) inside `RunMCPLoginCLI` so `claude mcp login <name>` passes Claude CLI's interactive TTY check for standard HTTP/SSE OAuth servers and opens the browser cleanly in one click.
+  - Updated `CompleteMCPAuthWithOutput` to surface sanitized, ANSI-stripped, secret-redacted `cliOutput` on non-zero exit instead of discarding it for a bare `exit status 1`.
+
+## v0.7.23 (2026-12-19)
+
+### 中文
+
+- **AI 侧栏任务清单卡片全面对齐 Claude Desktop 体验**：
+  - 将任务清单卡片固定锚定在助手回复顶部（紧跟用户气泡下方），无论流式生成中还是回复结束后都不再从底部跳到顶部；默认保持展开显示（点击头部仍可手动折叠/展开），并在卡片顶部直接呈现自然语言引导句（`PlanIntro`），下方配齐等径旋转圆环（进行中）、虚线圆（待处理）、勾选圆（已完成）与错误图标，同时自动隐藏带前缀的原始 `update_plan` 工具调用行。
+  - 在 Gode 内置 MCP 服务新增只读免审批工具 `mcp__gode__update_plan`（并开放至交互式 Agent / Plan 模式白名单），支持一次调用写入引导句 `intro` + 任务列表 `items`，以及单次增量推进（`{"advance": true}`、`{"done": [...], "start": N}`、`{"fail": N}`），大幅降低多步任务更新成本。
+  - 统一 Claude CLI、ACP（Codex / OpenCode，带重复通知幂等保护）、Direct API 后端以及本机历史对话导入的计划状态机（`ApplyPlanUpdateJSON`）与 `PlanIntro` 持久化透传，并优化多步任务触发引导（覆盖 2 步及以上的 Slack/Jira/日志排查、文档对比、方案撰写与代码实现）。
+
+### English
+
+- **Claude Desktop-style AI task checklist card & low-friction `update_plan` tool**:
+  - Anchored the AI sidebar task checklist card consistently at the top of each assistant reply (directly beneath the user bubble, without jumping from bottom to top on completion), kept cards expanded by default (while preserving manual collapse/expand on header click), rendered the natural-language overview sentence (`PlanIntro`) above matched-diameter spinning ring / dashed circle / check / error step icons, and hid raw prefixed `update_plan` tool rows.
+  - Added a read-only, zero-approval built-in MCP tool `mcp__gode__update_plan` (allowed automatically in interactive Agent and Plan modes) supporting single-call initialization with `intro` + `items` and lightweight incremental transitions (`{"advance": true}`, `{"done": [...], "start": N}`, `{"fail": N}`).
+  - Unified checklist state handling (`ApplyPlanUpdateJSON`) and `PlanIntro` persistence across Claude CLI, ACP (with per-tool-call idempotent advancement), Direct API backends, and imported local Claude Desktop transcripts, and lowered multi-step checklist guidance to 2+ step investigations, log/Slack/Jira checks, spec drafting, and coding tasks.
+
+## v0.7.22 (2026-12-18)
+
+### 中文
+
+- **文件树大目录与多项目滚动性能优化**：
+  - 为左侧「文件」树接入基于预计算累计行偏移（兼容多根工作区首行 `26px` 与普通行 `24px`）的 `O(log N)` 虚拟滚动，仅渲染视口及上下 `8` 行缓冲区，大幅降低展开大目录时的每帧元素构建与文本排版耗时；同时在 `TrackScroll` 前同步键盘焦点跳转、自动跟随定位与内联新建/重命名的滚动偏移，确保目标行同帧可见。
+  - 移除文件树目录行与文件行的 115ms `HoverTransition` 过渡动画，改为瞬时 hover 背景，彻底消除快速滚轮滑动时的多行灰影残影与连续动画重绘。
+  - 为多根目录工作区的 `mergedTreeGitStatus()` 增加基于工作区根与各仓快照的轻量 `O(roots)` 指纹缓存（同时加速文件树与顶部标签栏），避免每帧重复拷贝全量 Git 变更切片与 `.gitignore` 映射表。
+  - 消除文件树单选/未选状态下的全树遍历，并在渲染循环外一次性预计算多选拖拽条目、剪切集合与 `AgentEditedFiles()` 快照，避免逐行重复遍历和加锁。
+
+### English
+
+- **Smooth file-explorer scrolling for large directories & multi-root workspaces**:
+  - Virtualized the sidebar file tree using cached cumulative row offsets (supporting mixed `26px` workspace-root headers and `24px` item rows) and `O(log N)` viewport windowing with an 8-row overscan buffer, cutting per-frame layout work from all expanded rows down to the visible viewport while syncing keyboard navigation, auto-follow reveal, and inline create/rename scroll targets on the same frame.
+  - Removed 115ms `HoverTransition` animations from file-tree rows in favor of crisp instant hover states, eliminating stacked gray hover trails and animation storms during fast trackpad/wheel scrolling.
+  - Added an automatic `O(roots)` fingerprint cache to `mergedTreeGitStatus()` (benefiting both the file tree and the top tab bar), eliminating per-frame allocations and full `.gitignore` map copies in multi-root workspaces.
+  - Skipped full-tree selection scans in single/empty selection states and hoisted multi-select drag payload construction, cut-path lookups, and `AgentEditedFiles()` snapshots out of the per-row render loop.
+
+## v0.7.21 (2026-12-18)
+
+### 中文
+
+- **修复 GUI 启动下 `gopls` 找不到 `go` 命令与工具链环境未同步问题**：
+  - 将「设置 → 构建与依赖工具链」中的 `GOROOT`、`GOPROXY`、`GOPRIVATE` 与 `JAVA_HOME` 覆盖自动透传到 Go / Java 语言服务器及 `vendor` 一致性检测，优先把 `<GOROOT>/bin`（及 `<JAVA_HOME>/bin`）前置到 LSP 子进程 `PATH`，保存工具链配置后实时同步 LSP。
+  - 扩展 `go` 工具链兜底发现与启动 `PATH` 合并，覆盖 GoLand / `golang.org/dl` 的 `~/sdk/go*/bin`（按版本号自然倒序优先最新）、`mise`（`~/.local/share/mise/shims` 与 `installs/go/*/bin`）、`goenv`、`gvm`、`asdf`、Homebrew keg-only `go` / `go@*` 及 `GOROOT`/`GOPATH` 环境变量。
+  - 优化登录 Shell 环境变量探测超时（总超时 `6s`、单次 `3.5s`），区分超时与快失败：重型 `~/.zshrc` 在 `-ilc` 超时时不再重复消耗预算重试，直接降级 `-lc`，并自动合入捕获到的 `GOROOT/bin`。
+- **设置页英文文案与 LSP 错误状态提示修复**：补齐英文模式下缺失的 `%s` 格式化占位符（消除 `%!(EXTRA ...)` 渲染异常）；将 `error: workspace load failed`、`failed`、`disconnected` 等 LSP 错误状态统一显示为红色指示点，并增加悬停提示引导查看底部日志面板。
+- **多仓库 Git 切换交互精简**：移除工作区底部重复的「Git 仓库」托盘，将状态栏「Git 操作仓库」弹窗中的仓库行拆分为两个独立操作——点击仓库行直接切换当前活跃仓库（不固定），点击右侧图钉按钮才固定/取消固定。
+- **AI 任务进度面板与计划提案触发修复**：修复 `SendPromptWait` 误将普通交互对话标记为非交互任务导致 Claude 跳过任务进度追踪的问题，强化多步任务清单提示词，并增强 `spec` 关键词、「继续」续写轮次回溯及字母数字任务 ID 识别。
+- **Go 插件原生渲染 SDK（M0–M4）与插件市场体验升级**：新增 `ui.widgets/1`、`ui.canvas/1`、`ui.bitmap/1` 与跨平台共享内存 `ui.bitmap.shm/1` 原生渲染能力、按会话能力收敛与 RPC 体积保护；优化自定义编辑器插件默认关联、内置预览快速切换、市场编辑器分类、兼容性诊断以及启动时插件更新检查。
+
+### English
+
+- **Fix `gopls` failing with `exec: "go": executable file not found in $PATH` on GUI launches**:
+  - Wired `GOROOT`, `GOPROXY`, `GOPRIVATE`, and `JAVA_HOME` overrides from **Settings → Build Systems & Toolchains** into Go/Java LSP configs and `vendor` consistency checks, prepending `<GOROOT>/bin` (and `<JAVA_HOME>/bin`) to LSP subprocess `PATH` and syncing LSP configs on toolchain save.
+  - Expanded Go toolchain fallback discovery and startup `PATH` merging to cover GoLand / `golang.org/dl` (`~/sdk/go*/bin`, natural newest-first), `mise` (`~/.local/share/mise/shims` and `installs/go/*/bin`), `goenv`, `gvm`, `asdf`, Homebrew keg-only `go` / `go@*`, and `GOROOT`/`GOPATH` env vars.
+  - Raised login-shell env hydration timeouts (`6s` total, `3.5s` per probe) and distinguished timeout from fast failure so slow `~/.zshrc` startups in `-ilc` fall through directly to `-lc` without burning a second probe budget, while ensuring captured `GOROOT/bin` is merged into `PATH`.
+- **Fix Settings English formatting & LSP error indicator**: Added missing `%s` format verbs to English Editor/LSP policy descriptions (eliminating `%!(EXTRA ...)` text), rendered `error:` / `failed` / `disconnected` LSP statuses with a red error dot, and added a status tooltip pointing to the bottom Logs panel.
+- **Streamline multi-repo Git switching**: Removed the duplicate bottom Git repository tray and separated rows in the status bar's Git repository picker into clicking the row body to switch active repo (without pinning) vs. clicking the right-side pin button to toggle pinning.
+- **Fix AI task checklist & plan proposal detection**: Stopped `SendPromptWait` from misclassifying interactive chats as non-interactive tasks, strengthened multi-step checklist instructions, and improved plan-proposal detection for `spec` prompts, continuation follow-ups, and alphanumeric task IDs.
+- **Go native plugin rendering SDK (M0–M4) & plugin marketplace UX**: Implemented `ui.widgets/1`, `ui.canvas/1`, `ui.bitmap/1`, and cross-platform `ui.bitmap.shm/1` shared-memory surfaces with per-session capability narrowing and per-method RPC size limits; added opt-in plugin editor defaults, built-in preview quick switch, marketplace editor category, compatibility diagnostics, and startup plugin update checks.
+
 ## v0.7.20 (2026-12-17)
 
 ### 中文
@@ -13,7 +238,6 @@
 - **Keep MCP alerts in the MCP manager instead of chat**: Removed intrusive inline MCP recovery cards above the AI chat composer so unauthenticated or dismissed servers never interrupt conversations; all MCP login, terminal auth, 401 credential update, 403 missing-scope inspection, and hot-reconnect controls live cleanly inside the toolbar `MCP` popover and Settings.
 - **Auto-poll `claude.ai` cloud connector browser OAuth (no second click required)**: Recognized `claude.ai` cloud connectors whose `claude mcp login` opens the browser and exits `0` immediately before browser consent completes, transitioning to a cancellable `Browser…` polling state that automatically reconnects once authorized instead of failing on the first click with `Server status: needs-auth`.
 - **Recognize Gode's own local Passenger MCP gateway**: Distinguished Gode's own loopback Passenger MCP endpoint (e.g. `http://127.0.0.1:64345/mcp`) as a calm `Gode Gateway (Managed Below)` entry rather than a red `Reserved Conflict (Quarantined)` warning (and suppressed duplicate conflict rows in the AI sidebar), while continuing to guard it from external hub copying and still quarantining genuine third-party `gode` conflicts.
-
 
 ## v0.7.19 (2026-12-17)
 

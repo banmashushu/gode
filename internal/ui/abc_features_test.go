@@ -22,6 +22,7 @@ import (
 //   - MyGo native SetBlocks Test CodeLens rendering on *_test.go
 //   - Passenger MCP per-tool permission approval ("allow_tool") & Diff preview
 func TestBatchABCFeaturesEndToEnd(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel, body string) {
 		t.Helper()

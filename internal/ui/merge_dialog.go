@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
@@ -761,10 +760,8 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 	dlgH := min(float32(800), max(float32(480), vh-48))
 
 	shadowAlpha := float32(0.44)
-	tintAlpha := float32(0.88)
 	if !p.Dark {
 		shadowAlpha = 0.16
-		tintAlpha = 0.90
 	}
 
 	ui.Overlay(c, func() {
@@ -839,10 +836,10 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 		}
 		panel := ui.Column(c.Key("im-panel")).Bind(&st.modalHandle).Focusable().
 			Width(dlgW).Height(dlgH).Padding(0).Radius(theme.RadiusIsland).
-			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.35}).
+			Background(p.CardBg).
 			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
-			Shadow(0, 14, 38, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
-			Transition(theme.DialogTransition()).Background(p.CardBg)
+			Shadow(0, 10, 26, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+			Transition(theme.DialogTransition())
 		if st.needsModalFocus && st.editHunk < 0 {
 			st.needsModalFocus = false
 			st.modalHandle.Focus(c)

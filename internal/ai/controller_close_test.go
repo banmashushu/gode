@@ -4223,8 +4223,8 @@ func TestR7StaleDrainSteerCallbackFromPriorTurnCannotStealNextTurnQueue(t *testi
 		len(taken[0].Attachments) != 1 || taken[0].Attachments[0].Path != "turn2.go" {
 		t.Fatalf("Turn 2 live DrainSteer = %+v; want 1 prompt with attachment", taken)
 	}
-	if queued := mgr.QueuedPrompts(sess.ID); len(queued) != 0 {
-		t.Fatalf("expected queue empty after Turn 2 live DrainSteer, got %+v", queued)
+	if queued := mgr.QueuedPrompts(sess.ID); len(queued) != 1 || !queued[0].Delivering || queued[0].Text != "turn 2 queued prompt" {
+		t.Fatalf("expected 1 delivering steer awaiting EventUserInjected after Turn 2 live DrainSteer, got %+v", queued)
 	}
 	if staleEntries := mgr.PendingReconfirmEntries(sess.ID); len(staleEntries) != 0 {
 		t.Fatalf("expected no PendingReconfirmEntries, got %+v", staleEntries)

@@ -6,6 +6,7 @@ import (
 )
 
 func TestPluginSidebarRestoresEachTabIncludingInFlightQueries(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	st := a.ensurePluginSidebarState("example", "main")
 	st.Tab = "jira"
@@ -34,6 +35,7 @@ func TestPluginSidebarRestoresEachTabIncludingInFlightQueries(t *testing.T) {
 }
 
 func TestSidebarLateRefreshPaginationAndAuthChange(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	a.plugins.activeSidebarKey = "p:main"
 	st := a.ensurePluginSidebarState("p", "main")

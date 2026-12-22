@@ -29,6 +29,7 @@ func scheduleReviewApp(t *testing.T) *App {
 }
 
 func TestScheduledSidebarRendersOnlyCachedTasks(t *testing.T) {
+	t.Parallel()
 	app := scheduleReviewApp(t)
 	path := filepath.Join(t.TempDir(), "schedule-files")
 	service := app.workspaceScheduleStore()
@@ -69,6 +70,7 @@ func TestScheduledSidebarRendersOnlyCachedTasks(t *testing.T) {
 }
 
 func TestScheduleEnableValidatesPersistedBackend(t *testing.T) {
+	t.Parallel()
 	app := scheduleReviewApp(t)
 	store := app.workspaceScheduleStore().store
 	task, err := store.SaveTask(ai.ScheduledTask{Name: "Paused", Prompt: "Check tests", BackendID: "missing", Mode: ai.ModeAgent, Approval: ai.ApprovalReview, Frequency: ai.ScheduleDaily, FirstAt: time.Now().Add(time.Hour)})
@@ -86,6 +88,7 @@ func TestScheduleEnableValidatesPersistedBackend(t *testing.T) {
 }
 
 func TestScheduledQuestionEscapePreservesForegroundAndPreviewNavigation(t *testing.T) {
+	t.Parallel()
 	app := scheduleReviewApp(t)
 	app.ai.mgr = ai.NewManager(app.eng, ai.NewSessionStore(t.TempDir()), nil)
 	root := t.TempDir()
@@ -132,6 +135,7 @@ func TestScheduledQuestionEscapePreservesForegroundAndPreviewNavigation(t *testi
 }
 
 func TestScheduledApprovalToastOpensCorrectRun(t *testing.T) {
+	t.Parallel()
 	app := scheduleReviewApp(t)
 	app.ai.mgr = ai.NewManager(app.eng, ai.NewSessionStore(t.TempDir()), nil)
 	s := app.workspaceScheduleStore()
@@ -169,6 +173,7 @@ func TestScheduledApprovalToastOpensCorrectRun(t *testing.T) {
 }
 
 func TestCancelledScheduleSourceScanPreservesRunningState(t *testing.T) {
+	t.Parallel()
 	app := scheduleReviewApp(t)
 	s := app.workspaceScheduleStore()
 	item := ai.ExternalSchedule{Task: ai.ScheduledTask{Name: "history", Source: "codex", ExternalID: "t"}, Runs: []ai.ScheduledRun{{ExternalID: "r", Status: ai.RunRunning}}}
@@ -186,6 +191,7 @@ func TestCancelledScheduleSourceScanPreservesRunningState(t *testing.T) {
 }
 
 func TestAcceptedScheduleSaveDrainsOnOriginalWorkspace(t *testing.T) {
+	t.Parallel()
 	app := scheduleReviewApp(t)
 	old := app.workspaceScheduleStore()
 	app.win = &mygo.Window{}
@@ -233,6 +239,7 @@ func TestAcceptedScheduleSaveDrainsOnOriginalWorkspace(t *testing.T) {
 }
 
 func TestIdleSchedulePollPublishesOnlyChangedSnapshots(t *testing.T) {
+	t.Parallel()
 	app := scheduleReviewApp(t)
 	s := app.workspaceScheduleStore()
 	var last schedulePoll

@@ -12,6 +12,7 @@ import (
 )
 
 func TestScheduleSettingsNarrowFormPersistsWithoutChangingChat(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)
@@ -131,6 +132,7 @@ func TestScheduleSettingsNarrowFormPersistsWithoutChangingChat(t *testing.T) {
 }
 
 func TestScheduleSettingsValidationAndUnavailableBackend(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)
@@ -166,6 +168,7 @@ func TestScheduleSettingsValidationAndUnavailableBackend(t *testing.T) {
 }
 
 func TestSchedulePermissionsLegacyEditAndThreeTierRoundTrip(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)

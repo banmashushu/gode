@@ -11,6 +11,7 @@ import (
 )
 
 func TestBuildCompactDirTreeCompactsMiddleDirsAndCountsTotals(t *testing.T) {
+	t.Parallel()
 	paths := []string{
 		".agents/rules/a.md",
 		".agents/rules/b.md",
@@ -41,6 +42,7 @@ func TestBuildCompactDirTreeCompactsMiddleDirsAndCountsTotals(t *testing.T) {
 }
 
 func TestUsagesPanelSplitSashAndDirectoryGrouping(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":                "module example.com/usagesdir\n\ngo 1.22\n",
 		"app/dao/auto_rule.go":  "package dao\n\nfunc NewAutoRuleDaoImpl(database Database) {}\n",
@@ -165,6 +167,7 @@ func TestUsagesPanelSplitSashAndDirectoryGrouping(t *testing.T) {
 }
 
 func TestGitSidebarDirectoryGroupingAndFolderStage(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGitForUI(t, ws, "init", "-b", "main")
 	runGitForUI(t, ws, "config", "user.name", "Tester")

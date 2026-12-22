@@ -1766,11 +1766,12 @@ func registerPlanTools(srv *mcp.Server, svc engine.Service) {
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name: "update_plan",
 		Meta: mcp.Meta{"anthropic/alwaysLoad": true},
-		Description: "Keep the task list card Gode shows right under the user's message while you work. Every request that edits files or runs more than one tool/command gets one (investigate-then-fix, deploy/check logs, compare docs, implement-and-test, anything multi-step); only a single-command answer or pure conversation does not.\n\n" +
-			"Never spend a message on this tool alone: send it IN PARALLEL in the same message as another tool call, so it costs zero extra round trips.\n" +
+		Description: "Keep the task list card Gode shows for your turn up to date while you work. Every request that edits files or runs more than one tool/command gets one (investigate-then-fix, deploy/check logs, compare docs, implement-and-test, anything multi-step); only a single-command answer or pure conversation does not.\n\n" +
+			"While working, send it IN PARALLEL in the same message as another tool call so intermediate updates cost zero extra round trips.\n" +
 			"- First call: with the VERY FIRST tool call of the turn (even one that only reads or searches): {\"intro\": \"...\", \"items\": [...]} — a concise 1-sentence intro in the user's language and 2-5 short imperative items (no numbering), marking the step you are starting \"in_progress\" and the rest \"pending\".\n" +
 			"- Next step: {\"advance\": true} alongside the tool call that begins the next step (marks the current in_progress item done and starts the next pending item).\n" +
 			"- Out of order: {\"done\": [1, 2], \"start\": 3} or {\"fail\": 2} (1-based).\n" +
+			"- Finish: BEFORE writing your final response, make sure every step you actually completed is marked \"done\" (send one final update such as {\"done\": [3, 4]} or {\"advance\": true} if no more tool calls remain; leave genuinely unfinished or blocked steps \"pending\" or \"failed\").\n" +
 			"- Plan changed: send {\"items\": [...]} again with the updated whole list.",
 	}, "", func(_ context.Context, args updatePlanArgs) (*mcp.CallToolResult, error) {
 		count := len(args.Items)

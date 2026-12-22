@@ -458,6 +458,7 @@ func TestWorkspaceEmptyProjectScopeAndNonGit(t *testing.T) {
 }
 
 func TestWorkspaceNarrowBranchPreservesTicket(t *testing.T) {
+	t.Parallel()
 	for _, s := range []string{"feature/YAAS-24389-stream-disconnect", "YAAS-24389_stream_dsp_disconnect", "修复/YAAS-24389-整理门店页面的数据加载"} {
 		got := shortWorkspaceBranch(s, 26)
 		if len([]rune(got)) > 26 || !strings.Contains(got, "YAAS-24389") || !strings.HasSuffix(got, string([]rune(s)[len([]rune(s))-4:])) {

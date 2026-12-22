@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
@@ -78,6 +79,55 @@ func darwinCanonicalPath(path string) (string, bool) {
 				resolved = filepath.Join(parts...)
 			}
 			return filepath.Clean(resolved), true
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", false
+		}
+		parent, base, ok := splitRawPathLast(cur)
+		if !ok {
+			return "", false
+		}
+		tail = append(tail, base)
+		cur = parent
+	}
+}
+
+// canonicalDarwinPath recovers the filesystem's exact on-disk spelling (case
+// and symlinks) using macOS fcntl(F_GETPATH) in O(1), avoiding per-segment
+// os.ReadDir walks over large shared directories such as /var/folders/.../T.
+func canonicalDarwinPath(path string) (string, bool) {
+	if path == "" || strings.IndexByte(path, 0) >= 0 {
+		return "", false
+	}
+	cur := filepath.Clean(path)
+	var tail []string
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() && !info.Mode().IsRegular() {
+				return "", false
+			}
+			f, openErr := os.Open(cur)
+			if openErr != nil {
+				return "", false
+			}
+			var buf [1024]byte // macOS MAXPATHLEN
+			_, _, errno := syscall.Syscall(syscall.SYS_FCNTL, f.Fd(), uintptr(syscall.F_GETPATH), uintptr(unsafe.Pointer(&buf[0])))
+			_ = f.Close()
+			if errno == 0 {
+				n := bytes.IndexByte(buf[:], 0)
+				if n < 0 {
+					n = len(buf)
+				}
+				resolved := filepath.Clean(string(buf[:n]))
+				if resolved != "" {
+					for i := len(tail) - 1; i >= 0; i-- {
+						resolved = filepath.Join(resolved, tail[i])
+					}
+					return resolved, true
+				}
+			}
+			return "", false
 		}
 		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return "", false

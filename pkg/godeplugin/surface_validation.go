@@ -138,7 +138,7 @@ func validateView(view ViewResult, renderCaps []string, checkCaps bool) error {
 			}
 		}
 		if n.Type != "input" && n.Type != "select" && n.Type != "toggle" && p.Value != nil ||
-			n.Type != "select" && len(p.Options) != 0 || n.Type != "tabs" && (len(p.Items) != 0 || p.Selected != "") ||
+			n.Type != "select" && len(p.Options) != 0 || n.Type != "tabs" && (len(p.Items) != 0 || p.Selected != "" || p.Closable) ||
 			n.Type != "grid" && (p.Editable || p.SortColumn != "" || p.SortDirection != "" || p.Filter != "") {
 			return viewError(CodeValidation, "Unexpected properties on %s", n.ID)
 		}
@@ -154,7 +154,15 @@ func validateView(view ViewResult, renderCaps []string, checkCaps bool) error {
 				return viewError(CodeValidation, "Unknown selection on %s", n.ID)
 			}
 		}
-		if n.Type != "grid" && n.Type != "canvas" && n.Type != "bitmap" && !isWidgetControl(n.Type) && len(n.Events) > 0 && (event == "" || len(n.Events) != 1 || n.Events[0] != event) {
+		if n.Type == "tabs" {
+			seenEv := make(map[string]bool, len(n.Events))
+			for _, ev := range n.Events {
+				if (ev != "select" && ev != "tabs.close") || seenEv[ev] {
+					return viewError(CodeValidation, "Invalid events on %s", n.ID)
+				}
+				seenEv[ev] = true
+			}
+		} else if n.Type != "grid" && n.Type != "canvas" && n.Type != "bitmap" && !isWidgetControl(n.Type) && len(n.Events) > 0 && (event == "" || len(n.Events) != 1 || n.Events[0] != event) {
 			return viewError(CodeValidation, "Invalid events on %s", n.ID)
 		}
 		if len(n.Children) != 0 && !isContainerControl(n.Type) {
@@ -249,6 +257,12 @@ func ValidateEvent(root *Node, event EventRequest, readOnly bool) error {
 			items := n.Props.Options
 			if n.Type == "tabs" {
 				items = n.Props.Items
+				if event.Type == "tabs.close" {
+					if n.Props.Closable && slices.ContainsFunc(items, func(o Option) bool { return o.ID == v }) {
+						return nil
+					}
+					return viewError(CodeValidation, "Tab %q is not closable on %s", v, n.ID)
+				}
 			}
 			if slices.ContainsFunc(items, func(o Option) bool { return o.ID == v }) {
 				return nil

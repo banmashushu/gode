@@ -9,6 +9,7 @@ import (
 )
 
 func TestMinimapChangedLines(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("文本", 4000)
 	for _, tt := range []struct {
 		name, original, current string
@@ -31,6 +32,7 @@ func TestMinimapChangedLines(t *testing.T) {
 }
 
 func TestMinimapReplacedBuffers(t *testing.T) {
+	t.Parallel()
 	path := t.Name() + ".go"
 	buf := editor.NewBuffer("package p\n")
 	entry := minimapPrepareEntry(buf, path, path, buf.Version())

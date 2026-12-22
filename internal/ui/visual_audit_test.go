@@ -17,6 +17,7 @@ import (
 // a real workspace (defaulting to /Users/zhangchuan/GolandProjects/harbor when
 // GODE_VISUAL_AUDIT_DIR is set) and exercises interactive keyboard/mouse flows.
 func TestVisualAuditCapture(t *testing.T) {
+	t.Parallel()
 	outDir := os.Getenv("GODE_VISUAL_AUDIT_OUT")
 	if outDir == "" {
 		t.Skip("set GODE_VISUAL_AUDIT_OUT to capture visual audit screenshots")
@@ -179,6 +180,7 @@ func TestVisualAuditCapture(t *testing.T) {
 // Go / Java / TypeScript / Python / Rust file icons side by side alongside the new
 // Welcome screen and Multi-Window Project Switcher when GODE_VISUAL_AUDIT_OUT is set.
 func TestMultiLangIconsAndWelcomeVisualAudit(t *testing.T) {
+	t.Parallel()
 	outDir := os.Getenv("GODE_VISUAL_AUDIT_OUT")
 	if outDir == "" {
 		t.Skip("set GODE_VISUAL_AUDIT_OUT to capture multi-lang icon audit")
@@ -256,6 +258,7 @@ func TestMultiLangIconsAndWelcomeVisualAudit(t *testing.T) {
 // Multi-Lane Git Log, Syntax-Highlighted Bezier Diff Tab, and Liquid Glass 4-Column
 // Theme Settings) when GODE_VISUAL_AUDIT_OUT is set.
 func TestWincParityVisualAudit(t *testing.T) {
+	t.Parallel()
 	outDir := os.Getenv("GODE_VISUAL_AUDIT_OUT")
 	if outDir == "" {
 		t.Skip("set GODE_VISUAL_AUDIT_OUT to capture Winc parity visual audit")

@@ -18,6 +18,7 @@ import (
 // ⇧Enter, ⌘/, ⇧⌘U, ⌘K, ⌘L, ⌘E, ⌘R, ⇧⌘T, ⌃↑/⌃↓, ⇧⌘F12, and ⇧⌘⌫) execute cleanly
 // even while the code editor has keyboard focus (never hijacked by Zed defaults).
 func TestIdeaKeymapShortcutsWhenEditorFocused(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	implPath := filepath.Join(ws, "calc.go")
 	testPath := filepath.Join(ws, "calc_test.go")
@@ -238,6 +239,7 @@ func TestIdeaKeymapShortcutsWhenEditorFocused(t *testing.T) {
 }
 
 func TestCmdClickTriggersOnDefinitionWithIdeaBindings(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	implPath := filepath.Join(dir, "main.go")
 	src := "package main\n\nfunc targetFunc() {}\n\nfunc main() {\n\ttargetFunc()\n}\n"

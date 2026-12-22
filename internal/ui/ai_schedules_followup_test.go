@@ -44,6 +44,7 @@ func (b *captureAIBackend) RunTurn(_ context.Context, req ai.TurnRequest, emit f
 }
 
 func TestAIScheduleRunningListPageAndBackNavigation(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)
@@ -129,6 +130,7 @@ func TestAIScheduleRunningListPageAndBackNavigation(t *testing.T) {
 }
 
 func TestAIScheduleRunConversationFollowUpCarriesContext(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	eng, err := engine.New(ws, "test")
 	if err != nil {
@@ -225,6 +227,7 @@ func TestAIScheduleRunConversationFollowUpCarriesContext(t *testing.T) {
 }
 
 func TestAIScheduleHistoryCardContinueInChatLoadsContextWithoutSending(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	eng, err := engine.New(ws, "test")
 	if err != nil {

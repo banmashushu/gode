@@ -43,21 +43,15 @@ func runGitForUI(t *testing.T, dir string, args ...string) {
 			}
 		}
 		if !bare {
-			for _, cfg := range [][]string{
-				{"config", "user.name", "Tester"},
-				{"config", "user.email", "test@example.com"},
-			} {
-				c := exec.Command("git", cfg...)
-				c.Dir = dir
-				if out, err := c.CombinedOutput(); err != nil {
-					t.Fatalf("git %v failed: %v\n%s", cfg, err, out)
-				}
+			if err := appendTestGitConfig(dir, "\n[user]\n\tname = Tester\n\temail = test@example.com\n"); err != nil {
+				t.Fatalf("append test git config failed: %v", err)
 			}
 		}
 	}
 }
 
 func TestBranchPickerTreeSelectsWithoutCheckoutAndOpensActions(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGitForUI(t, ws, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
@@ -147,6 +141,7 @@ func TestBranchPickerTreeSelectsWithoutCheckoutAndOpensActions(t *testing.T) {
 }
 
 func TestUsagesModalLongSnippetsRenderSingleLineCleanly(t *testing.T) {
+	t.Parallel()
 	if got := normalizeSingleLineSnippet("\tcontroller.ResponseJSON(c,\n\t\tresponse.OrderDetailResponseFrom(a, b))\n"); got != "controller.ResponseJSON(c, response.OrderDetailResponseFrom(a, b))" {
 		t.Fatalf("normalizeSingleLineSnippet unexpected result: %q", got)
 	}
@@ -218,6 +213,7 @@ func TestUsagesModalLongSnippetsRenderSingleLineCleanly(t *testing.T) {
 }
 
 func TestIdeaMergeDialogLongLinesCollapseNavigationAndInlineEdit(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGitForUI(t, ws, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(ws, "init.go"), []byte("package worker\n"), 0o644); err != nil {
@@ -307,6 +303,7 @@ func TestIdeaMergeDialogLongLinesCollapseNavigationAndInlineEdit(t *testing.T) {
 }
 
 func TestGitOpProgressIndicatorAndCompletionToast(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGitForUI(t, ws, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package a\n"), 0o644); err != nil {
@@ -353,6 +350,7 @@ func TestGitOpProgressIndicatorAndCompletionToast(t *testing.T) {
 }
 
 func TestGitAutoFetchDefaultsSilentRefreshAndSettingsUI(t *testing.T) {
+	t.Parallel()
 	// 1. Default settings enable Git auto-fetch every 3 minutes (180s).
 	def := config.Default()
 	if !def.GitAutoFetch || def.EffectiveGitAutoFetchIntervalSec() != 180 {
@@ -499,6 +497,7 @@ func TestGitAutoFetchDefaultsSilentRefreshAndSettingsUI(t *testing.T) {
 }
 
 func TestDiffViewLongLinesHorizontalScrollSplitAndInline(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	eng, err := engine.New(ws, "gui")
 	if err != nil {
@@ -583,6 +582,7 @@ func TestDiffViewLongLinesHorizontalScrollSplitAndInline(t *testing.T) {
 }
 
 func TestComputeAnchoredCardLayout(t *testing.T) {
+	t.Parallel()
 	// Normal position: cleanly below anchor.BottomY & slightly left of X
 	x, y, cardW, maxH := computeAnchoredCardLayout(
 		popupAnchor{X: 300, TopY: 162, BottomY: 180, Valid: true},
@@ -618,6 +618,7 @@ func TestComputeAnchoredCardLayout(t *testing.T) {
 }
 
 func TestUsagesModalFollowsMouseAndKeyboardFollowsCaret(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	f := filepath.Join(ws, "main.go")
 	if err := os.WriteFile(f, []byte("package main\n\nconst RequestIDKey = \"rid\"\n\nfunc main() {}\n"), 0o644); err != nil {
@@ -704,6 +705,7 @@ func TestUsagesModalFollowsMouseAndKeyboardFollowsCaret(t *testing.T) {
 }
 
 func TestNavChoicesModalImplementationsAndParentInterfaces(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	implFile := filepath.Join(ws, "store.go")
 	testFile := filepath.Join(ws, "store_test.go")
@@ -779,6 +781,7 @@ func TestNavChoicesModalImplementationsAndParentInterfaces(t *testing.T) {
 }
 
 func TestUsagesAndNavChoicesTypeFilterAndTabCycle(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	prodFile := filepath.Join(ws, "order.go")
 	testFile := filepath.Join(ws, "order_test.go")
@@ -873,6 +876,7 @@ func TestUsagesAndNavChoicesTypeFilterAndTabCycle(t *testing.T) {
 }
 
 func TestGitLogHistoricalCommitFileDiffAndFullCommitDiff(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGitForUI(t, ws, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package main\n\nfunc A() int { return 1 }\n"), 0o644); err != nil {
@@ -985,6 +989,7 @@ func TestGitLogHistoricalCommitFileDiffAndFullCommitDiff(t *testing.T) {
 }
 
 func TestBranchPickerSortToggleNaturalAndRecent(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGitForUI(t, ws, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0o644); err != nil {
@@ -1063,6 +1068,7 @@ func TestBranchPickerSortToggleNaturalAndRecent(t *testing.T) {
 }
 
 func TestUsagesModalAndPanelVirtualizationAndLazyPreview(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	targetPath := filepath.Join(ws, "pkg", "caller_0000.go")
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {

@@ -946,6 +946,7 @@ func TestNavPendingPhaseASTFallbackRevertsToDefinition(t *testing.T) {
 	}
 
 	// Verify English locale wording as well.
+	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("en")
 	if got := app.formatPendingNavLabel(d, engine.NavPhaseASTFallback, "查找定义", "definition"); got != "Fast AST lookup..." {
 		t.Fatalf("expected en AST fallback label, got %q", got)

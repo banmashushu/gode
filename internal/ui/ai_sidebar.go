@@ -11054,14 +11054,28 @@ func (a *App) stopAITurnPreservingQueue(sessionID string) {
 }
 
 func (a *App) aiQueuedPromptsStrip(c *ui.Context, p theme.Palette, sessionID string, items []ai.QueuedPrompt) {
+	allDelivering := len(items) > 0
+	for _, it := range items {
+		if !it.Delivering {
+			allDelivering = false
+			break
+		}
+	}
 	ui.Column(c.Key("ai-queued-bar")).FillWidth().Shrink(0).Padding(6, 10).Gap(4).
 		Background(p.AIViolet.Alpha(0.08)).BorderWidth(1, 0, 0, 0).BorderColor(p.AIViolet.Alpha(0.28)).Children(func() {
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Width(6).Height(6).Radius(3).Background(p.AIViolet).Shrink(0)
-			ui.Textf(c, a.tr("待加入对话 (%d)", "Pending follow-up (%d)"), len(items)).
-				FontSize(10.5).Bold().TextColor(p.AIViolet).Grow(1).MinWidth(0).SingleLine()
-			ui.Text(c, a.tr("不打断执行 · ↑ 撤回编辑", "Won't interrupt · ↑ to edit")).
-				FontSize(9.5).TextColor(p.TextDim).SingleLine()
+			if allDelivering {
+				ui.Textf(c, a.tr("已送达本轮 (%d)", "Joining turn (%d)"), len(items)).
+					FontSize(10.5).Bold().TextColor(p.AIViolet).Grow(1).MinWidth(0).SingleLine()
+				ui.Text(c, a.tr("当前步骤结束后立即并入对话", "Will merge after current step")).
+					FontSize(9.5).TextColor(p.TextDim).SingleLine()
+			} else {
+				ui.Textf(c, a.tr("待加入对话 (%d)", "Pending follow-up (%d)"), len(items)).
+					FontSize(10.5).Bold().TextColor(p.AIViolet).Grow(1).MinWidth(0).SingleLine()
+				ui.Text(c, a.tr("不打断执行 · ↑ 撤回编辑", "Won't interrupt · ↑ to edit")).
+					FontSize(9.5).TextColor(p.TextDim).SingleLine()
+			}
 		})
 		for idx, item := range items {
 			q := item
@@ -11081,6 +11095,12 @@ func (a *App) aiQueuedPromptsStrip(c *ui.Context, p theme.Palette, sessionID str
 					ui.Row(c).Height(16).Padding(0, 5).Center().Radius(3).Background(p.AIViolet.Alpha(0.12)).Shrink(0).Children(func() {
 						ui.Textf(c, "@%d", len(q.Attachments)).FontSize(9.5).TextColor(p.AIViolet).SingleLine()
 					})
+				}
+				if q.Delivering {
+					ui.Row(c).Height(16).Padding(0, 5).Center().Radius(3).Background(p.AIViolet.Alpha(0.14)).Shrink(0).Children(func() {
+						ui.Text(c, a.tr("注入中", "Injecting")).FontSize(9.5).Bold().TextColor(p.AIViolet).SingleLine()
+					})
+					return
 				}
 				editBtn := ui.Row(c.Key("ai-q-edit-" + q.ID)).Width(20).Height(20).Center().Radius(4).Shrink(0).
 					Cursor(ui.CursorPointer).Role(ui.RoleButton).

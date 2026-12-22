@@ -12,6 +12,7 @@ import (
 )
 
 func TestGridClipboardPreservesQuotedCells(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		clip       string
 		rows, cols int
@@ -44,6 +45,7 @@ func TestGridClipboardPreservesQuotedCells(t *testing.T) {
 }
 
 func TestGridClipboardAtomicPasteCrossesPagesAndUsesStableIDs(t *testing.T) {
+	t.Parallel()
 	h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) {
 		if q.Rows > 100 {
 			return gp.RangeResult{}, &gp.RPCError{Code: gp.CodeLimit, Message: "shrink"}
@@ -107,6 +109,7 @@ func TestGridClipboardAtomicPasteCrossesPagesAndUsesStableIDs(t *testing.T) {
 }
 
 func TestGridClipboardRejectsPartialOrInconsistentBatch(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"locked", "changed", "reused", "error"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) {
@@ -146,6 +149,7 @@ func TestGridClipboardRejectsPartialOrInconsistentBatch(t *testing.T) {
 }
 
 func TestGridClipboardRejectsIDFromOutsideSelection(t *testing.T) {
+	t.Parallel()
 	for _, axis := range []string{"row", "column"} {
 		t.Run(axis, func(t *testing.T) {
 			h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) {
@@ -186,6 +190,7 @@ func TestGridClipboardRejectsIDFromOutsideSelection(t *testing.T) {
 }
 
 func TestGridClipboardPreservesSingleBlank(t *testing.T) {
+	t.Parallel()
 	clip, err := encodeGridClipboard([]string{""}, 1)
 	if err != nil || clip == "" {
 		t.Fatalf("blank cell became an empty system clipboard: %v", err)

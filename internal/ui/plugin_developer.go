@@ -137,12 +137,16 @@ func (a *App) watchDeveloper(d *pluginDeveloper) {
 	}
 	d.watching = true
 	initial := d.active
+	watchInterval := a.plugins.devWatchInterval
+	if watchInterval <= 0 {
+		watchInterval = 600 * time.Millisecond
+	}
 	go func() {
 		var stable plugins.StableBuild
 		stable.Observe(initial.Report.Digest)
 		stable.Observe(initial.Report.Digest)
 		failures := 0
-		timer := time.NewTimer(600 * time.Millisecond)
+		timer := time.NewTimer(watchInterval)
 		defer timer.Stop()
 		for {
 			select {
@@ -173,7 +177,7 @@ func (a *App) watchDeveloper(d *pluginDeveloper) {
 					})
 				}
 			}
-			timer.Reset(600 * time.Millisecond)
+			timer.Reset(watchInterval)
 		}
 	}()
 }
@@ -315,6 +319,10 @@ func (a *App) restoreDevelopment(d *pluginDeveloper, b *plugins.DevelopmentBuild
 			}
 		}
 	}
+	settleDelay := a.plugins.devSettleDelay
+	if settleDelay <= 0 {
+		settleDelay = 450 * time.Millisecond
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(d.ctx, 45*time.Second)
 		defer cancel()
@@ -339,7 +347,7 @@ func (a *App) restoreDevelopment(d *pluginDeveloper, b *plugins.DevelopmentBuild
 			select {
 			case <-ctx.Done():
 				err = ctx.Err()
-			case <-time.After(450 * time.Millisecond):
+			case <-time.After(settleDelay):
 			}
 		}
 		if err == nil {

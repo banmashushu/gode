@@ -165,6 +165,8 @@ type pluginConfigSnapshot struct {
 
 type pluginUIState struct {
 	developer              *pluginDeveloper
+	devWatchInterval       time.Duration // optional per-App override for deterministic dev watcher tests
+	devSettleDelay         time.Duration // optional per-App override for deterministic dev reload tests
 	pickForTest            plugins.FilePicker
 	panels                 map[string]*surfacePanel
 	sidePanel, bottomPanel string
@@ -710,7 +712,11 @@ func (a *App) handlePluginActionResult(pluginID, docURI string, res godeplugin.A
 		a.notifyToast(pluginID, res.Toast, tone)
 	}
 	if res.OpenURL != "" {
-		a.plugins.pendingOpenURL = res.OpenURL
+		if safeURL, ok := validatePluginMarkdownURL(res.OpenURL); ok {
+			a.plugins.pendingOpenURL = safeURL
+		} else {
+			a.notifyToast(pluginID, a.tr("已拦截不安全的外部链接协议", "Blocked unsafe external URL scheme"), "warn")
+		}
 	}
 	if res.OpenSettings {
 		a.openPluginSettings(pluginID)

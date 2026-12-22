@@ -149,6 +149,7 @@ type QueuedPrompt struct {
 	Text        string              `json:"text"`
 	Attachments []ContextAttachment `json:"attachments,omitempty"`
 	QueuedAt    time.Time           `json:"queued_at"`
+	Delivering  bool                `json:"delivering,omitempty"` // already written to live backend stream, awaiting boundary ack
 }
 
 // ReconfirmOriginKey captures the immutable provenance identity of a pending
@@ -533,9 +534,10 @@ type Event struct {
 	HasMCPServers bool              `json:"has_mcp_servers,omitempty"`
 
 	// ThinkingDelta / TextDelta / UserInjected / Error
-	Text        string              `json:"text,omitempty"`
-	Attachments []ContextAttachment `json:"attachments,omitempty"`
-	Err         string              `json:"err,omitempty"`
+	Text              string              `json:"text,omitempty"`
+	Attachments       []ContextAttachment `json:"attachments,omitempty"`
+	Err               string              `json:"err,omitempty"`
+	injectedPromptIDs []string            // optional QueuedPrompt IDs acknowledged by EventUserInjected
 	// Local stream reconciliation. The UI persists only the final block text.
 	textBlock    int
 	textSnapshot string
@@ -611,9 +613,12 @@ type TurnRequest struct {
 	History            []Message              `json:"history,omitempty"` // prior turns for stateless API backends or cross-backend handoff
 	DisableTools       bool                   `json:"disable_tools,omitempty"`
 	// DrainSteer atomically pops any queued follow-up prompts submitted while
-	// this turn is running so multi-step backends (e.g. Direct API tool loops)
-	// can inject them into the active turn at safe boundaries without cancelling.
-	DrainSteer func() []QueuedPrompt `json:"-"`
+	// this turn is running so multi-step / streaming backends (Direct API,
+	// Claude CLI, ACP) can inject them into the active turn at safe boundaries
+	// without cancelling.
+	DrainSteer   func() []QueuedPrompt `json:"-"`
+	steerNotify  <-chan struct{}       // signaled non-blockingly when a follow-up is queued
+	requeueSteer func([]QueuedPrompt)  // restores un-delivered prompts to the front of the queue on fallback
 
 	// Internal execution guard, initial dispatch tracker, and two-phase steered
 	// follow-up reserver installed by Manager (never serialized).

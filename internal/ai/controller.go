@@ -123,6 +123,9 @@ type SessionRuntime struct {
 	activeWritable           bool
 	PendingApproval          bool
 	queuedItems              []QueuedItem
+	deliveringSteers         []QueuedItem // drained into a live backend stream, awaiting EventUserInjected
+	steerNotify              chan struct{}
+	turnStartAsstIdx         int
 	staleEntries             []PendingReconfirmRef
 	staleQueuedRev           uint64
 	activeTurnScope          ScopeBinding
@@ -245,13 +248,20 @@ func (rt *SessionRuntime) enqueueWithOrigin(text string, attachments []ContextAt
 		Origin: origin,
 	}
 	rt.queuedItems = append(rt.queuedItems, item)
+	if rt.steerNotify != nil {
+		select {
+		case rt.steerNotify <- struct{}{}:
+		default:
+		}
+	}
 	return item
 }
 
 // claimQueuedAndSteerLocked atomically claims any uncommitted rt.pendingSteer
-// (via lock-free atomic CAS, safe while holding Manager.mu) AND drains
-// rt.queuedItems, returning the combined items sorted by ascending Seq so
-// earlier reserved follow-ups ALWAYS precede newer queued items (A1/A4).
+// (via lock-free atomic CAS, safe while holding Manager.mu), any in-flight
+// rt.deliveringSteers, AND drains rt.queuedItems, returning the combined items
+// sorted by ascending Seq so earlier reserved/in-flight follow-ups ALWAYS
+// precede newer queued items (A1/A4).
 func (rt *SessionRuntime) claimQueuedAndSteerLocked() []QueuedItem {
 	if rt == nil {
 		return nil
@@ -263,9 +273,19 @@ func (rt *SessionRuntime) claimQueuedAndSteerLocked() []QueuedItem {
 			merged = append(merged, claimed...)
 		}
 	}
+	if len(rt.deliveringSteers) > 0 {
+		for _, it := range rt.deliveringSteers {
+			cp := it.clone()
+			cp.Prompt.Delivering = false
+			merged = append(merged, cp)
+		}
+		rt.deliveringSteers = nil
+	}
 	if len(rt.queuedItems) > 0 {
 		for _, it := range rt.queuedItems {
-			merged = append(merged, it.clone())
+			cp := it.clone()
+			cp.Prompt.Delivering = false
+			merged = append(merged, cp)
 		}
 		rt.queuedItems = nil
 	}
@@ -572,6 +592,56 @@ func (m *Manager) migrateStaleEntriesOnRemountLocked(sessionID string, rt *Sessi
 	rt.staleQueuedRev++
 	stampStaleListRevision(rt.staleEntries, newOwnerEpoch, rt.staleQueuedRev)
 	return len(rt.staleEntries) > 0
+}
+
+func (rt *SessionRuntime) removeDelivering(ids []string) {
+	if len(rt.deliveringSteers) == 0 || len(ids) == 0 {
+		return
+	}
+	drop := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			drop[id] = true
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	kept := rt.deliveringSteers[:0]
+	for _, it := range rt.deliveringSteers {
+		if !drop[it.Prompt.ID] {
+			kept = append(kept, it)
+		}
+	}
+	rt.deliveringSteers = kept
+}
+
+func (rt *SessionRuntime) takeDelivering(ids []string) []QueuedItem {
+	if len(rt.deliveringSteers) == 0 || len(ids) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			want[id] = true
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	var taken []QueuedItem
+	kept := rt.deliveringSteers[:0]
+	for _, it := range rt.deliveringSteers {
+		if want[it.Prompt.ID] {
+			cp := it.clone()
+			cp.Prompt.Delivering = false
+			taken = append(taken, cp)
+		} else {
+			kept = append(kept, it)
+		}
+	}
+	rt.deliveringSteers = kept
+	return taken
 }
 
 // MergeQueuedPrompts folds one or more queued follow-up messages into a single
@@ -1381,6 +1451,11 @@ func (m *Manager) prepareQueueClassifyContext(sessionID string, turnEngine *engi
 			curFollow = false
 		}
 		for _, it := range rt.queuedItems {
+			if it.Origin.Scope.Captured {
+				checks = append(checks, itemCheck{seq: it.Seq, scope: it.Origin.Scope.Clone()})
+			}
+		}
+		for _, it := range rt.deliveringSteers {
 			if it.Origin.Scope.Captured {
 				checks = append(checks, itemCheck{seq: it.Seq, scope: it.Origin.Scope.Clone()})
 			}
@@ -4868,10 +4943,23 @@ func (m *Manager) QueuedPrompts(sessionID string) []QueuedPrompt {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	rt := m.sessions[sessionID]
-	if rt == nil || len(rt.queuedItems) == 0 {
+	if rt == nil || (len(rt.deliveringSteers) == 0 && len(rt.queuedItems) == 0) {
 		return nil
 	}
-	return queuedPromptsFromItems(rt.queuedItems)
+	out := make([]QueuedPrompt, 0, len(rt.deliveringSteers)+len(rt.queuedItems))
+	for _, it := range rt.deliveringSteers {
+		q := it.Prompt
+		q.Attachments = slices.Clone(q.Attachments)
+		q.Delivering = true
+		out = append(out, q)
+	}
+	for _, it := range rt.queuedItems {
+		q := it.Prompt
+		q.Attachments = slices.Clone(q.Attachments)
+		q.Delivering = false
+		out = append(out, q)
+	}
+	return out
 }
 
 // QueuedItems returns a deep-cloned snapshot of pending follow-up items (with
@@ -4883,12 +4971,19 @@ func (m *Manager) QueuedItems(sessionID string) []QueuedItem {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	rt := m.sessions[sessionID]
-	if rt == nil || len(rt.queuedItems) == 0 {
+	if rt == nil || (len(rt.deliveringSteers) == 0 && len(rt.queuedItems) == 0) {
 		return nil
 	}
-	out := make([]QueuedItem, len(rt.queuedItems))
-	for i, it := range rt.queuedItems {
-		out[i] = it.clone()
+	out := make([]QueuedItem, 0, len(rt.deliveringSteers)+len(rt.queuedItems))
+	for _, it := range rt.deliveringSteers {
+		cp := it.clone()
+		cp.Prompt.Delivering = true
+		out = append(out, cp)
+	}
+	for _, it := range rt.queuedItems {
+		cp := it.clone()
+		cp.Prompt.Delivering = false
+		out = append(out, cp)
 	}
 	return out
 }
@@ -8322,6 +8417,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 	}
 
 	// Snapshot prior history BEFORE appending this turn (for API backends or CLI handoff).
+	session.attachLegacyPlan()
 	historyCopy := cloneMessages(session.Messages)
 
 	turnID := fmt.Sprintf("turn-%d-%d", now.UnixNano(), queuedPromptSeq.Add(1))
@@ -8356,7 +8452,6 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 		Role:      "assistant",
 		CreatedAt: now,
 	}
-	session.attachLegacyPlan()
 	session.PlanSteps = nil
 	session.PlanIntro = ""
 	session.Messages = append(session.Messages, userMsg, asstMsg)
@@ -8428,6 +8523,9 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 	rt.turnRoot = session.WorkspaceRoot
 	rt.activeTurnEngine = turnEngine
 	rt.activeTurnScope = initialOriginScope.Clone()
+	rt.turnStartAsstIdx = asstIdx
+	rt.deliveringSteers = nil
+	rt.steerNotify = nil
 	rt.cancelFollowUps()
 	rt.SuggestedPrompt = ""
 	rt.turnCtx = ctx
@@ -8482,6 +8580,9 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 			req.claudeAutoCompact = m.lastCfg.ClaudeAutoCompact[model]
 		}
 		if finished == nil {
+			steerCh := make(chan struct{}, 1)
+			rt.steerNotify = steerCh
+			req.steerNotify = steerCh
 			req.DrainSteer = func() []QueuedPrompt {
 				m.mu.RLock()
 				live := !m.closed &&
@@ -8556,7 +8657,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 					}
 				}
 				if blocked {
-					if len(myRT.queuedItems) > 0 || myRT.pendingSteer != nil {
+					if len(myRT.queuedItems) > 0 || len(myRT.deliveringSteers) > 0 || myRT.pendingSteer != nil {
 						m.isolateQueuedForReconfirmLocked(mySessID, myRT)
 						m.mu.Unlock()
 						m.notify()
@@ -8624,10 +8725,59 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 					return nil
 				}
 				drained := queuedPromptsFromItems(compatItems)
+				for i := range drained {
+					drained[i].Delivering = false
+				}
+				for _, it := range compatItems {
+					inflight := it.clone()
+					inflight.Prompt.Delivering = true
+					myRT.deliveringSteers = append(myRT.deliveringSteers, inflight)
+				}
 				myRT.queuedItems = nil
 				m.mu.Unlock()
 				m.notify()
 				return drained
+			}
+			req.requeueSteer = func(items []QueuedPrompt) {
+				if len(items) == 0 {
+					return
+				}
+				ids := make([]string, 0, len(items))
+				for _, q := range items {
+					if q.ID != "" {
+						ids = append(ids, q.ID)
+					}
+				}
+				if len(ids) == 0 {
+					return
+				}
+				m.mu.Lock()
+				if m.closed ||
+					m.sessions[mySessID] != myRT ||
+					myRT.Session != mySess ||
+					myRT.sessionEpoch.Load() != turnSessEpoch ||
+					m.sessionDeleteEpoch[mySessID] != turnDelEpoch ||
+					!myRT.Running ||
+					myRT.draining ||
+					myRT.isCancelRequestedLocked() ||
+					myRT.turnEpoch != myTurnEpoch ||
+					ctx.Err() != nil {
+					m.mu.Unlock()
+					return
+				}
+				restored := myRT.takeDelivering(ids)
+				if len(restored) == 0 {
+					m.mu.Unlock()
+					return
+				}
+				myRT.queuedItems = append(restored, myRT.queuedItems...)
+				if len(myRT.queuedItems) > 1 {
+					slices.SortFunc(myRT.queuedItems, func(a, b QueuedItem) int {
+						return cmp.Compare(a.Seq, b.Seq)
+					})
+				}
+				m.mu.Unlock()
+				m.notify()
 			}
 		}
 	}
@@ -8726,6 +8876,9 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 			rt.turnBackendID = ""
 			rt.turnRoot = ""
 			rt.activeTurnEngine = nil
+			rt.turnStartAsstIdx = 0
+			rt.deliveringSteers = nil
+			rt.steerNotify = nil
 			rt.turnCtx = nil
 			rt.cancel = nil
 			rt.cancelRequestedTurnEpoch = 0
@@ -8809,6 +8962,8 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 	go func() {
 		defer m.turnWG.Done()
 		var turnErr error
+		var emitMu sync.Mutex
+		batchStartAsstIdx := asstIdx
 		curAsstIdx := asstIdx
 		curAsstMsgID := asstMsg.ID
 		curTurnBatchSeq := myTurnBatchSeq
@@ -8875,6 +9030,9 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 				unwatchEnv()
 			}
 			closeOwnedEnv()
+			emitMu.Lock()
+			finalAsstIdx := curAsstIdx
+			emitMu.Unlock()
 			m.mu.Lock()
 			stillPresent := m.sessions[mySessID] == rt
 			ownTurn := stillPresent && rt.turnEpoch == myTurnEpoch
@@ -8883,18 +9041,27 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 				rt.sessionEpoch.Load() == turnSessEpoch &&
 				m.sessionDeleteEpoch[mySessID] == turnDelEpoch
 			stillAttached := !m.closed && sameTurn
-			if !finalizedMsg && sameTurn && curAsstIdx >= 0 && curAsstIdx < len(session.Messages) &&
-				(curAsstMsgID == "" || session.Messages[curAsstIdx].ID == curAsstMsgID) {
-				session.Messages[curAsstIdx].Done = true
-				failed := turnErr != nil || session.Messages[curAsstIdx].Error != ""
-				session.Messages[curAsstIdx].finishProgress(ctx.Err() != nil, failed && !errors.Is(turnErr, errClaudeBackgroundDisconnected))
-				if curAsstIdx == len(session.Messages)-1 {
-					session.PlanSteps = slices.Clone(session.Messages[curAsstIdx].PlanSteps)
-					session.PlanIntro = session.Messages[curAsstIdx].PlanIntro
+			if !finalizedMsg && sameTurn && finalAsstIdx >= 0 && finalAsstIdx < len(session.Messages) &&
+				(curAsstMsgID == "" || session.Messages[finalAsstIdx].ID == curAsstMsgID) {
+				startMi := batchStartAsstIdx
+				if startMi < 0 || startMi > finalAsstIdx {
+					startMi = finalAsstIdx
 				}
-				if !opts.isScheduled && turnErr == nil && ctx.Err() == nil && session.Messages[curAsstIdx].Error == "" {
-					session.Messages[curAsstIdx].captureScheduleProposal(curReq, activeBackendID)
-					session.Messages[curAsstIdx].capturePlanProposal(curReq)
+				for mi := startMi; mi <= finalAsstIdx && mi < len(session.Messages); mi++ {
+					if session.Messages[mi].Role != "assistant" {
+						continue
+					}
+					session.Messages[mi].Done = true
+					failed := turnErr != nil || session.Messages[mi].Error != ""
+					session.Messages[mi].finishProgress(ctx.Err() != nil, failed && !errors.Is(turnErr, errClaudeBackgroundDisconnected))
+				}
+				if finalAsstIdx == len(session.Messages)-1 {
+					session.PlanSteps = slices.Clone(session.Messages[finalAsstIdx].PlanSteps)
+					session.PlanIntro = session.Messages[finalAsstIdx].PlanIntro
+				}
+				if !opts.isScheduled && turnErr == nil && ctx.Err() == nil && session.Messages[finalAsstIdx].Error == "" {
+					session.Messages[finalAsstIdx].captureScheduleProposal(curReq, activeBackendID)
+					session.Messages[finalAsstIdx].capturePlanProposal(curReq)
 				}
 				rt.msgRev++
 				finalizedMsg = true
@@ -8908,16 +9075,16 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 			if ownTurn {
 				rt.draining = true
 			}
-			// P1-3: Never leave orphaned follow-ups in rt.queuedItems/pendingSteer when a
-			// turn exits (including after Stop/cancel or error); isolate any
+			// P1-3: Never leave orphaned follow-ups in rt.queuedItems/deliveringSteers/pendingSteer
+			// when a turn exits (including after Stop/cancel or error); isolate any
 			// remaining entries into PendingReconfirmEntries so they never run
 			// out-of-order after a subsequent user prompt.
-			if stillAttached && (len(rt.queuedItems) > 0 || rt.pendingSteer != nil) {
+			if stillAttached && (len(rt.queuedItems) > 0 || len(rt.deliveringSteers) > 0 || rt.pendingSteer != nil) {
 				m.isolateQueuedForReconfirmLocked(mySessID, rt)
 			}
 			if stillAttached && !batchRolledBack && finished == nil && ctx.Err() == nil && turnErr == nil &&
-				m.lastCfg.GenerateFollowUps && curAsstIdx >= 0 && curAsstIdx == len(session.Messages)-1 && session.Messages[curAsstIdx].Error == "" {
-				m.startFollowUpsLocked(rt, backend, curReq.Model, curPrompt, session.Messages[curAsstIdx].PlainText())
+				m.lastCfg.GenerateFollowUps && finalAsstIdx >= 0 && finalAsstIdx == len(session.Messages)-1 && session.Messages[finalAsstIdx].Error == "" {
+				m.startFollowUpsLocked(rt, backend, curReq.Model, curPrompt, session.Messages[finalAsstIdx].PlainText())
 			}
 			needFinalSave := !completedTurnPersisted && stillAttached && store != nil && (!batchRolledBack || !batchRollbackPersisted)
 			var finalSaveRev uint64
@@ -8945,8 +9112,8 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 				} else {
 					turnErr = ctx.Err()
 				}
-			} else if !batchRolledBack && sameTurn && finished != nil && turnErr == nil && curAsstIdx >= 0 && curAsstIdx < len(finalSnap.Messages) && finalSnap.Messages[curAsstIdx].Error != "" {
-				turnErr = errors.New(finalSnap.Messages[curAsstIdx].Error)
+			} else if !batchRolledBack && sameTurn && finished != nil && turnErr == nil && finalAsstIdx >= 0 && finalAsstIdx < len(finalSnap.Messages) && finalSnap.Messages[finalAsstIdx].Error != "" {
+				turnErr = errors.New(finalSnap.Messages[finalAsstIdx].Error)
 			}
 			m.mu.Unlock()
 
@@ -9015,7 +9182,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 			clearProvisionalDeliveryLocked()
 			delete(m.activeTurns, myActiveTurnID)
 			if m.sessions[mySessID] == rt && rt.turnEpoch == myTurnEpoch {
-				if len(rt.queuedItems) > 0 || rt.pendingSteer != nil {
+				if len(rt.queuedItems) > 0 || len(rt.deliveringSteers) > 0 || rt.pendingSteer != nil {
 					if !m.closed {
 						m.isolateQueuedForReconfirmLocked(mySessID, rt)
 					} else {
@@ -9031,6 +9198,9 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 				rt.activeWritable = false
 				rt.turnBackendID = ""
 				rt.turnRoot = ""
+				rt.turnStartAsstIdx = 0
+				rt.deliveringSteers = nil
+				rt.steerNotify = nil
 				rt.activeTurnScope = ScopeBinding{}
 				rt.turnCtx = nil
 				rt.cancel = nil
@@ -9197,7 +9367,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 						}
 					}
 				}
-				if stillAttached && (len(rt.queuedItems) > 0 || rt.pendingSteer != nil) {
+				if stillAttached && (len(rt.queuedItems) > 0 || len(rt.deliveringSteers) > 0 || rt.pendingSteer != nil) {
 					m.isolateQueuedForReconfirmLocked(mySessID, rt)
 				}
 			}
@@ -9719,7 +9889,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 							}
 						}
 						if blocked {
-							if len(rt.queuedItems) > 0 || rt.pendingSteer != nil {
+							if len(rt.queuedItems) > 0 || len(rt.deliveringSteers) > 0 || rt.pendingSteer != nil {
 								m.isolateQueuedForReconfirmLocked(mySessID, rt)
 								m.mu.Unlock()
 								m.notify()
@@ -9894,6 +10064,8 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 					curReq.reserveSteer = nil
 				}
 				turnErr = backend.RunTurn(turnCtx, curReq, func(ev Event) {
+					emitMu.Lock()
+					defer emitMu.Unlock()
 					if ctx.Err() == nil && ev.Kind == EventToolDone {
 						ev.blocked = curReq.blockedCommand(ev)
 					}
@@ -10078,9 +10250,18 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 			stillAttached := !m.closed && sameTurn
 			if !finalizedMsg && sameTurn && curAsstIdx >= 0 && curAsstIdx < len(session.Messages) &&
 				(curAsstMsgID == "" || session.Messages[curAsstIdx].ID == curAsstMsgID) {
-				session.Messages[curAsstIdx].Done = true
-				failed := turnErr != nil || session.Messages[curAsstIdx].Error != ""
-				session.Messages[curAsstIdx].finishProgress(ctx.Err() != nil, failed && !errors.Is(turnErr, errClaudeBackgroundDisconnected))
+				startMi := batchStartAsstIdx
+				if startMi < 0 || startMi > curAsstIdx {
+					startMi = curAsstIdx
+				}
+				for mi := startMi; mi <= curAsstIdx && mi < len(session.Messages); mi++ {
+					if session.Messages[mi].Role != "assistant" {
+						continue
+					}
+					session.Messages[mi].Done = true
+					failed := turnErr != nil || session.Messages[mi].Error != ""
+					session.Messages[mi].finishProgress(ctx.Err() != nil, failed && !errors.Is(turnErr, errClaudeBackgroundDisconnected))
+				}
 				if curAsstIdx == len(session.Messages)-1 {
 					session.PlanSteps = slices.Clone(session.Messages[curAsstIdx].PlanSteps)
 					session.PlanIntro = session.Messages[curAsstIdx].PlanIntro
@@ -10117,7 +10298,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 				goto recheckInlineDequeue
 			}
 			dequeueBlocked := worktreeInvalid || iterDequeueBlocked
-			if dequeueBlocked && stillAttached && (len(rt.queuedItems) > 0 || rt.pendingSteer != nil) {
+			if dequeueBlocked && stillAttached && (len(rt.queuedItems) > 0 || len(rt.deliveringSteers) > 0 || rt.pendingSteer != nil) {
 				m.isolateQueuedForReconfirmLocked(mySessID, rt)
 			}
 			hasEligibleQueued := stillAttached && !rt.isCancelRequestedLocked() && len(rt.queuedItems) > 0 && ctx.Err() == nil && backend != nil && curInitialSaveErr == nil && !dequeueBlocked
@@ -10176,7 +10357,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 						m.sessionDeleteEpoch[mySessID] == turnDelEpoch &&
 						rt.turnEpoch == myTurnEpoch
 					if stillOwn {
-						if len(rt.queuedItems) > 0 || rt.pendingSteer != nil {
+						if len(rt.queuedItems) > 0 || len(rt.deliveringSteers) > 0 || rt.pendingSteer != nil {
 							m.isolateQueuedForReconfirmLocked(mySessID, rt)
 						}
 						rt.LastSaveError = compSaveErr.Error()
@@ -10293,7 +10474,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 					if len(batchItems) > 0 {
 						m.prependStaleItemsIdempotentLocked(mySessID, rt, batchItems...)
 					}
-					if len(rt.queuedItems) > 0 || rt.pendingSteer != nil {
+					if len(rt.queuedItems) > 0 || len(rt.deliveringSteers) > 0 || rt.pendingSteer != nil {
 						m.isolateQueuedForReconfirmLocked(mySessID, rt)
 					}
 					batchItems = nil
@@ -10366,7 +10547,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 				if len(batchItems) > 0 {
 					m.prependStaleItemsIdempotentLocked(mySessID, rt, batchItems...)
 				}
-				if len(rt.queuedItems) > 0 || rt.pendingSteer != nil {
+				if len(rt.queuedItems) > 0 || len(rt.deliveringSteers) > 0 || rt.pendingSteer != nil {
 					m.isolateQueuedForReconfirmLocked(mySessID, rt)
 				}
 				batchItems = nil
@@ -10399,6 +10580,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 			}
 			followNow := time.Now()
 			followTurnID := fmt.Sprintf("turn-%d-%d", followNow.UnixNano(), queuedPromptSeq.Add(1))
+			session.attachLegacyPlan()
 			followHistory := cloneMessages(session.Messages)
 			if !isolated && turnEngine != nil && backend != nil && effWritable {
 				if env != nil {
@@ -10435,12 +10617,13 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 			batchPrevPlanIntro = session.PlanIntro
 			batchPrevUpdatedAt = session.UpdatedAt
 			batchEnteredBackend = false
-			session.attachLegacyPlan()
 			session.PlanSteps = nil
 			session.PlanIntro = ""
 			session.Messages = append(session.Messages, followUserMsg, followAsstMsg)
 			rt.msgRev++
 			curAsstIdx = len(session.Messages) - 1
+			batchStartAsstIdx = curAsstIdx
+			rt.turnStartAsstIdx = curAsstIdx
 			curAsstMsgID = followAsstMsg.ID
 			session.UpdatedAt = followNow
 			rt.thinkStart = time.Time{}
@@ -10679,6 +10862,14 @@ func (m *Manager) applyEventLocked(rt *SessionRuntime, s *Session, asstIdx int, 
 					origin.Model = resolvedModel
 				}
 			}
+			for i := range rt.deliveringSteers {
+				origin := &rt.deliveringSteers[i].Origin
+				if origin.Captured && !origin.MissingAtQueue && origin.BackendInst != nil && origin.BackendInst == curInst &&
+					origin.BackendGen == curGen &&
+					origin.BackendID == curBID && (origin.Model == "" || strings.EqualFold(origin.Model, "default")) {
+					origin.Model = resolvedModel
+				}
+			}
 		}
 		if len(ev.SlashCommands) > 0 || len(ev.Skills) > 0 {
 			seen := make(map[string]bool, len(m.cliSlashCommands))
@@ -10746,56 +10937,68 @@ func (m *Manager) applyEventLocked(rt *SessionRuntime, s *Session, asstIdx int, 
 		rt.msgRev++
 
 	case EventToolProgress, EventToolDone:
-		for i := len(msg.Blocks) - 1; i >= 0; i-- {
-			if msg.Blocks[i].Type == "tool" && msg.Blocks[i].Tool != nil && msg.Blocks[i].Tool.ID == ev.ToolCallID {
-				t := msg.Blocks[i].Tool
-				if ev.Kind == EventToolProgress && !t.Running {
-					break
-				}
-				if ev.InputJSON != "" {
-					t.InputJSON = ev.InputJSON
-				}
-				if ev.toolKind != "" {
-					t.ToolKind = ev.toolKind
-				}
-				if ev.Kind == EventToolProgress {
-					if ev.outputSet || ev.Output != "" {
-						t.LiveOutput = ev.Output
+		startIdx := asstIdx
+		if rt.Running && rt.turnStartAsstIdx >= 0 && rt.turnStartAsstIdx < startIdx {
+			startIdx = rt.turnStartAsstIdx
+		}
+		found := false
+		for mi := asstIdx; mi >= startIdx && !found; mi-- {
+			if s.Messages[mi].Role != "assistant" {
+				continue
+			}
+			blocks := s.Messages[mi].Blocks
+			for i := len(blocks) - 1; i >= 0; i-- {
+				if blocks[i].Type == "tool" && blocks[i].Tool != nil && blocks[i].Tool.ID == ev.ToolCallID {
+					t := blocks[i].Tool
+					found = true
+					if ev.Kind == EventToolProgress && !t.Running {
+						break
+					}
+					if ev.InputJSON != "" {
+						t.InputJSON = ev.InputJSON
+					}
+					if ev.toolKind != "" {
+						t.ToolKind = ev.toolKind
+					}
+					if ev.Kind == EventToolProgress {
+						if ev.outputSet || ev.Output != "" {
+							t.LiveOutput = ev.Output
+						}
+						rt.msgRev++
+						break
+					}
+					t.DurationMs = ev.DurationMs
+					// A fast job's terminal notification can precede its tool's
+					// launch acknowledgement. Keep the terminal details in history.
+					if t.BackgroundStatus != "" && !ev.IsError {
+						if t.BackgroundStatus == "in_progress" {
+							t.Output = ev.Output
+							rt.msgRev++
+						}
+						break
+					}
+					t.Output = ev.Output
+					// A status-only completion follows the last ACP output snapshot.
+					// Keep that output visible without treating the call as still live.
+					if !ev.outputSet && t.Output == "" {
+						t.Output = t.LiveOutput
+					}
+					t.finish(ev.toolOutcome, ev.IsError)
+					t.BlockedCommand = ev.blocked
+					if ev.AddedLines > 0 || ev.DeletedLines > 0 {
+						t.AddedLines = ev.AddedLines
+						t.DeletedLines = ev.DeletedLines
+					} else if !ev.IsError && t.FilePath != "" && !t.ReadOnly && turnEngine != nil {
+						if abs, _, err := turnEngine.ResolvePath(t.FilePath); err == nil {
+							for _, h := range turnEngine.AgentFileHunks(abs) {
+								t.AddedLines += h.NewCount
+								t.DeletedLines += h.OldCount
+							}
+						}
 					}
 					rt.msgRev++
 					break
 				}
-				t.DurationMs = ev.DurationMs
-				// A fast job's terminal notification can precede its tool's
-				// launch acknowledgement. Keep the terminal details in history.
-				if t.BackgroundStatus != "" && !ev.IsError {
-					if t.BackgroundStatus == "in_progress" {
-						t.Output = ev.Output
-						rt.msgRev++
-					}
-					break
-				}
-				t.Output = ev.Output
-				// A status-only completion follows the last ACP output snapshot.
-				// Keep that output visible without treating the call as still live.
-				if !ev.outputSet && t.Output == "" {
-					t.Output = t.LiveOutput
-				}
-				t.finish(ev.toolOutcome, ev.IsError)
-				t.BlockedCommand = ev.blocked
-				if ev.AddedLines > 0 || ev.DeletedLines > 0 {
-					t.AddedLines = ev.AddedLines
-					t.DeletedLines = ev.DeletedLines
-				} else if !ev.IsError && t.FilePath != "" && !t.ReadOnly && turnEngine != nil {
-					if abs, _, err := turnEngine.ResolvePath(t.FilePath); err == nil {
-						for _, h := range turnEngine.AgentFileHunks(abs) {
-							t.AddedLines += h.NewCount
-							t.DeletedLines += h.OldCount
-						}
-					}
-				}
-				rt.msgRev++
-				break
 			}
 		}
 		if ev.IsError && ev.Output != "" && m.mcpEventOriginValidLocked(rt, s, ev) {
@@ -10859,15 +11062,22 @@ func (m *Manager) applyEventLocked(rt *SessionRuntime, s *Session, asstIdx int, 
 		// Mid-turn steering message absorbed without interrupting the running turn:
 		// close out the current assistant segment cleanly, insert the user bubble
 		// in exact chronological order, and open a fresh continuing assistant bubble.
+		// Keep still-running tools in the earlier segment live so their EventToolDone
+		// updates land cleanly without false "interrupted" markers; end-of-turn
+		// teardown finalizes any tool still unfinished across all turn segments.
 		rt.thinkStart = time.Time{}
 		msg.Done = true
-		msg.finishTools("interrupted")
+		if len(ev.injectedPromptIDs) > 0 {
+			rt.removeDelivering(ev.injectedPromptIDs)
+		} else {
+			rt.deliveringSteers = nil
+		}
 		now := time.Now()
 		seq := queuedPromptSeq.Add(1)
 		// Steering splits the transcript, not the turn. Move the live
-		// checklist and agents so later events update the same card.
-		steps, intro, agents, planProp := msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal
-		msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal = nil, "", nil, nil
+		// checklist, agents, and background tasks so later events update the same card.
+		steps, intro, agents, planProp, bgTasks := msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal, msg.BackgroundTasks
+		msg.PlanSteps, msg.PlanIntro, msg.Subagents, msg.PlanProposal, msg.BackgroundTasks = nil, "", nil, nil, nil
 		newAsstID := fmt.Sprintf("a-steer-%d-%d", now.UnixNano(), seq)
 		s.Messages = append(s.Messages,
 			Message{
@@ -10879,13 +11089,14 @@ func (m *Manager) applyEventLocked(rt *SessionRuntime, s *Session, asstIdx int, 
 				CreatedAt:   now,
 			},
 			Message{
-				ID:           newAsstID,
-				Role:         "assistant",
-				PlanSteps:    steps,
-				PlanIntro:    intro,
-				Subagents:    agents,
-				PlanProposal: planProp,
-				CreatedAt:    now,
+				ID:              newAsstID,
+				Role:            "assistant",
+				PlanSteps:       steps,
+				PlanIntro:       intro,
+				Subagents:       agents,
+				PlanProposal:    planProp,
+				BackgroundTasks: bgTasks,
+				CreatedAt:       now,
 			},
 		)
 		rt.msgRev++
@@ -10949,10 +11160,13 @@ func (m *Manager) SnapshotSession(sessionID string) (Session, bool, []string, bo
 	cp := cloneSession(rt.Session)
 	stampSnapshotCoordProvenanceLocked(&cp, rt)
 	var queued []string
-	if len(rt.queuedItems) > 0 {
-		queued = make([]string, len(rt.queuedItems))
-		for i, turn := range rt.queuedItems {
-			queued[i] = turn.Prompt.Text
+	if total := len(rt.deliveringSteers) + len(rt.queuedItems); total > 0 {
+		queued = make([]string, 0, total)
+		for _, turn := range rt.deliveringSteers {
+			queued = append(queued, turn.Prompt.Text)
+		}
+		for _, turn := range rt.queuedItems {
+			queued = append(queued, turn.Prompt.Text)
 		}
 	}
 	return cp, rt.Running, queued, true

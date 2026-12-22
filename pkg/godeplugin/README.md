@@ -127,7 +127,10 @@ document.querySelector("button").onclick = () => {
 插件在 `Session.Event` 验证业务负载、权限和当前状态后才更新模型。页面消息最多 64 KiB。只将 `postMessage` 的结果视为入队状态，收到新的视图状态后再确认操作。未提交的页面本地草稿可能随页面销毁，重要修改应尽快提交给插件。
 
 - 菜单和快捷键需在 `Initialize` 中协商 `menus/1`、`keybindings/1`。`ExecuteAction` 使用 `params.Context` 检查提供者，可返回 `OpenSurface: &godeplugin.SurfaceTarget{ProviderID: "library"}`。文件树命令可以请求为本次选择打开同一插件的匹配编辑器，其他场景只能打开本插件的面板。
-- 原生按钮可在 `EventResult` 中返回 `Effects: &godeplugin.EffectList{{ID: "roots", Type: "workspace.list"}}`。必须先协商 `workspace.list/1` 并获得 `workspace:read`。会话实现 `EffectReceiver.EffectResult` 接收异步结果，不在回调内继续请求服务或变更文档。`workspace.pick/1` 只允许明确选择文件并另开只读会话。`storage/1` 要求 `storage:read-write`，每个插件的每个工作区限 64 KiB 非敏感偏好。
+- 侧栏条目（`ViewItem`）、关联文档条目（`LinkedItem`）与排期任务条（`ScheduleTask`）支持可选的 `ClickAction` 字段（保留 `DocumentURI` 作为旧版宿主的兼容回退）。支持该字段的宿主在点击时优先通过 `action/execute` 派发 `ClickAction`（例如返回 `OpenSurface` 直连已有工作台面板并高亮侧栏选中项），实现侧栏、文档与面板的双向联动。
+- 原生按钮可在 `EventResult` 中返回 `Effects: &godeplugin.EffectList{{ID: "roots", Type: "workspace.list"}}`。必须先协商对应能力并实现 `EffectReceiver.EffectResult` 接收异步结果，不在回调内继续请求服务或变更文档：
+  - `workspace.list/1` 要求 `workspace:read`；`workspace.pick/1` 要求 `document:read`，只允许明确选择文件并另开只读会话；`storage/1` 要求 `storage:read-write`，每个插件的每个工作区限 64 KiB 非敏感偏好。
+  - `action/1` 支持 `Type: "plugin.action"`（字段 `ActionID`、可选 `Payload` 与 `DocumentURI`），仅限原生 `button` 的 `activate` 触发；`ActionID` 非空且不超过 128 字节（不含首尾空白与控制字符），`Payload` 不超过 4 KiB，`DocumentURI` 不超过 1 KiB。宿主将其路由至标准 `action/execute` 权限链路（复用 `ai:invoke`、`workflow:run`、外部链接仅允许 `http`/`https` 等校验）。
 - 声明 `subscriptions` 并实现 `EventHandler` 后，SDK 按顺序交付订阅快照与提示。回调与会话可能并发，访问共享状态时应同步。用 `Server.Invalidate` 请求刷新本插件仍存活的视图。通知不能作为写盘回执，序号不连续时重新读取状态。
 
 ## 开发工具与热加载

@@ -21,6 +21,7 @@ import (
 //  3. Cmd+Z / Shift+Cmd+Z cycling while rendering Bezier ribbons & overview markers.
 //  4. Rapidly switching between two conflicted files via openIdeaMergeModal.
 func TestIdeaMergeDialogInlineEditBackspaceShiftEnterAndFileSwitchNoPanic(t *testing.T) {
+	t.Parallel()
 	_, ws, _ := setupBareAndLocalClones(t)
 
 	// Prepare two files that will both conflict on merge, with multi-line conflict hunks.

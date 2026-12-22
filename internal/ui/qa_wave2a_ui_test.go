@@ -18,6 +18,7 @@ import (
 )
 
 func TestQAWave2AWorkspaceSwitchResetsStateAndExtLibsUnwedged(t *testing.T) {
+	t.Parallel()
 	ws1 := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/ws1\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {}\n",
@@ -117,6 +118,7 @@ func TestQAWave2AWorkspaceSwitchResetsStateAndExtLibsUnwedged(t *testing.T) {
 }
 
 func TestQAWave2AMultiRootAddRemoveRefreshesDepsAndExtLibs(t *testing.T) {
+	t.Parallel()
 	ws1 := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/root1\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {}\n",
@@ -486,6 +488,7 @@ func TestQAWave2AExternalReadOnlyGuardsAllEditPaths(t *testing.T) {
 }
 
 func TestQAWave2ASettingsToolchainDebounceAndPropagation(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/tcdebounce\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {}\n",
@@ -595,6 +598,7 @@ func TestQAWave2ASettingsToolchainDebounceAndPropagation(t *testing.T) {
 }
 
 func TestQAWave2ATypeHierarchyCtrlHAndMacFallback(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod": "module example.com/hierkey\n\ngo 1.24\n",
 		"types.go": strings.Join([]string{
@@ -665,6 +669,7 @@ func TestQAWave2ATypeHierarchyCtrlHAndMacFallback(t *testing.T) {
 }
 
 func TestQAWave2ASkipTestsAlwaysVisibleAndExtLibsPinnedFooter(t *testing.T) {
+	t.Parallel()
 	// 1. Skip Tests toggle must be visible for Maven without <profiles> and Gradle modules.
 	ws := writeWorkspace(t, map[string]string{
 		"README.md": "# demo\n",

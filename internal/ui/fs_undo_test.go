@@ -13,6 +13,12 @@ import (
 )
 
 func TestGlobalCmdZAndShiftCmdZUndoRedoFolderMove(t *testing.T) {
+	t.Parallel()
+	runUndoRedoFolderMoveTest(t)
+}
+
+func runUndoRedoFolderMoveTest(t *testing.T) {
+	t.Helper()
 	ws := t.TempDir()
 	srcFile := filepath.Join(ws, "pkg", "sub", "a.go")
 	otherFile := filepath.Join(ws, "other", "b.go")
@@ -79,6 +85,7 @@ func TestGlobalCmdZAndShiftCmdZUndoRedoFolderMove(t *testing.T) {
 }
 
 func TestEditorFallbackCmdZAndShiftCmdZRespectsTextUndoFirst(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	dirFile := filepath.Join(ws, "alpha", "x.go")
 	targetDir := filepath.Join(ws, "beta")
@@ -143,6 +150,7 @@ func TestEditorFallbackCmdZAndShiftCmdZRespectsTextUndoFirst(t *testing.T) {
 }
 
 func TestFileTreeClipboardDuplicateSaveAllAndReopenClosedTab(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	f1 := filepath.Join(ws, "src", "one.go")
 	dstDir := filepath.Join(ws, "dst")
@@ -216,6 +224,7 @@ func TestFileTreeClipboardDuplicateSaveAllAndReopenClosedTab(t *testing.T) {
 }
 
 func TestPanelTransitionBottomSlideMotion(t *testing.T) {
+	t.Parallel()
 	tr := theme.PanelTransition()
 	if tr.Enter == nil || tr.Exit == nil {
 		t.Fatalf("expected PanelTransition to define Enter and Exit motions")
@@ -227,5 +236,5 @@ func TestPanelTransitionBottomSlideMotion(t *testing.T) {
 
 func TestPCKeysCtrlZAndCtrlShiftZUndoRedoFolderMove(t *testing.T) {
 	simulatePCKeys(t)
-	TestGlobalCmdZAndShiftCmdZUndoRedoFolderMove(t)
+	runUndoRedoFolderMoveTest(t)
 }

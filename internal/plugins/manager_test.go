@@ -342,3 +342,29 @@ func TestInstanceTimeoutAndCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected StateStopped after reset, got %s", st)
 	}
 }
+
+func TestExpiredContextDoesNotTripCircuitBreaker(t *testing.T) {
+	userDir := t.TempDir()
+	writeFakePluginManifest(t, userDir, "test.expired")
+	mgr := NewManager(ManagerOptions{UserPluginsDir: userDir, AssetCacheDir: t.TempDir()})
+	defer mgr.Close()
+	inst, ok := mgr.Instance("test.expired")
+	if !ok {
+		t.Fatal("missing test.expired instance")
+	}
+	inst.overrideCmd = os.Args[0]
+	inst.overrideArgs = []string{"-test.run=TestHelperFakePluginProcess"}
+	inst.extraEnv = []string{"GODE_FAKE_PLUGIN_MODE=crash"}
+
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for i := 0; i < maxCrashesInWindow+2; i++ {
+		err := inst.EnsureStarted(expired)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("call %d: expected DeadlineExceeded, got %v", i, err)
+		}
+	}
+	if st, _ := inst.State(); st == StateFaulted {
+		t.Fatalf("expired caller context must not trip circuit breaker, got %s", st)
+	}
+}

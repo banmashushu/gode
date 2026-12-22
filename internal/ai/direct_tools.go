@@ -2488,7 +2488,7 @@ func directTurnTools(req TurnRequest) []openAIToolDef {
 	if mode != ModeAsk {
 		tools = append(tools,
 			def("update_plan",
-				"Create or update the turn's lightweight task checklist card shown right below the user's message. Call once before multi-step work with a concise 1-sentence intro (in the user's language) and concrete items (first active item in_progress), then advance with {\"advance\": true} or {\"done\": [...], \"start\": N}.",
+				"Create or update the turn's lightweight task checklist card. Call once before multi-step work with a concise 1-sentence intro (in the user's language) and concrete items (first active item in_progress), advance with {\"advance\": true} or {\"done\": [...], \"start\": N}, and BEFORE writing your final response mark every completed item done so finished steps never remain incomplete.",
 				map[string]any{
 					"intro": strProp("Short 1-sentence overview in the user's language shown at the top of the checklist card"),
 					"items": map[string]any{

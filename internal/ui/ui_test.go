@@ -32,6 +32,7 @@ func cleanupTestApp(t *testing.T, app *App) {
 }
 
 func TestPhase1IslandShellSettingsAndIdeaImport(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	// Create two files with the same basename in different folders to test Winc duplicate-dir tab badges!
 	_ = os.MkdirAll(filepath.Join(ws, "app", "v1"), 0o755)
@@ -110,6 +111,7 @@ func TestPhase1IslandShellSettingsAndIdeaImport(t *testing.T) {
 }
 
 func TestPhase2SearchDialogStickyScrollOutlineAndMultiTerminal(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(ws, "app", "service"), 0o755)
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
@@ -215,6 +217,7 @@ func (s *StreamSvcImpl) StartOnboarding(id string) error {
 }
 
 func TestPhase3GitBezierDiffBranchTreeAndIdeaMergeUI(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
@@ -326,6 +329,7 @@ func TestPhase3GitBezierDiffBranchTreeAndIdeaMergeUI(t *testing.T) {
 }
 
 func TestPhase4PassengerMCPTestsProfilerAndDebugUI(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(ws, "calc.go"), []byte("package demo\n\nfunc Add(a, b int) int { return a + b }\n"), 0o644)
@@ -334,6 +338,7 @@ func TestPhase4PassengerMCPTestsProfilerAndDebugUI(t *testing.T) {
 import "testing"
 
 func TestAdd(t *testing.T) {
+	t.Parallel()
 	t.Run("positive", func(t *testing.T) {
 		if Add(2, 3) != 5 {
 			t.Fatal("mismatch")
@@ -426,6 +431,7 @@ func BenchmarkAdd(b *testing.B) {
 }
 
 func TestWincExplorerAutoFollowCompactFoldersAndOverlays(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGit := func(args ...string) {
 		t.Helper()
@@ -548,6 +554,7 @@ func TestWincExplorerAutoFollowCompactFoldersAndOverlays(t *testing.T) {
 }
 
 func TestLSPRenameQuickFixAndProjectSwitcherUI(t *testing.T) {
+	t.Parallel()
 	ws1 := t.TempDir()
 	ws2 := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws1, "go.mod"), []byte("module alpha\n\ngo 1.24\n"), 0o644)
@@ -612,6 +619,7 @@ func TestLSPRenameQuickFixAndProjectSwitcherUI(t *testing.T) {
 }
 
 func TestRightClickContextMenusEndToEnd(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(ws, "pkg"), 0o755)
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module rcdemo\n\ngo 1.24\n"), 0o644)

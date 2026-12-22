@@ -86,7 +86,19 @@ func (a *App) fileEditorEvent(t *editorTab, pane int, node, typ string, payload 
 		var picked *plugins.PickedFile
 		var serviceErr error
 		if err == nil && len(res.RequestedEffects()) > 0 {
-			picked, serviceErr = s.RunEffects(e.ctx, res.OpID, picker)
+			pluginID := s.Ref().PluginID
+			picked, serviceErr = s.RunEffectsWithHandlers(e.ctx, res.OpID, plugins.EffectHandlers{
+				Pick: picker,
+				Action: func(_ context.Context, params gp.ActionExecuteParams) error {
+					a.postUI(func() {
+						if t.surface != e || e.session != s {
+							return
+						}
+						a.executePluginAction(pluginID, params)
+					})
+					return nil
+				},
+			})
 			res.Refresh = "view"
 		}
 		var trees [2]gp.ViewResult

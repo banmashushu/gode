@@ -22,6 +22,7 @@ func newToastTestApp(t *testing.T) *App {
 }
 
 func TestErrorAndWarningToastClickOpensErrorLogs(t *testing.T) {
+	t.Parallel()
 	app := newToastTestApp(t)
 	app.showGitLog = true
 	app.showBottom = false
@@ -93,6 +94,7 @@ func TestErrorAndWarningToastClickOpensErrorLogs(t *testing.T) {
 }
 
 func TestToastCloseButtonDoesNotOpenLogs(t *testing.T) {
+	t.Parallel()
 	app := newToastTestApp(t)
 	app.showBottom = false
 
@@ -114,6 +116,7 @@ func TestToastCloseButtonDoesNotOpenLogs(t *testing.T) {
 }
 
 func TestInfoAndSuccessToastsDoNotAttachLogAction(t *testing.T) {
+	t.Parallel()
 	app := newToastTestApp(t)
 	app.notifyToast("已保存", "config.json", "success")
 	app.notifyToast("已切换模式", "Plan", "info")
@@ -129,6 +132,7 @@ func TestInfoAndSuccessToastsDoNotAttachLogAction(t *testing.T) {
 }
 
 func TestExplicitActionToastRetainsActionButton(t *testing.T) {
+	t.Parallel()
 	app := newToastTestApp(t)
 	called := false
 	app.pendingToasts = append(app.pendingToasts, ui.Toast{

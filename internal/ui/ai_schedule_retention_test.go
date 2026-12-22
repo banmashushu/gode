@@ -9,6 +9,7 @@ import (
 )
 
 func TestHistoryRetentionRequiresApplyAndSurvivesReopen(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)

@@ -12,6 +12,20 @@ import (
 	"gode/internal/engine"
 )
 
+func appendTestGitConfig(dir, snippet string) error {
+	cfgPath := filepath.Join(dir, ".git", "config")
+	f, err := os.OpenFile(cfgPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.WriteString(snippet)
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	return cErr
+}
+
 func initTestGitRepo(t testing.TB, dir string) bool {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -31,10 +45,7 @@ func initTestGitRepo(t testing.TB, dir string) bool {
 	if err := run("init"); err != nil {
 		return false
 	}
-	if err := run("config", "user.name", "Test"); err != nil {
-		return false
-	}
-	if err := run("config", "user.email", "test@example.com"); err != nil {
+	if err := appendTestGitConfig(dir, "\n[user]\n\tname = Test\n\temail = test@example.com\n"); err != nil {
 		return false
 	}
 	if err := run("add", "."); err != nil {
@@ -47,6 +58,7 @@ func initTestGitRepo(t testing.TB, dir string) bool {
 }
 
 func TestMultiRootWorkspaceAttachSplitGitAndDetach(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 

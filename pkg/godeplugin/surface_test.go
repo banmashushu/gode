@@ -89,3 +89,65 @@ func TestNativeEventContract(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateClosableTabs(t *testing.T) {
+	validRoot := &Node{
+		ID:   "root",
+		Type: "column",
+		Children: []Node{{
+			ID:     "open_tabs",
+			Type:   "tabs",
+			Events: []string{"select", "tabs.close"},
+			Props: NodeProps{
+				Selected: "a",
+				Closable: true,
+				Items: []Option{
+					{ID: "a", Title: "First"},
+					{ID: "b", Title: "Second"},
+				},
+			},
+		}},
+	}
+	if err := ValidateView(ViewResult{ViewVersion: 1, Root: validRoot}); err != nil {
+		t.Fatalf("closable tabs view rejected: %v", err)
+	}
+	if err := ValidateEvent(validRoot, EventRequest{NodeID: "open_tabs", Type: "tabs.close", Payload: json.RawMessage(`{"id":"b"}`)}, false); err != nil {
+		t.Fatalf("valid tabs.close rejected: %v", err)
+	}
+	if err := ValidateEvent(validRoot, EventRequest{NodeID: "open_tabs", Type: "tabs.close", Payload: json.RawMessage(`{"id":"b"}`)}, true); err == nil {
+		t.Fatal("read-only mode allowed tabs.close")
+	}
+	nonClosable := &Node{
+		ID:   "root",
+		Type: "column",
+		Children: []Node{{
+			ID:     "open_tabs",
+			Type:   "tabs",
+			Events: []string{"select", "tabs.close"},
+			Props: NodeProps{
+				Selected: "a",
+				Items:    []Option{{ID: "a", Title: "First"}},
+			},
+		}},
+	}
+	if err := ValidateEvent(nonClosable, EventRequest{NodeID: "open_tabs", Type: "tabs.close", Payload: json.RawMessage(`{"id":"a"}`)}, false); err == nil {
+		t.Fatal("non-closable tabs allowed tabs.close")
+	}
+	badSelect := &Node{
+		ID:   "root",
+		Type: "column",
+		Children: []Node{{
+			ID:     "sel",
+			Type:   "select",
+			Events: []string{"change"},
+			Props: NodeProps{
+				Value:    "a",
+				Closable: true,
+				Options:  []Option{{ID: "a", Title: "A"}},
+			},
+		}},
+	}
+	if err := ValidateView(ViewResult{ViewVersion: 1, Root: badSelect}); err == nil {
+		t.Fatal("select with Closable=true should be rejected")
+	}
+}

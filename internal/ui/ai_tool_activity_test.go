@@ -37,6 +37,7 @@ func TestChatLongActivityKeepsDisclosureInView(t *testing.T) {
 }
 
 func TestChatActivityReadFileAndPlanContext(t *testing.T) {
+	t.Parallel()
 	app, _, path := newAIChatCopyTestApp(t, []ai.Message{{ID: "a", Role: "assistant", Done: true,
 		PlanSteps: []ai.PlanStep{{Title: "检查入口", Status: "done"}},
 		Blocks: []ai.ContentBlock{
@@ -313,6 +314,7 @@ func TestChatActivityKeepsExpansionWithTool(t *testing.T) {
 }
 
 func TestChatLegacyWriteHasNeutralLabel(t *testing.T) {
+	t.Parallel()
 	tool := &ai.ToolCallBlock{ID: "call", Name: "Edit", FilePath: "old.go", Target: "old.go"}
 	got := summarizeActivity([]ai.ContentBlock{{Type: "tool", Tool: tool}}, false)
 	if strings.Contains(got.label, "已编辑") || !strings.Contains(got.label, "old.go") {
@@ -432,5 +434,31 @@ func TestChatScrolledActivityToggleStaysAnchored(t *testing.T) {
 	}
 	if !tt.HasText("核对 Nexus 权限") {
 		t.Fatalf("expected plan steps visible after expand")
+	}
+}
+
+func TestSummarizeActivityPlanToolNotMislabelledAsFileExploration(t *testing.T) {
+	prev := UILocale()
+	t.Cleanup(func() { SetUILocale(prev) })
+
+	blocks := []ai.ContentBlock{{
+		Type: "tool",
+		Tool: &ai.ToolCallBlock{
+			ID:          "u-fix",
+			Name:        "mcp__gode__update_plan",
+			DisplayVerb: "更新任务计划",
+			ReadOnly:    true,
+			Outcome:     "done",
+		},
+	}}
+
+	SetUILocale("zh-Hans")
+	if got := summarizeActivity(blocks, false).label; got != "更新任务计划" {
+		t.Fatalf("zh-Hans plan tool summary = %q, want %q", got, "更新任务计划")
+	}
+
+	SetUILocale("en")
+	if got := summarizeActivity(blocks, false).label; got != "Updated task checklist" {
+		t.Fatalf("en plan tool summary = %q, want %q", got, "Updated task checklist")
 	}
 }

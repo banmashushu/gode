@@ -1171,6 +1171,12 @@ func (a *App) endDiffOp() {
 	delete(diffOpBusyMap, a)
 }
 
+func (a *App) isDiffOpBusy() bool {
+	diffOpBusyMu.Lock()
+	defer diffOpBusyMu.Unlock()
+	return diffOpBusyMap[a]
+}
+
 func (a *App) unsavedDiffTargetMsg() string {
 	return a.tr("文件有未保存的修改，请先保存或撤销后再操作", "The file has unsaved changes. Save or revert them first.")
 }
@@ -1541,8 +1547,8 @@ func (a *App) finishDiffHistory(dt *diffTab, entry diffUndoEntry, undo bool, rep
 	invalidateDiffFileLines(repoRoot, entry.RelPath)
 	a.syncOpenBufferFromDisk(entry.RelPath)
 	a.reloadAllMatchingDiffTabs(dt, entry.RelPath)
-	a.refreshFiles()
-	a.refreshGit()
+	a.requestFilesRefresh()
+	a.refreshGitStatusOnly()
 	detail := entry.Label + " · " + filepath.Base(entry.RelPath)
 	if undo {
 		a.statusMsg = fmt.Sprintf(a.tr("已撤回「%s」", "Undid %q"), entry.Label)
@@ -1659,10 +1665,13 @@ func (a *App) finishDiffGitOp(dt *diffTab, relSlash, label, repoRoot string, und
 	if relSlash != "" {
 		invalidateDiffFileLines(repoRoot, relSlash)
 		a.syncOpenBufferFromDisk(relSlash)
+		if diffOpRewritesWorktree(label) && dt == nil {
+			a.optimisticallyRemoveUnstagedPaths(repoRoot, relSlash)
+		}
 	}
 	a.reloadAllMatchingDiffTabs(dt, relSlash)
-	a.refreshFiles()
-	a.refreshGit()
+	a.requestFilesRefresh()
+	a.refreshGitStatusOnly()
 	if !diffOpRewritesWorktree(label) || relSlash == "" {
 		return
 	}
@@ -1802,7 +1811,7 @@ func (a *App) saveEditableDiffTabSync(dt *diffTab) error {
 	}
 	a.statusMsg = a.tr("已保存 ", "Saved ") + dt.RelPath
 	a.requestFilesRefresh()
-	a.refreshGit()
+	a.refreshGitStatusOnly()
 	return nil
 }
 
@@ -1833,7 +1842,7 @@ func (a *App) saveEditableDiffTab(dt *diffTab) {
 				}
 				a.statusMsg = a.tr("已格式化并保存 ", "Formatted & saved ") + dt.RelPath
 				a.requestFilesRefresh()
-				a.refreshGit()
+				a.refreshGitStatusOnly()
 				a.loadGitDiffIntoTab(dt)
 			})
 		}()
@@ -1906,6 +1915,9 @@ func (a *App) revertEditableDiffHunk(dt *diffTab, ha *editor.DiffHunkActions) {
 	}
 	if a.gitRepo != nil && dt.RelPath != "" {
 		invalidateDiffFileLines(a.gitRepo.Root(), dt.RelPath)
+		if dt.EditDiff != nil && dt.EditDiff.Old != nil && bytes.Equal(afterBytes, []byte(dt.EditDiff.Old.String())) {
+			a.optimisticallyRemoveUnstagedPaths(a.gitRepo.Root(), dt.RelPath)
+		}
 	}
 	a.reloadAllMatchingDiffTabs(dt, dt.RelPath)
 	if !bytes.Equal(beforeBytes, afterBytes) {
