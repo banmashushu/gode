@@ -49,6 +49,7 @@ func newAIChatCopyTestApp(t *testing.T, msgs []ai.Message) (*App, string, string
 }
 
 func TestAIChatCopyButtonsUserAndAssistant(t *testing.T) {
+	t.Parallel()
 	userPrompt := "起草一段说明，然后把修正也写进 spec"
 	asstPart1 := "修正已经写进了 spec。下面是草稿："
 	asstPart2 := "> @Janice @Shuai 关于技术方案有几处需要对齐：\n> 1. 保持兜底逻辑\n> 2. 补充测试验证"
@@ -129,6 +130,7 @@ func TestAIChatCopyButtonsUserAndAssistant(t *testing.T) {
 }
 
 func TestAIChatTextSelectableAndCopyAcrossMessages(t *testing.T) {
+	t.Parallel()
 	userText := "Alpha selectable user request"
 	quoteLine := "Beta Slack draft quote line"
 	summaryLine := "Gamma final summary note"
@@ -221,6 +223,7 @@ func TestAIChatTextSelectableAndCopyAcrossMessages(t *testing.T) {
 }
 
 func TestAIChatSelectableDoesNotBreakLinksOrAccordions(t *testing.T) {
+	t.Parallel()
 	app, _, mainPath := newAIChatCopyTestApp(t, []ai.Message{
 		{
 			ID:   "a1",
@@ -258,6 +261,7 @@ func TestAIChatSelectableDoesNotBreakLinksOrAccordions(t *testing.T) {
 }
 
 func TestAIChatFontSizeHeaderMenuSettingsAndNarrowLayout(t *testing.T) {
+	t.Parallel()
 	longPrompt := "这一段用户消息用来验证 AI 侧栏字号放大后文本高度确实变大，并且在窄侧栏下顶栏按钮不会溢出。"
 	app, cfgPath, _ := newAIChatCopyTestApp(t, []ai.Message{
 		{ID: "u1", Role: "user", Text: longPrompt, Done: true},

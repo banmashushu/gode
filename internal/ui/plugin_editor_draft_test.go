@@ -52,6 +52,7 @@ func TestFileEditorWebDraftBlocksSaveAndClose(t *testing.T) {
 }
 
 func TestFileEditorWebDraftSurvivesHidingItsTab(t *testing.T) {
+	t.Parallel()
 	v := &fileEditorView{memory: new(pluginweb.ViewMemory)}
 	v.memory.Draft.Store(true)
 	w := v.webPage()

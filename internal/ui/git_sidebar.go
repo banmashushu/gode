@@ -160,14 +160,13 @@ func (a *App) refreshGit() {
 			byRoot      = make(map[string]git.StatusSnapshot, len(roots))
 			wg          sync.WaitGroup
 		)
-		wg.Add(2)
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			st = repo.Status(ctx)
-		}()
-		go func() {
-			defer wg.Done()
-			numStaged, numUnstaged, _ = repo.NumStat(ctx)
+			if st.IsRepo && (len(st.Staged) > 0 || len(st.Unstaged) > 0 || len(st.Conflicts) > 0) {
+				numStaged, numUnstaged, _ = repo.NumStat(ctx)
+			}
 		}()
 		if len(roots) > 1 {
 			for _, r := range roots {
@@ -353,7 +352,7 @@ func (a *App) refreshGit() {
 		stage2WG.Add(2)
 		go func() {
 			defer stage2WG.Done()
-			local, remote, tags, wts = repo.Branches(ctx)
+			local, remote, tags, wts = repo.BranchesWithStatus(ctx, &st)
 		}()
 		go func() {
 			defer stage2WG.Done()
@@ -525,7 +524,7 @@ func (a *App) refreshGit() {
 		stage2WG.Add(1)
 		go func() {
 			defer stage2WG.Done()
-			local, remote, tags, wts := repo.Branches(ctx)
+			local, remote, tags, wts := repo.BranchesWithStatus(ctx, &st)
 			if ctx.Err() != nil {
 				return
 			}

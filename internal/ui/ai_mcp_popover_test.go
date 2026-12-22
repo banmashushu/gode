@@ -51,6 +51,7 @@ func setupMCPTestSession(t *testing.T, bk ai.Backend) (*App, *ai.Session) {
 }
 
 func TestAIMCPStatusPillExcludesDisabledAndConflictsFromDenominator(t *testing.T) {
+	t.Parallel()
 	snap := ai.MCPSessionSnapshot{
 		SessionID:   "s1",
 		BackendKind: ai.BackendClaudeCLI,
@@ -644,6 +645,7 @@ func TestAIMCPPopoverEscDoesNotCancelPendingQuestion(t *testing.T) {
 }
 
 func TestAIMCPCancelAllAuthOpsOnWindowClose(t *testing.T) {
+	t.Parallel()
 	var cancel1Called, cancel2Called atomic.Bool
 	var term101Code, term102Code, term99Calls atomic.Int32
 	term101Code.Store(999)
@@ -1174,6 +1176,7 @@ func TestMCPHonestCompletionToastTonesAndBackendSlashHints(t *testing.T) {
 }
 
 func TestMCPReloadTimeoutMatchesBackendContract(t *testing.T) {
+	t.Parallel()
 	if mcpCodexReloadTimeout < 40*time.Second {
 		t.Fatalf("expected mcpCodexReloadTimeout >= 40s (above codex-acp's 30s startup wait), got %v", mcpCodexReloadTimeout)
 	}

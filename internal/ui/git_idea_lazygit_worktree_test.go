@@ -25,8 +25,9 @@ func setupBareAndLocalClones(t *testing.T) (bareDir, localDir, peerDir string) {
 
 	runGitForUI(t, root, "init", "--bare", "-b", "main", bareDir)
 	runGitForUI(t, root, "clone", bareDir, localDir)
-	runGitForUI(t, localDir, "config", "user.name", "Tester")
-	runGitForUI(t, localDir, "config", "user.email", "test@example.com")
+	if err := appendTestGitConfig(localDir, "\n[user]\n\tname = Tester\n\temail = test@example.com\n"); err != nil {
+		t.Fatal(err)
+	}
 	// Explicitly unset pull.rebase / pull.ff so bare `git pull` fails on diverged branches.
 	if err := os.WriteFile(filepath.Join(localDir, "base.go"), []byte("package main\n\nfunc base() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -36,12 +37,14 @@ func setupBareAndLocalClones(t *testing.T) (bareDir, localDir, peerDir string) {
 	runGitForUI(t, localDir, "push", "-u", "origin", "main")
 
 	runGitForUI(t, root, "clone", bareDir, peerDir)
-	runGitForUI(t, peerDir, "config", "user.name", "Peer")
-	runGitForUI(t, peerDir, "config", "user.email", "peer@example.com")
+	if err := appendTestGitConfig(peerDir, "\n[user]\n\tname = Peer\n\temail = peer@example.com\n"); err != nil {
+		t.Fatal(err)
+	}
 	return bareDir, localDir, peerDir
 }
 
 func TestIDEAPullDivergentOpensStrategyModalAndReconciles(t *testing.T) {
+	t.Parallel()
 	_, localDir, peerDir := setupBareAndLocalClones(t)
 
 	// Peer pushes a remote commit on main.
@@ -114,6 +117,7 @@ func TestIDEAPullDivergentOpensStrategyModalAndReconciles(t *testing.T) {
 }
 
 func TestIDEAPushPreviewDialogOutgoingCommitsAndPush(t *testing.T) {
+	t.Parallel()
 	_, localDir, _ := setupBareAndLocalClones(t)
 
 	for _, name := range []string{"push1.go", "push2.go"} {
@@ -159,6 +163,7 @@ func TestIDEAPushPreviewDialogOutgoingCommitsAndPush(t *testing.T) {
 }
 
 func TestGitLogSyncBadgesBranchCompareHighlightAndContainingBranches(t *testing.T) {
+	t.Parallel()
 	_, localDir, peerDir := setupBareAndLocalClones(t)
 
 	// Create branch feat/other with 2 commits; cherry-pick one onto main so Compare detects '=' equivalence!
@@ -286,6 +291,7 @@ func TestGitLogSyncBadgesBranchCompareHighlightAndContainingBranches(t *testing.
 }
 
 func TestLazygitAmendPrefillUndoRewordStashReflogAndGitIgnore(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGitForUI(t, ws, "init", "-b", "main")
 	runGitForUI(t, ws, "config", "user.name", "Tester")
@@ -394,6 +400,7 @@ func TestLazygitAmendPrefillUndoRewordStashReflogAndGitIgnore(t *testing.T) {
 }
 
 func TestWorktreeBugFixesClickSwitchCleanupExistingBranchAndLockedModal(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	mainWS := filepath.Join(parent, "repo-main")
 	if err := os.MkdirAll(mainWS, 0o755); err != nil {
@@ -544,6 +551,7 @@ func TestWorktreeBugFixesClickSwitchCleanupExistingBranchAndLockedModal(t *testi
 }
 
 func TestBottomDrawerUnifiedTabsStayVisibleOnTerminal(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/unified\n\ngo 1.22\n",
 		"main.go": "package main\n\nfunc main() {}\n",
@@ -605,6 +613,7 @@ func TestBottomDrawerUnifiedTabsStayVisibleOnTerminal(t *testing.T) {
 }
 
 func TestDeleteUnmergedBranchAutoPromptsForceDelete(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	runGitForUI(t, ws, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0o644); err != nil {
@@ -657,6 +666,7 @@ func TestDeleteUnmergedBranchAutoPromptsForceDelete(t *testing.T) {
 }
 
 func TestReviewBatch2UIAndSafetyRegressions(t *testing.T) {
+	t.Parallel()
 	// 1. theme.Resolve fallback in light mode must return light palette (not dark).
 	if pal := theme.Resolve("nonexistent-custom-theme", false); pal.Dark {
 		t.Fatalf("expected theme.Resolve unknown theme with systemDark=false to return light palette")
@@ -785,6 +795,7 @@ func TestReviewBatch2UIAndSafetyRegressions(t *testing.T) {
 }
 
 func TestIdeaMergeDialogCmdZRedoConflictNavAndEscapeInlineEdit(t *testing.T) {
+	t.Parallel()
 	_, ws, _ := setupBareAndLocalClones(t)
 	runGitForUI(t, ws, "checkout", "-b", "feat/merge-keys")
 	if err := os.WriteFile(filepath.Join(ws, "base.go"), []byte("package main\n\nfunc base() {\n\tprintln(\"theirs\")\n}\n"), 0o644); err != nil {
@@ -875,6 +886,7 @@ func TestIdeaMergeDialogCmdZRedoConflictNavAndEscapeInlineEdit(t *testing.T) {
 }
 
 func TestDiffPreviewTabReuseFileStepperAndTrueHeadSHA(t *testing.T) {
+	t.Parallel()
 	_, ws, _ := setupBareAndLocalClones(t)
 	runGitForUI(t, ws, "checkout", "-b", "feat/other-tip")
 	if err := os.WriteFile(filepath.Join(ws, "other.go"), []byte("package main\n"), 0o644); err != nil {
@@ -948,6 +960,7 @@ func TestDiffPreviewTabReuseFileStepperAndTrueHeadSHA(t *testing.T) {
 }
 
 func TestPushCommitsPreviewTwoPaneFileInspectionKeyboardAndWorkspaceReset(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	bareDir := filepath.Join(parent, "origin.git")
 	wsA := filepath.Join(parent, "proj-a")
@@ -1098,6 +1111,7 @@ func TestPushCommitsPreviewTwoPaneFileInspectionKeyboardAndWorkspaceReset(t *tes
 }
 
 func TestBranchTreeCacheClearsBehindBadgeImmediatelyOnBranchesPublish(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/btcache\n\ngo 1.22\n",
 		"main.go": "package main\n\nfunc main() {}\n",

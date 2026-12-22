@@ -393,6 +393,7 @@ func TestFocusExistingWindowDeduplicatesAndSkipSessionPersistProtectsSnapshot(t 
 }
 
 func TestRestoredBackgroundWindowDefersGoplsUntilFocused(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mainPath := filepath.Join(ws, "main.go")
 	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/bgrestore\n\ngo 1.22\n"), 0o644); err != nil {

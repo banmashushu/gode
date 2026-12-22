@@ -88,6 +88,9 @@ const (
 // NumStat returns per-file added/deleted line counts for staged (index vs HEAD)
 // and unstaged (working tree vs index, plus capped untracked text files) changes.
 func (r *Repo) NumStat(ctx context.Context) (staged map[string]LineStat, unstaged map[string]LineStat, err error) {
+	if !hasGitRepoOnDisk(r.root) {
+		return make(map[string]LineStat), make(map[string]LineStat), nil
+	}
 	var (
 		stagedOut   string
 		stagedErr   error

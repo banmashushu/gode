@@ -12,6 +12,7 @@ import (
 )
 
 func TestBranchFavoritesInBranchPickerAndGitLogTree(t *testing.T) {
+	t.Parallel()
 	_, ws, _ := setupBareAndLocalClones(t)
 	runGitForUI(t, ws, "branch", "feat/team/oauth")
 	runGitForUI(t, ws, "branch", "zeta-branch")

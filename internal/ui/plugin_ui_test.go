@@ -26,6 +26,7 @@ import (
 )
 
 func TestPluginTabsMutualExclusionAndWorkflowDefaults(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main(){}\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -550,6 +551,7 @@ func TestPluginMarketplaceAndAtlassianEndToEndUI(t *testing.T) {
 }
 
 func TestPluginPromptFormModalSkipsRootPointerTrackingAndCachesDocHeadings(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	eng, err := engine.New(ws, "gui")
 	if err != nil {

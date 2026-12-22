@@ -13,6 +13,7 @@ import (
 )
 
 func TestTreeVisibleRowRangeAndOffsetsMixedHeights(t *testing.T) {
+	t.Parallel()
 	flat := []flatTreeRow{
 		{node: &treeNode{relPath: "repo-a", isDir: true, isWorkspaceRoot: true}, depth: 0, open: true},
 		{node: &treeNode{relPath: "repo-a/a.go", isDir: false}, depth: 1},
@@ -50,6 +51,7 @@ func TestTreeVisibleRowRangeAndOffsetsMixedHeights(t *testing.T) {
 }
 
 func TestFileTreeVirtualizationRendersOnlyViewportWindow(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 
@@ -104,6 +106,7 @@ func TestFileTreeVirtualizationRendersOnlyViewportWindow(t *testing.T) {
 }
 
 func TestMergedTreeGitStatusCacheAndInvalidation(t *testing.T) {
+	t.Parallel()
 	wsA := writeWorkspace(t, map[string]string{"a.go": "package a\n"})
 	wsB := writeWorkspace(t, map[string]string{"b.go": "package b\n"})
 

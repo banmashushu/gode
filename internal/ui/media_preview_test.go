@@ -97,6 +97,7 @@ func TestI18nLocaleSwitching(t *testing.T) {
 }
 
 func TestNativeMarkdownPreviewAndLinks(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 
@@ -181,6 +182,7 @@ func TestNativeMarkdownPreviewAndLinks(t *testing.T) {
 }
 
 func TestCSVTablePreviewAndSorting(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 

@@ -43,6 +43,7 @@ func newLargeFilePerfTestApp(t *testing.T, files map[string]string) (*App, strin
 }
 
 func TestHashTrimmedLineMatchesStdFNV1a(t *testing.T) {
+	t.Parallel()
 	cases := []string{
 		"",
 		"   \t\r\n  ",
@@ -62,6 +63,7 @@ func TestHashTrimmedLineMatchesStdFNV1a(t *testing.T) {
 }
 
 func TestMinimapLargeFileAsyncNonBlockingAndSampled(t *testing.T) {
+	t.Parallel()
 	var sb strings.Builder
 	sb.WriteString("package big\n\n")
 	for i := 0; i < 5000; i++ {
@@ -163,6 +165,7 @@ func TestMinimapLargeFileAsyncNonBlockingAndSampled(t *testing.T) {
 }
 
 func TestEnsureTabOutlineAsyncAndCollapsedLazy(t *testing.T) {
+	t.Parallel()
 	app, ws := newLargeFilePerfTestApp(t, map[string]string{
 		"go.mod":  "module example.com/out\n\ngo 1.24\n",
 		"main.go": "package main\n\ntype Service struct{}\n\nfunc (s *Service) Handle() {}\n\nfunc main() {}\n",
@@ -247,6 +250,7 @@ func TestEnsureTabOutlineAsyncAndCollapsedLazy(t *testing.T) {
 }
 
 func TestEditorPaneSkipsRedundantSetInlaysAndDiagnostics(t *testing.T) {
+	t.Parallel()
 	app, ws := newLargeFilePerfTestApp(t, map[string]string{
 		"go.mod":  "module example.com/inlay\n\ngo 1.24\n",
 		"main.go": "package main\n\nfunc main() {\n\tprintln(\"hi\")\n}\n",
@@ -320,6 +324,7 @@ func TestEditorPaneSkipsRedundantSetInlaysAndDiagnostics(t *testing.T) {
 }
 
 func TestMermaidCanvasZeroDimensionGuardsAndContextRingClamp(t *testing.T) {
+	t.Parallel()
 	pal := theme.Resolve(theme.Dark, true)
 	zeroScenes := []*diagram.Scene{
 		{Width: 0, Height: 0},
@@ -369,6 +374,7 @@ func TestMermaidCanvasZeroDimensionGuardsAndContextRingClamp(t *testing.T) {
 }
 
 func TestTabSupportsCodeLensChunkScanAndCache(t *testing.T) {
+	t.Parallel()
 	prefix := strings.Repeat("// pad line for rope chunk boundary crossing\n", 400)
 	src := "package gen\n" + prefix + "//go:generate stringer -type=Mode\ntype Mode int\n"
 	app, ws := newLargeFilePerfTestApp(t, map[string]string{

@@ -8,6 +8,7 @@ import (
 )
 
 func TestStatusBarGoplsWorkspaceLoadFailure(t *testing.T) {
+	t.Parallel()
 	p := theme.Resolve(theme.Dark, true)
 	const reason = "packages.Load error: go: cannot find main module"
 	for _, progress := range []string{"Error loading workspace", "Error loading workspace: " + reason} {
@@ -32,6 +33,7 @@ func TestStatusBarGoplsWorkspaceLoadFailure(t *testing.T) {
 }
 
 func TestStatusBarLSPActivity(t *testing.T) {
+	t.Parallel()
 	p := theme.Resolve(theme.Light, false)
 	for _, tc := range []struct {
 		status, progress string

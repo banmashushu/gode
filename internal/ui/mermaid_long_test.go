@@ -40,6 +40,7 @@ func nativeCanvasBounds(t *testing.T, tt *ui.Tester) ui.Rect {
 }
 
 func TestMermaidLongStandaloneWheelReachesLastMessage(t *testing.T) {
+	t.Parallel()
 	const n = 100
 	a, dir := newMediaTestApp(t, map[string][]byte{"long.mmd": []byte(longSequence(n))})
 	t.Cleanup(a.closePlugins)
@@ -72,6 +73,7 @@ func TestMermaidLongStandaloneWheelReachesLastMessage(t *testing.T) {
 }
 
 func TestMermaidLongInlineExpansionAndScroll(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	src := "# 说明\n\n```mermaid\n" + longSequence(80) + "```\n\n下方正文\n\n" + strings.Repeat("more text\n\n", 35)
 	p := theme.Resolve(theme.Dark, true)
@@ -107,6 +109,7 @@ func TestMermaidLongInlineExpansionAndScroll(t *testing.T) {
 }
 
 func TestMermaidLongWideCanvasPan(t *testing.T) {
+	t.Parallel()
 	scene := &diagram.Scene{Width: 4000, Height: 2500}
 	var view diagramViewport
 	tt := ui.NewTester(func(c *ui.Context) {
@@ -121,6 +124,7 @@ func TestMermaidLongWideCanvasPan(t *testing.T) {
 }
 
 func TestMermaidLongViewerAndFit(t *testing.T) {
+	t.Parallel()
 	app := &App{}
 	p := theme.Resolve(theme.Light, false)
 	src := "```mermaid\n" + longSequence(100) + "```\n"
@@ -152,6 +156,7 @@ func TestMermaidLongViewerAndFit(t *testing.T) {
 }
 
 func TestMermaidLongSequencePinsParticipants(t *testing.T) {
+	t.Parallel()
 	res := renderNativeDiagram(diagramResult{key: diagramKey{source: longSequence(60), width: 600}})
 	if res.err != nil {
 		t.Fatal(res.err)

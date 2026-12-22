@@ -27,6 +27,7 @@ func findPostfixCompletion(t *testing.T, items []editor.Completion, suffix strin
 }
 
 func TestEditorM2PostfixAtomicExpansionAndSingleUndo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	p := theme.Resolve(theme.Dark, true)
 
@@ -415,6 +416,7 @@ func TestEditorM2PostfixAtomicExpansionAndSingleUndo(t *testing.T) {
 }
 
 func TestEditorM2InterfaceGutterRenderAndPerf1000Lines(t *testing.T) {
+	t.Parallel()
 	var b strings.Builder
 	b.WriteString("package demo\n")
 	b.WriteString("\n")

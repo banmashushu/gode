@@ -39,6 +39,7 @@ func newDebugM2TestApp(t *testing.T, files map[string]string) (*App, *engine.Eng
 }
 
 func TestDebugM2ProcessPickerModalFilterAndBadges(t *testing.T) {
+	t.Parallel()
 	app, _, _ := newDebugM2TestApp(t, nil)
 	app.procPickerOpen = true
 	app.procPickerLoading = false
@@ -133,6 +134,7 @@ func TestDebugM2ProcessPickerModalFilterAndBadges(t *testing.T) {
 }
 
 func TestDebugM2RemoteAttachModalSavesGoRemoteRunConfig(t *testing.T) {
+	t.Parallel()
 	app, _, ws := newDebugM2TestApp(t, nil)
 	app.openRemoteAttachModal()
 
@@ -212,6 +214,7 @@ func TestDebugM2RemoteAttachModalSavesGoRemoteRunConfig(t *testing.T) {
 }
 
 func TestDebugM2GoroutinesFilterSearchGroupingAndDumpModal(t *testing.T) {
+	t.Parallel()
 	app, _, ws := newDebugM2TestApp(t, nil)
 	mainPath := filepath.Join(ws, "main.go")
 	app.showBottom = true
@@ -384,6 +387,7 @@ func TestDebugM2GoroutinesFilterSearchGroupingAndDumpModal(t *testing.T) {
 }
 
 func TestDebugM2IsDelveDebuggableAndRunConfigModalRemote(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		rc   config.RunConfig
@@ -469,6 +473,7 @@ func TestDebugM2IsDelveDebuggableAndRunConfigModalRemote(t *testing.T) {
 }
 
 func TestDebugM2IdleViewAndToolbarOpenModals(t *testing.T) {
+	t.Parallel()
 	app, _, _ := newDebugM2TestApp(t, nil)
 	app.showBottom = true
 	app.bottomTab = bottomDebug
@@ -504,6 +509,7 @@ func TestDebugM2IdleViewAndToolbarOpenModals(t *testing.T) {
 }
 
 func TestDebugM2RemoteAttachCanonicalizesSymlinkedWorkspace(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	realWS := filepath.Join(base, "real-repo")
 	if err := os.MkdirAll(realWS, 0o755); err != nil {

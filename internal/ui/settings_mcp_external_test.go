@@ -45,6 +45,18 @@ func newExternalMCPTestApp(t *testing.T) (*App, string, string, string) {
 
 	app := NewApp(eng, "MCP", cfgPath)
 	cleanupTestApp(t, app)
+	t.Cleanup(func() {
+		app.winClosed.Store(true)
+		app.stopAllTimers()
+		app.cleanupPerAppCaches()
+		app.closePlugins()
+		if app.ai.mgr != nil {
+			app.ai.mgr.Close()
+		}
+		if app.eng != nil && app.eng != eng {
+			_ = app.eng.Close()
+		}
+	})
 	app.mcpHomeDirOverride = homeDir
 	app.extMCP.backupDirOverride = backupDir
 	return app, homeDir, projRoot, cfgPath
@@ -74,6 +86,16 @@ func TestSettingsExternalMCPDefaultProductionPathZeroProbesAndZeroSubprocesses(t
 	app.hasLiveWindow.Store(true)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})
@@ -647,6 +669,7 @@ func TestSettingsExternalMCPFormSecretRejectionPersistenceAndMultiWindowSync(t *
 // - Explicit overwrite shows the merged preview and preserves unmodeled client JSON keys (timeout, disabled).
 // - OAuth HTTP server without headers reports Synced (NOT permanent conflict) after sync + rediscovery.
 func TestSettingsExternalMCPConflictDefaultSkipExplicitOverwriteAndOAuthRoundTrip(t *testing.T) {
+	t.Parallel()
 	app, homeDir, projRoot, _ := newExternalMCPTestApp(t)
 
 	claudeUserPath := filepath.Join(homeDir, ".claude.json")
@@ -785,6 +808,7 @@ func TestSettingsExternalMCPConflictDefaultSkipExplicitOverwriteAndOAuthRoundTri
 //   - When pull + forward (different ManagedIDs) runs and forward fails, committed pull ops are
 //     immediately removed from stagedOps!
 func TestSettingsExternalMCPReversePullScopeIsolationAndAtomicMultiRow(t *testing.T) {
+	t.Parallel()
 	app, homeDir, projRoot, cfgPath := newExternalMCPTestApp(t)
 
 	claudeUserPath := filepath.Join(homeDir, ".claude.json")
@@ -973,6 +997,7 @@ func jsonQuote(s string) string {
 // - Ordinary failing apply (0 files touched) does NOT overwrite a previous rollbackable lastBatch.
 // - Full rollback after retry undoes BOTH Attempt 0 (Claude) AND Attempt 1 (Codex)!
 func TestSettingsExternalMCPStrictRetryBindingAndFullBatchRollback(t *testing.T) {
+	t.Parallel()
 	app, homeDir, projRoot, _ := newExternalMCPTestApp(t)
 
 	claudePath := filepath.Join(homeDir, ".claude.json")
@@ -1132,6 +1157,7 @@ func TestSettingsExternalMCPStrictRetryBindingAndFullBatchRollback(t *testing.T)
 //     invalidating in-flight AuthOp on the modified node while preserving sibling node's AuthOp!
 //   - Inbound install/uninstall notifies NotifyMCPConfigNodesChanged for "gode" and refreshes discovery.
 func TestSettingsExternalMCPNodeGranularNotifyApplyRollbackAndInbound(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell stub used for fake claude binary")
 	}
@@ -1266,6 +1292,7 @@ func TestSettingsExternalMCPNodeGranularNotifyApplyRollbackAndInbound(t *testing
 // TestSettingsExternalMCPWorkspaceSwitchInvalidationAndServerJump verifies the two
 // inter-worker methods: openExternalMCPSettingsForServer & invalidateExternalMCPForWorkspaceSwitch.
 func TestSettingsExternalMCPWorkspaceSwitchInvalidationAndServerJump(t *testing.T) {
+	t.Parallel()
 	app, homeDir, projRoot, _ := newExternalMCPTestApp(t)
 
 	// Setup project STDIO server (using safe ${ENV_VAR}) and copy it into managed catalog.
@@ -1390,6 +1417,7 @@ func TestSettingsExternalMCPWorkspaceSwitchInvalidationAndServerJump(t *testing.
 // of P0-6 promotion confirmation, Codex SSE unsupported badge, synced click guard,
 // P0-4 legacy secret preview blocking, 0-diff idempotent notice, and UI button clicks.
 func TestSettingsExternalMCPMatrixPromoteApplyRollbackAndUIButtons(t *testing.T) {
+	t.Parallel()
 	app, homeDir, projRoot, _ := newExternalMCPTestApp(t)
 
 	projMCPPath := filepath.Join(projRoot, ".mcp.json")
@@ -1570,10 +1598,21 @@ func TestSettingsExternalMCPMatrixPromoteApplyRollbackAndUIButtons(t *testing.T)
 // Preview, Apply, Retry, and Rollback execute off the UI thread via postUI with a
 // busy guard preventing duplicate submits.
 func TestSettingsExternalMCPAsyncOffUIThreadFlowAndBusyGuard(t *testing.T) {
+	t.Parallel()
 	app, homeDir, projRoot, _ := newExternalMCPTestApp(t)
 	uiCallbacks := make(chan func(), 32)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})
@@ -1643,6 +1682,7 @@ func TestSettingsExternalMCPAsyncOffUIThreadFlowAndBusyGuard(t *testing.T) {
 //   - If the failed target already satisfies the desired state (already removed / already matches),
 //     retry closes out cleanly via RowNoOp / FileApplyNoOp without error or unnecessary rewrite.
 func TestSettingsExternalMCPR1RetryTargetChangedRevokesDecisionAndNoOpCloseout(t *testing.T) {
+	t.Parallel()
 	app, homeDir, projRoot, _ := newExternalMCPTestApp(t)
 
 	claudePath := filepath.Join(homeDir, ".claude.json")
@@ -1822,12 +1862,23 @@ func TestSettingsExternalMCPR1RetryTargetChangedRevokesDecisionAndNoOpCloseout(t
 //   - Switching workspaces mid-flight archives the completed batch under its originating workspace root
 //     so switching back restores it for inspection and conditional rollback.
 func TestSettingsExternalMCPR2AsyncPreviewStaleRevocationCommittedOpCleanupAndWorkspaceBatchRetention(t *testing.T) {
+	t.Parallel()
 	app, homeDir, rootA, _ := newExternalMCPTestApp(t)
 	rootB := t.TempDir()
 
 	uiCallbacks := make(chan func(), 64)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})
@@ -2379,12 +2430,23 @@ func TestSettingsExternalMCPR7CrossWindowNotifyAndP2SourceAwareDeepLink(t *testi
 //   - Subsequent workspace switches (rootA -> rootB -> rootA) NEVER allow A1 to overwrite A2 in archive,
 //     and rolling back on rootA cleanly rolls back A2 while keeping A1 intact.
 func TestSettingsExternalMCPF2FastWorkspaceBounceSyncsNewerBatchAndRollback(t *testing.T) {
+	t.Parallel()
 	app, homeDir, rootA, _ := newExternalMCPTestApp(t)
 	rootB := t.TempDir()
 
 	uiCallbacks := make(chan func(), 64)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})
@@ -2480,12 +2542,23 @@ func TestSettingsExternalMCPF2FastWorkspaceBounceSyncsNewerBatchAndRollback(t *t
 //   - Editing the draft mid-flight prevents the delayed save callback from closing/wiping the edited draft.
 //   - A delayed save error from an older form session does NOT bleed formError into a newly opened form.
 func TestSettingsExternalMCPF3AsyncSaveCallbackFencesNewFormAndInFlightDraftEdits(t *testing.T) {
+	t.Parallel()
 	app, _, _, cfgPath := newExternalMCPTestApp(t)
 	rootB := t.TempDir()
 
 	uiCallbacks := make(chan func(), 64)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})
@@ -2568,12 +2641,23 @@ func TestSettingsExternalMCPF3AsyncSaveCallbackFencesNewFormAndInFlightDraftEdit
 //     and a fresh rescan reconciles discovery & matrix with true disk state.
 //   - Same for a delayed rollback of an older BatchID arriving after a newer batch A4 completed.
 func TestSettingsExternalMCPG2OutOfOrderApplyAndRollbackDoNotClobberNewerDiscovery(t *testing.T) {
+	t.Parallel()
 	app, homeDir, rootA, _ := newExternalMCPTestApp(t)
 	rootB := t.TempDir()
 
 	uiCallbacks := make(chan func(), 64)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})
@@ -2710,12 +2794,23 @@ func TestSettingsExternalMCPG2OutOfOrderApplyAndRollbackDoNotClobberNewerDiscove
 //   - Stale Edit and Delete callbacks arriving after switching workspaces do NOT wipe an unrelated
 //     frozen preview open in the destination workspace.
 func TestSettingsExternalMCPG3MidFlightDraftRebindsForDirectResaveAndFencesPreview(t *testing.T) {
+	t.Parallel()
 	app, homeDir, rootA, cfgPath := newExternalMCPTestApp(t)
 	rootB := t.TempDir()
 
 	uiCallbacks := make(chan func(), 64)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})
@@ -2873,6 +2968,7 @@ func TestSettingsExternalMCPG3MidFlightDraftRebindsForDirectResaveAndFencesPrevi
 //     and delivering A2 FIRST then A1 Rollback/Retry SECOND MUST keep (lastBatch, lastBatchPlan,
 //     lastRollback, retryReviewPlan) strictly bound to the SAME BatchID (never mixing A1 & A2!).
 func TestSettingsExternalMCPH1FastBounceRollbackAndRetryNeverMixBatchIDs(t *testing.T) {
+	t.Parallel()
 	waitFileContains := func(t *testing.T, path, substr string, want bool) {
 		t.Helper()
 		dl := time.Now().Add(5 * time.Second)
@@ -3323,6 +3419,16 @@ func TestSettingsExternalMCPI2SameRootFastBouncePreWriteNotifiesRebuiltManager(t
 	uiCallbacks := make(chan func(), 64)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})
@@ -3447,6 +3553,7 @@ func TestSettingsExternalMCPI2SameRootFastBouncePreWriteNotifiesRebuiltManager(t
 //     preview for X MUST be blocked and keep ~/.claude.json untouched!
 //   - Conversely, a remove preview referencing an UNRELATED server U (rev 1 unchanged) MUST succeed!
 func TestSettingsExternalMCPI5RemovePreviewRejectsChangedManagedRevAndAllowsUnrelated(t *testing.T) {
+	t.Parallel()
 	setupAndPullX := func(t *testing.T) (*App, string, string, string, chan func(), mcpconfig.ManagedServer, mcpconfig.ManagedServer) {
 		t.Helper()
 		app, homeDir, rootA, cfgPath := newExternalMCPTestApp(t)
@@ -3589,6 +3696,16 @@ func TestSettingsExternalMCPH2CrossRootSharedUserApplyUpdatesNewManagerAndDiscov
 	uiCallbacks := make(chan func(), 64)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})
@@ -3638,13 +3755,37 @@ func TestSettingsExternalMCPH2CrossRootSharedUserApplyUpdatesNewManagerAndDiscov
 		app.setPreviewRowConflictDecision(r, "overwrite")
 		drainPostUICallbacks(t, uiCallbacks, func() bool { return !app.extMCP.busy && app.extMCP.frozenPlan != nil })
 	}
-	app.triggerApplyExternalMCPPreview()
-	var cbUserApply func()
-	select {
-	case cbUserApply = <-uiCallbacks:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for user-level apply callback")
+	drainQueued := func() {
+		for {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			default:
+				return
+			}
+		}
 	}
+	waitApplyCallback := func(filePath, wantSubstr string) func() {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case fn := <-uiCallbacks:
+				if data, err := os.ReadFile(filePath); err == nil && strings.Contains(string(data), wantSubstr) {
+					return fn
+				}
+				// Unrelated postUI callback (e.g. deps/plugin sync from switchWorkspace);
+				// execute it and keep waiting for the actual apply completion callback.
+				fn()
+			case <-deadline:
+				t.Fatalf("timed out waiting for apply callback writing %q to %s", wantSubstr, filePath)
+			}
+		}
+	}
+
+	drainQueued()
+	app.triggerApplyExternalMCPPreview()
+	cbUserApply := waitApplyCallback(claudePath, "user-v2.example.com")
 
 	// 2. Switch to rootB and simulate a rebuilt Manager (as AI sidebar rebuilds on workspace switch)
 	//    with active AuthOps on BOTH shared-u (user scope) and shadowed-u (project override)!
@@ -3718,13 +3859,9 @@ func TestSettingsExternalMCPH2CrossRootSharedUserApplyUpdatesNewManagerAndDiscov
 	if err := app.buildExternalMCPPreview(); err != nil {
 		t.Fatalf("preview proj-a-only: %v", err)
 	}
+	drainQueued()
 	app.triggerApplyExternalMCPPreview()
-	var cbProjOnly func()
-	select {
-	case cbProjOnly = <-uiCallbacks:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for proj-a-only callback")
-	}
+	cbProjOnly := waitApplyCallback(projAMCP, "proj-a-only.example.com")
 	app.switchWorkspace(rootB)
 	app.refreshExternalMCPDiscovery()
 	discSeqBefore := app.extMCP.discoverSeq
@@ -4021,6 +4158,7 @@ func TestSettingsExternalMCPH6RollbackExistingProjectFileTriggersUserFallbackAnd
 // Starting a standalone discovery scan and interleaving a pull-only Apply (which bumps
 // discoverSeq without touching external files) settles discovering=false in BOTH delivery orders.
 func TestSettingsExternalMCPD1StandaloneDiscoveringSettlesAfterPullOnlyApply(t *testing.T) {
+	t.Parallel()
 	for _, scanFirst := range []bool{false, true} {
 		name := "apply_then_scan"
 		if scanFirst {
@@ -4127,6 +4265,16 @@ func TestSettingsExternalMCPJ1ConcurrentRetryOnSameBatchSerializedAcrossWorkspac
 	uiCallbacks := make(chan func(), 64)
 	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
 	t.Cleanup(func() {
+		// Drain any in-flight async MCP apply/discovery callbacks before
+		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
+		deadline := time.Now().Add(2 * time.Second)
+		for (app.extMCP.busy || app.extMCP.discovering) && time.Now().Before(deadline) {
+			select {
+			case fn := <-uiCallbacks:
+				fn()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
 		app.winClosed.Store(true)
 		app.testPostUIHook = nil
 	})

@@ -15,6 +15,7 @@ import (
 )
 
 func TestAutoSaveOnFocusChangeFormatsAndSaves(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	pathA := filepath.Join(ws, "alpha.go")
 	pathB := filepath.Join(ws, "beta.go")
@@ -64,6 +65,7 @@ func TestAutoSaveOnFocusChangeFormatsAndSaves(t *testing.T) {
 }
 
 func TestAutoSaveAfterDelayFormatsAndSaves(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	pathA := filepath.Join(ws, "delayed.go")
 	_ = os.WriteFile(pathA, []byte("package demo\n\nfunc Delayed() {}\n"), 0o644)
@@ -113,6 +115,7 @@ func TestAutoSaveAfterDelayFormatsAndSaves(t *testing.T) {
 }
 
 func TestTabBarAutoScrollsActiveTabIntoView(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	paths := make([]string, 0, 12)
 	for i := 0; i < 12; i++ {
@@ -165,6 +168,7 @@ func TestTabBarAutoScrollsActiveTabIntoView(t *testing.T) {
 }
 
 func TestTabBarCloseOverflowingTabsNeverBouncesBack(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	paths := make([]string, 0, 12)
 	for i := 0; i < 12; i++ {

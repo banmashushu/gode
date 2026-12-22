@@ -66,6 +66,7 @@ func TestChatPatchRejectsUnsafeOrStaleInput(t *testing.T) {
 }
 
 func TestChatPatchMultipleHunksAndEndings(t *testing.T) {
+	t.Parallel()
 	patch := "--- a/f.go\n+++ b/f.go\n@@ -1 +1,2 @@\n-a\n+A\n+extra\n@@ -3 +4 @@\n-c\n\\ No newline at end of file\n+C\n\\ No newline at end of file\n"
 	p, err := parseChatPatch(patch)
 	if err != nil || len(p) != 1 {

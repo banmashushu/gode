@@ -23,7 +23,11 @@ func canonicalSchedulePath(p string) string {
 	}
 	if runtime.GOOS == "darwin" {
 		// APFS can be either case-sensitive or case-insensitive. Recover the
-		// directory entry's actual spelling instead of unconditionally folding it.
+		// directory entry's actual spelling via O(1) fcntl(F_GETPATH), falling
+		// back to per-segment directory inspection only if F_GETPATH fails.
+		if resolved, ok := canonicalDarwinPath(path); ok {
+			return resolved
+		}
 		parent := string(filepath.Separator)
 		for _, part := range strings.Split(strings.TrimPrefix(path, parent), parent) {
 			want := filepath.Join(parent, part)

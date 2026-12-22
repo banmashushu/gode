@@ -29,9 +29,9 @@ func newDiffSafetyRepo(t *testing.T, committed, edits map[string]string) *diffSa
 	SetUILocale("zh-Hans")
 	ws := t.TempDir()
 	runGitIn(t, ws, "init", "-b", "main")
-	runGitIn(t, ws, "config", "core.autocrlf", "false")
-	runGitIn(t, ws, "config", "user.name", "tester")
-	runGitIn(t, ws, "config", "user.email", "tester@gode.dev")
+	if err := appendTestGitConfig(ws, "\n[core]\n\tautocrlf = false\n[user]\n\tname = tester\n\temail = tester@gode.dev\n"); err != nil {
+		t.Fatal(err)
+	}
 	for rel, body := range committed {
 		writeWS(t, ws, rel, body)
 	}
@@ -124,6 +124,7 @@ func (r *diffSafetyRepo) stagedNames(t *testing.T) string {
 
 // Issue 1: index-only ops must never clobber an open buffer with unsaved edits.
 func TestDiffStageHunkKeepsUnsavedBufferEdits(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t, map[string]string{"demo.go": diffSafetyOrig}, map[string]string{"demo.go": diffSafetyDisk})
 	tab := r.openDirtyBuffer(t, "demo.go", "// UNSAVED WORK\n")
 	dt := r.diffTabFor(t, "demo.go")
@@ -140,6 +141,7 @@ func TestDiffStageHunkKeepsUnsavedBufferEdits(t *testing.T) {
 
 // Issue 1: worktree-rewriting ops are refused up front while the buffer is dirty.
 func TestDiffRevertRefusedWhileBufferHasUnsavedEdits(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t, map[string]string{"demo.go": diffSafetyOrig}, map[string]string{"demo.go": diffSafetyDisk})
 	tab := r.openDirtyBuffer(t, "demo.go", "// UNSAVED WORK\n")
 	dt := r.diffTabFor(t, "demo.go")
@@ -162,6 +164,7 @@ func TestDiffRevertRefusedWhileBufferHasUnsavedEdits(t *testing.T) {
 
 // Issue 2: undoing a stage restores only the index and keeps edits saved later.
 func TestDiffUndoStageRestoresIndexOnlyAndKeepsLaterEdits(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t, map[string]string{"demo.go": diffSafetyOrig}, map[string]string{"demo.go": diffSafetyDisk})
 	dt := r.diffTabFor(t, "demo.go")
 	r.stageHunk(dt, "demo.go")
@@ -183,6 +186,7 @@ func TestDiffUndoStageRestoresIndexOnlyAndKeepsLaterEdits(t *testing.T) {
 
 // Issue 2: undo of a worktree op refuses when the file changed after the op.
 func TestDiffUndoRevertRefusedWhenFileChangedAfterOp(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t, map[string]string{"demo.go": diffSafetyOrig}, map[string]string{"demo.go": diffSafetyDisk})
 	dt := r.diffTabFor(t, "demo.go")
 	r.revertHunk(dt, "demo.go")
@@ -207,6 +211,7 @@ func TestDiffUndoRevertRefusedWhenFileChangedAfterOp(t *testing.T) {
 
 // Issue 2: redo verifies the current state equals entry.Before.
 func TestDiffRedoRefusedWhenFileChangedAfterUndo(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t, map[string]string{"demo.go": diffSafetyOrig}, map[string]string{"demo.go": diffSafetyDisk})
 	dt := r.diffTabFor(t, "demo.go")
 	r.revertHunk(dt, "demo.go")
@@ -232,6 +237,7 @@ func TestDiffRedoRefusedWhenFileChangedAfterUndo(t *testing.T) {
 
 // Issue 1+2: undo of a worktree op is refused while the buffer has unsaved edits.
 func TestDiffUndoRevertRefusedWhileBufferHasUnsavedEdits(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t, map[string]string{"demo.go": diffSafetyOrig}, map[string]string{"demo.go": diffSafetyDisk})
 	abs := filepath.Join(r.ws, "demo.go")
 	r.app.openFileTab(abs)
@@ -258,6 +264,7 @@ func TestDiffUndoRevertRefusedWhileBufferHasUnsavedEdits(t *testing.T) {
 
 // Issue 2: ⌘Z in X's diff tab must never undo an operation on file Y.
 func TestDiffUndoScopedToCurrentFile(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t,
 		map[string]string{"x.go": diffSafetyOrig, "y.go": diffSafetyOrig},
 		map[string]string{"x.go": diffSafetyDisk, "y.go": diffSafetyDisk})
@@ -323,6 +330,7 @@ func TestDiscardUntrackedDirRequiresConfirmationAndHasNoUndo(t *testing.T) {
 
 // Issue 5: undo/redo/ops are ignored while another diff op is in flight.
 func TestDiffOpsRejectedWhileAnotherIsInFlight(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t, map[string]string{"demo.go": diffSafetyOrig}, map[string]string{"demo.go": diffSafetyDisk})
 	dt := r.diffTabFor(t, "demo.go")
 	r.revertHunk(dt, "demo.go")
@@ -352,6 +360,7 @@ func TestDiffOpsRejectedWhileAnotherIsInFlight(t *testing.T) {
 
 // Issue 5: auto-repeat of a held ⌘Z / ⇧⌘Z is ignored.
 func TestDiffUndoRedoKeyRepeatIgnored(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t, map[string]string{"demo.go": diffSafetyOrig}, map[string]string{"demo.go": diffSafetyDisk})
 	dt := r.diffTabFor(t, "demo.go")
 	r.revertHunk(dt, "demo.go")

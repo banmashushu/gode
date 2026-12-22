@@ -34,6 +34,7 @@ func testActionStroke(t *testing.T, app *App, id keymap.ActionID) (ui.Modifiers,
 // button runs — instead of whatever was last highlighted in the Run/Debug dialog, and
 // that auto-detected project tasks chosen in the picker are honored too.
 func TestCtrlRRunsConfigChosenInRunPicker(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "Makefile"), []byte("gode-hello:\n\t@echo gode-hello\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -88,6 +89,7 @@ func TestCtrlRRunsConfigChosenInRunPicker(t *testing.T) {
 // current-file target (without clobbering the picker) when the chosen config can't be
 // debugged by Delve, such as a multi-package `./...` test task.
 func TestCtrlDDebugsConfigChosenInRunPicker(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	files := map[string]string{
 		"go.mod":             "module example.com/pick\n\ngo 1.22\n",

@@ -11,6 +11,7 @@ import (
 )
 
 func TestMermaidAutoNativeByDefault(t *testing.T) {
+	t.Parallel()
 	for _, src := range []string{
 		"gantt\n    Plan :a, 2026-12-11, 1d",
 		"flowchart LR\nA --> B",
@@ -46,6 +47,7 @@ func TestMermaidAutoNativeByDefault(t *testing.T) {
 }
 
 func TestMermaidAutoFallbackFollowsEdits(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	source := "flowchart LR\nA --> B"
 	tt := ui.NewTester(func(c *ui.Context) {
@@ -90,6 +92,7 @@ func TestMermaidAutoFallbackFollowsEdits(t *testing.T) {
 }
 
 func TestMermaidAutoMixedBlocks(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	const pie = "```mermaid\npie\n\"A\":1\n```\n\n"
 	const src = "# Mixed\n\n" + pie + pie + "```mermaid\ngitGraph\n    commit\n```\n\n```go\nvar x = 2\n```"
@@ -112,6 +115,7 @@ func TestMermaidAutoMixedBlocks(t *testing.T) {
 }
 
 func TestMermaidAutoFallbackDoesNotRestartOnResize(t *testing.T) {
+	t.Parallel()
 	var cache diagramCache
 	var req diagramRequest
 	key := diagramKey{source: "flowchart LR\nA --> B\nB --> A", width: 790}
@@ -133,6 +137,7 @@ func TestMermaidAutoFallbackDoesNotRestartOnResize(t *testing.T) {
 }
 
 func TestMermaidAutoLimitsTakePriority(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	var src string
 	tt := ui.NewTester(func(c *ui.Context) {
@@ -148,6 +153,7 @@ func TestMermaidAutoLimitsTakePriority(t *testing.T) {
 }
 
 func TestMermaidUnclosedFenceStaysSource(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	src := "```mermaid\npie\n    \"Done\": 1\n"
 	tt := ui.NewTester(func(c *ui.Context) {
@@ -163,6 +169,7 @@ func TestMermaidUnclosedFenceStaysSource(t *testing.T) {
 }
 
 func TestMermaidLateResultsAfterEditsAndClose(t *testing.T) {
+	t.Parallel()
 	// Run the real renderer, holding only its delivery to the UI thread.
 	updates := make(chan func(), 8)
 	a := &App{testPostUIHook: func(f func()) { updates <- f }}

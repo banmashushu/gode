@@ -24,6 +24,7 @@ func checkCodeLink(t *testing.T, opts *markdown.Options, code, want string) {
 }
 
 func TestMarkdownCodeLinkReuse(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"editor", "plugin"} {
 		t.Run(kind, func(t *testing.T) {
 			a, dir := newMediaTestApp(t, nil)
@@ -57,6 +58,7 @@ func TestMarkdownCodeLinkReuse(t *testing.T) {
 }
 
 func TestMarkdownLinksResolveOncePerPath(t *testing.T) {
+	t.Parallel()
 	var cache markdownLinkCache
 	var queries []string
 	resolve := func(dir, path string) string {
@@ -84,6 +86,7 @@ func TestMarkdownLinksResolveOncePerPath(t *testing.T) {
 }
 
 func TestMarkdownLinksRecheckInBatches(t *testing.T) {
+	t.Parallel()
 	var cache markdownLinkCache
 	now := time.Now()
 	found, calls := false, 0
@@ -119,6 +122,7 @@ func TestMarkdownLinksRecheckInBatches(t *testing.T) {
 }
 
 func TestMarkdownLinksOverCapacity(t *testing.T) {
+	t.Parallel()
 	var cache markdownLinkCache
 	now := time.Now()
 	calls := 0
@@ -142,6 +146,7 @@ func TestMarkdownLinksOverCapacity(t *testing.T) {
 }
 
 func TestMarkdownLinksTrackWorkspaceFiles(t *testing.T) {
+	t.Parallel()
 	a, root := newMediaTestApp(t, map[string][]byte{"a.md": nil, "pkg/m.go": nil, "z.md": nil})
 	pt := &pluginDocTab{View: &godeplugin.DocumentView{}}
 	p := theme.Resolve(theme.Dark, true)
@@ -175,6 +180,7 @@ func TestMarkdownLinksTrackWorkspaceFiles(t *testing.T) {
 }
 
 func TestMarkdownLinksReopenAndMetadataRefresh(t *testing.T) {
+	t.Parallel()
 	a, root := newMediaTestApp(t, map[string][]byte{"notes.md": nil})
 	doc := filepath.Join(root, "notes.md")
 	a.openFileTab(doc)
@@ -196,6 +202,7 @@ func TestMarkdownLinksReopenAndMetadataRefresh(t *testing.T) {
 }
 
 func TestMarkdownLinksScopeAndClick(t *testing.T) {
+	t.Parallel()
 	a, root := newMediaTestApp(t, map[string][]byte{
 		"a/doc.md": nil, "b/doc.md": nil, "a/same.txt": []byte("first\nsecond\n"),
 	})
@@ -223,6 +230,7 @@ func TestMarkdownLinksScopeAndClick(t *testing.T) {
 }
 
 func TestMarkdownLinksFollowRootsAndWorkspace(t *testing.T) {
+	t.Parallel()
 	a, root := newMediaTestApp(t, map[string][]byte{"first.txt": nil})
 	t.Cleanup(a.closePlugins)
 	pt := &pluginDocTab{View: &godeplugin.DocumentView{}}

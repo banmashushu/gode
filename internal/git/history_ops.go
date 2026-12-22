@@ -49,39 +49,55 @@ func (r *Repo) annotateCommitStatus(ctx context.Context, commits []Commit, branc
 		curBranch   string
 		preWG       sync.WaitGroup
 	)
-	preWG.Add(4)
-	go func() {
-		defer preWG.Done()
-		if out, err := r.run(ctx, "rev-list", "--max-count=500", "@{u}..HEAD"); err == nil {
-			for _, line := range strings.Split(out, "\n") {
-				if sha := strings.TrimSpace(line); sha != "" {
-					outgoingSet[sha] = true
+	gd, commonDir, diskOK := r.commonGitDir(ctx)
+	diskHeadOK := false
+	needUpstream := true
+	if diskOK {
+		if sha, branch, ok := readHeadRefAndSHA(gd, commonDir); ok {
+			headSHA = sha
+			curBranch = branch
+			diskHeadOK = true
+			needUpstream = hasBranchUpstreamConfig(commonDir, curBranch)
+		}
+	}
+	if needUpstream {
+		preWG.Add(2)
+		go func() {
+			defer preWG.Done()
+			if out, err := r.run(ctx, "rev-list", "--max-count=500", "@{u}..HEAD"); err == nil {
+				for _, line := range strings.Split(out, "\n") {
+					if sha := strings.TrimSpace(line); sha != "" {
+						outgoingSet[sha] = true
+					}
 				}
 			}
-		}
-	}()
-	go func() {
-		defer preWG.Done()
-		if out, err := r.run(ctx, "rev-list", "--max-count=500", "HEAD..@{u}"); err == nil {
-			for _, line := range strings.Split(out, "\n") {
-				if sha := strings.TrimSpace(line); sha != "" {
-					incomingSet[sha] = true
+		}()
+		go func() {
+			defer preWG.Done()
+			if out, err := r.run(ctx, "rev-list", "--max-count=500", "HEAD..@{u}"); err == nil {
+				for _, line := range strings.Split(out, "\n") {
+					if sha := strings.TrimSpace(line); sha != "" {
+						incomingSet[sha] = true
+					}
 				}
 			}
-		}
-	}()
-	go func() {
-		defer preWG.Done()
-		out, err := r.run(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
-		headErr = err
-		headSHA = strings.TrimSpace(out)
-	}()
-	go func() {
-		defer preWG.Done()
-		if out, err := r.run(ctx, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
-			curBranch = strings.TrimSpace(out)
-		}
-	}()
+		}()
+	}
+	if !diskHeadOK {
+		preWG.Add(2)
+		go func() {
+			defer preWG.Done()
+			out, err := r.run(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
+			headErr = err
+			headSHA = strings.TrimSpace(out)
+		}()
+		go func() {
+			defer preWG.Done()
+			if out, err := r.run(ctx, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil {
+				curBranch = strings.TrimSpace(out)
+			}
+		}()
+	}
 	preWG.Wait()
 
 	if headErr != nil || headSHA == "" {

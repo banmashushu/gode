@@ -42,6 +42,7 @@ func newEditorM1TestApp(t *testing.T, files map[string]string) (*App, string) {
 }
 
 func TestEditorM1InlineDebugVarsMultiLineAST(t *testing.T) {
+	t.Parallel()
 	src := strings.Join([]string{
 		"package demo",                    // L1
 		"",                                // L2
@@ -175,6 +176,7 @@ func TestEditorM1InlineDebugVarsMultiLineAST(t *testing.T) {
 }
 
 func TestEditorM1ASTSelectionExtendAndShrink(t *testing.T) {
+	t.Parallel()
 	src := "package demo\n\nfunc Calc(x int) int {\n\tvalue := x + 1\n\treturn value\n}\n"
 	app, ws := newEditorM1TestApp(t, map[string]string{
 		"go.mod":  "module example.com/demo\n\ngo 1.24\n",
@@ -286,6 +288,7 @@ func TestEditorM1ASTSelectionExtendAndShrink(t *testing.T) {
 }
 
 func TestEditorM1DocumentHighlightsTextBackgrounds(t *testing.T) {
+	t.Parallel()
 	src := "package demo\n\nfunc Double() int {\n\tcount := 1\n\treturn count + count\n}\n"
 	app, ws := newEditorM1TestApp(t, map[string]string{
 		"go.mod":    "module example.com/demo\n\ngo 1.24\n",
@@ -345,6 +348,7 @@ func TestEditorM1DocumentHighlightsTextBackgrounds(t *testing.T) {
 }
 
 func TestEditorM1BreakpointGutterDisabledLogpointAndMuted(t *testing.T) {
+	t.Parallel()
 	src := strings.Join([]string{
 		"package demo",
 		"",
@@ -471,6 +475,7 @@ func TestEditorM1BreakpointGutterDisabledLogpointAndMuted(t *testing.T) {
 }
 
 func TestEditorM1CodeLensActionBarAndEligibility(t *testing.T) {
+	t.Parallel()
 	app, ws := newEditorM1TestApp(t, map[string]string{
 		"go.mod":   "module example.com/demo\n\ngo 1.24\n",
 		"go.work":  "go 1.24\n\nuse .\n",

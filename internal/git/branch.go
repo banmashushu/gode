@@ -104,6 +104,31 @@ func (r *Repo) BranchUpstream(ctx context.Context, branch string) string {
 // Branches returns local branches, remote branches, tags, and worktrees.
 // All independent Git queries execute concurrently so large multi-branch repos stay fast.
 func (r *Repo) Branches(ctx context.Context) (local []BranchInfo, remote []BranchInfo, tags []string, worktrees []WorktreeInfo) {
+	return r.BranchesWithStatus(ctx, nil)
+}
+
+func countUniqueDirtyStatusPaths(st StatusSnapshot) int {
+	total := len(st.Staged) + len(st.Unstaged) + len(st.Conflicts)
+	if total == 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, total)
+	for _, f := range st.Staged {
+		seen[f.RelPath] = struct{}{}
+	}
+	for _, f := range st.Unstaged {
+		seen[f.RelPath] = struct{}{}
+	}
+	for _, f := range st.Conflicts {
+		seen[f.RelPath] = struct{}{}
+	}
+	return len(seen)
+}
+
+// BranchesWithStatus lists local/remote branches, tags, and worktrees, reusing
+// an already-collected StatusSnapshot when there are no linked worktrees to
+// avoid redundant git worktree/status subprocess forks.
+func (r *Repo) BranchesWithStatus(ctx context.Context, st *StatusSnapshot) (local []BranchInfo, remote []BranchInfo, tags []string, worktrees []WorktreeInfo) {
 	var (
 		reflogOut    string
 		mergedLocal  = make(map[string]bool)
@@ -111,7 +136,29 @@ func (r *Repo) Branches(ctx context.Context) (local []BranchInfo, remote []Branc
 		wg           sync.WaitGroup
 	)
 
-	wg.Add(6)
+	gd, commonDir, diskOK := r.commonGitDir(ctx)
+	needRemotes := !diskOK || hasRefsUnder(commonDir, "refs/remotes")
+	needTags := !diskOK || hasRefsUnder(commonDir, "refs/tags")
+	needWorktrees := true
+	if st != nil && st.IsRepo && diskOK && gd == commonDir && st.HeadSHA != "" && st.Branch != "" && st.Branch != "(detached)" {
+		entries, err := os.ReadDir(filepath.Join(commonDir, "worktrees"))
+		if os.IsNotExist(err) || (err == nil && len(entries) == 0) {
+			needWorktrees = false
+			worktrees = []WorktreeInfo{{
+				Path:          r.root,
+				CanonicalPath: CanonicalPath(r.root),
+				Name:          filepath.Base(r.root),
+				Branch:        st.Branch,
+				HeadSHA:       st.HeadSHA,
+				Main:          true,
+				DirtyCount:    countUniqueDirtyStatusPaths(*st),
+				Ahead:         st.Ahead,
+				Behind:        st.Behind,
+			}}
+		}
+	}
+
+	wg.Add(3)
 
 	go func() {
 		defer wg.Done()
@@ -156,36 +203,39 @@ func (r *Repo) Branches(ctx context.Context) (local []BranchInfo, remote []Branc
 		}
 	}()
 
-	go func() {
-		defer wg.Done()
-		if out, err := r.run(ctx, "for-each-ref", "--sort=-committerdate",
-			"--format=%(refname)\t%(refname:short)\t%(committerdate:relative)\t%(committerdate:unix)",
-			"refs/remotes"); err == nil {
-			for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
-				if line == "" {
-					continue
+	if needRemotes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if out, err := r.run(ctx, "for-each-ref", "--sort=-committerdate",
+				"--format=%(refname)\t%(refname:short)\t%(committerdate:relative)\t%(committerdate:unix)",
+				"refs/remotes"); err == nil {
+				for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+					if line == "" {
+						continue
+					}
+					parts := strings.SplitN(line, "\t", 4)
+					if len(parts) < 3 || strings.HasSuffix(parts[0], "/HEAD") || strings.HasSuffix(parts[1], "/HEAD") {
+						continue
+					}
+					var commitUnix int64
+					if len(parts) >= 4 {
+						commitUnix, _ = strconv.ParseInt(strings.TrimSpace(parts[3]), 10, 64)
+					}
+					name := strings.TrimPrefix(parts[0], "refs/remotes/")
+					if name == "" || name == parts[0] {
+						name = parts[1]
+					}
+					remote = append(remote, BranchInfo{
+						Name:       name,
+						TimeAgo:    shortenRelTime(parts[2]),
+						CommitUnix: commitUnix,
+						Remote:     true,
+					})
 				}
-				parts := strings.SplitN(line, "\t", 4)
-				if len(parts) < 3 || strings.HasSuffix(parts[0], "/HEAD") || strings.HasSuffix(parts[1], "/HEAD") {
-					continue
-				}
-				var commitUnix int64
-				if len(parts) >= 4 {
-					commitUnix, _ = strconv.ParseInt(strings.TrimSpace(parts[3]), 10, 64)
-				}
-				name := strings.TrimPrefix(parts[0], "refs/remotes/")
-				if name == "" || name == parts[0] {
-					name = parts[1]
-				}
-				remote = append(remote, BranchInfo{
-					Name:       name,
-					TimeAgo:    shortenRelTime(parts[2]),
-					CommitUnix: commitUnix,
-					Remote:     true,
-				})
 			}
-		}
-	}()
+		}()
+	}
 
 	go func() {
 		defer wg.Done()
@@ -223,24 +273,30 @@ func (r *Repo) Branches(ctx context.Context) (local []BranchInfo, remote []Branc
 		}
 	}()
 
-	go func() {
-		defer wg.Done()
-		if out, err := r.run(ctx, "tag", "--sort=-creatordate", "--sort=-v:refname"); err == nil {
-			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-				if line != "" {
-					tags = append(tags, line)
-					if len(tags) >= 100 {
-						break
+	if needTags {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if out, err := r.run(ctx, "tag", "--sort=-creatordate", "--sort=-v:refname"); err == nil {
+				for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+					if line != "" {
+						tags = append(tags, line)
+						if len(tags) >= 100 {
+							break
+						}
 					}
 				}
 			}
-		}
-	}()
+		}()
+	}
 
-	go func() {
-		defer wg.Done()
-		worktrees = r.Worktrees(ctx)
-	}()
+	if needWorktrees {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			worktrees = r.Worktrees(ctx)
+		}()
+	}
 
 	wg.Wait()
 

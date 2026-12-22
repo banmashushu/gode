@@ -12,6 +12,7 @@ import (
 )
 
 func TestCompileCanvasSceneAndHitTest(t *testing.T) {
+	t.Parallel()
 	b := gp.NewCanvasBuilder().
 		ClipPush(0, 0, 200, 200, 4).
 		Rect(10, 10, 80, 40, 4, "theme:surface", "#ff0000", 2, false).
@@ -47,6 +48,7 @@ func TestCompileCanvasSceneAndHitTest(t *testing.T) {
 }
 
 func TestCanvasZoomAnchorInvariant(t *testing.T) {
+	t.Parallel()
 	st := &nativeCanvasState{panX: 40, panY: 20, zoom: 1.0}
 	anchorX, anchorY := float32(180), float32(120)
 	wx0, wy0 := st.screenToWorld(anchorX, anchorY)
@@ -58,6 +60,7 @@ func TestCanvasZoomAnchorInvariant(t *testing.T) {
 }
 
 func TestNativeCanvasDragMachineAndConflict(t *testing.T) {
+	t.Parallel()
 	root := &gp.Node{
 		ID:     "cv",
 		Type:   "canvas",
@@ -157,6 +160,7 @@ func TestNativeCanvasDragMachineAndConflict(t *testing.T) {
 }
 
 func TestNativeCanvasHeadlessRenderAndAsyncFetch(t *testing.T) {
+	t.Parallel()
 	root := &gp.Node{
 		ID:     "board",
 		Type:   "canvas",

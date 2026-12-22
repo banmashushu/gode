@@ -31,6 +31,7 @@ func makeZipBytes(t *testing.T, files map[string]string) []byte {
 }
 
 func TestOfficeFormatsXLSXDOCXJSONLPDFAndMarkdownTOC(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 

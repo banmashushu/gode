@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/config"
@@ -1139,10 +1138,8 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 	}
 
 	shadowAlpha := float32(0.42)
-	tintAlpha := float32(0.90)
 	if !p.Dark {
 		shadowAlpha = 0.14
-		tintAlpha = 0.92
 	}
 
 	ui.Overlay(c, func() {
@@ -1162,9 +1159,9 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 		}
 		ui.Column(c.Key("bp-card")).Absolute().Left(posX).Top(posY).Width(cardW).Height(cardH).
 			Padding(0).Radius(theme.RadiusBar).
-			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.32}).
+			Background(p.PopupBg).
 			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
-			Shadow(0, 10, 30, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+			Shadow(0, 10, 26, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
 			Transition(theme.PopupTransition()).Children(func() {
 			// 1. Clean single-icon Search Header (ui.SearchField renders its own magnifier!)
 			ui.Row(c).Height(42).Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).

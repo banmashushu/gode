@@ -101,6 +101,8 @@ func uiDevelopmentBuild(t *testing.T, dir, tag string, extra bool) *plugins.Deve
 }
 func TestDeveloperWindowApprovalReloadAndFailure(t *testing.T) {
 	h := newEditorHarness(t)
+	h.plugins.devWatchInterval = 25 * time.Millisecond
+	h.plugins.devSettleDelay = 25 * time.Millisecond
 	dir := t.TempDir()
 	b := uiDevelopmentBuild(t, dir, "one", false)
 	h.startDeveloper(plugins.DevelopmentLaunch{Build: b, Debug: true})
@@ -209,6 +211,8 @@ func TestDeveloperWindowApprovalReloadAndFailure(t *testing.T) {
 
 func TestDevelopmentWatcherNoticesFinishedBuild(t *testing.T) {
 	h := newEditorHarness(t)
+	h.plugins.devWatchInterval = 25 * time.Millisecond
+	h.plugins.devSettleDelay = 25 * time.Millisecond
 	dir := t.TempDir()
 	first := uiDevelopmentBuild(t, dir, "a", false)
 	h.startDeveloper(plugins.DevelopmentLaunch{Build: first, Watch: true, Approved: first.Report.Digest})
@@ -247,6 +251,8 @@ func TestDevelopmentWatcherNoticesFinishedBuild(t *testing.T) {
 
 func TestDeveloperPreflightDoesNotFreezeOldInput(t *testing.T) {
 	h := newEditorHarness(t)
+	h.plugins.devWatchInterval = 25 * time.Millisecond
+	h.plugins.devSettleDelay = 25 * time.Millisecond
 	dir := t.TempDir()
 	b := uiDevelopmentBuild(t, dir, "current", false)
 	h.startDeveloper(plugins.DevelopmentLaunch{Build: b, Approved: b.Report.Digest})

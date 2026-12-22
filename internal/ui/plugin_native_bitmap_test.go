@@ -30,6 +30,7 @@ func makeSolidBitmapPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 }
 
 func TestMapBitmapPointerAllFitModesAndDownsample(t *testing.T) {
+	t.Parallel()
 	clip := ui.Rect{X: 0, Y: 0, W: 400, H: 200}
 	// Container 400x200, image 200x200 (1:1 aspect).
 	// contain -> dst is [100..300, 0..200].
@@ -66,6 +67,7 @@ func TestMapBitmapPointerAllFitModesAndDownsample(t *testing.T) {
 }
 
 func TestHostBitmapBudgetEvictsInactiveFrames(t *testing.T) {
+	t.Parallel()
 	budget := newHostBitmapBudget(1024, 2)
 	hiddenHost := &bitmapHost{hidden: true}
 	s1 := &nativeBitmapState{id: "b1", visible: true, hostRef: hiddenHost, bitmap: ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 2, 2)))}
@@ -85,6 +87,7 @@ func TestHostBitmapBudgetEvictsInactiveFrames(t *testing.T) {
 }
 
 func TestNativeBitmapHeadlessRenderUpdateSupersededAndHotReload(t *testing.T) {
+	t.Parallel()
 	root := &gp.Node{
 		ID:     "pix",
 		Type:   "bitmap",

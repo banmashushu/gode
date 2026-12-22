@@ -180,6 +180,7 @@ func TestTerminalInactiveWindowCoalescesOutput(t *testing.T) {
 }
 
 func TestTerminalRefreshKeepsLastFrameOfBurst(t *testing.T) {
+	t.Parallel()
 	for _, active := range []bool{true, false} {
 		synctest.Test(t, func(t *testing.T) {
 			var calls atomic.Int32
@@ -228,6 +229,7 @@ func TestTerminalRefreshKeepsLastFrameOfBurst(t *testing.T) {
 }
 
 func TestTerminalRefreshCancelsPendingTimers(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var calls atomic.Int32
 		r := terminalRefresh{invalidate: func() { calls.Add(1) }}

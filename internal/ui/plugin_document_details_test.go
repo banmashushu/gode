@@ -11,6 +11,7 @@ import (
 )
 
 func TestPluginTimeActionIsOptIn(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, details string
 		actionable    bool
@@ -59,6 +60,7 @@ func TestPluginTimeActionIsOptIn(t *testing.T) {
 }
 
 func TestPluginDocActionButtonBusyBlocksDuplicateClicks(t *testing.T) {
+	t.Parallel()
 	app := &App{}
 	p := theme.Resolve(theme.Dark, true)
 	pt := &pluginDocTab{

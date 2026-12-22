@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -253,7 +255,10 @@ type findMatchCacheEntry struct {
 	regexErr string
 }
 
-var findMatchCache findMatchCacheEntry
+var (
+	findMatchCacheMu sync.Mutex
+	findMatchCache   findMatchCacheEntry
+)
 
 func (a *App) editorFindBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 	if !a.findBarOpen || tab == nil {
@@ -267,25 +272,31 @@ func (a *App) editorFindBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 	bufVer := tab.doc.Buffer.Version()
 	var matches []findMatchRange
 	var regexErr string
-	if findMatchCache.absPath == tab.doc.AbsPath &&
+	findMatchCacheMu.Lock()
+	hit := findMatchCache.absPath == tab.doc.AbsPath &&
 		findMatchCache.bufVer == bufVer &&
 		findMatchCache.query == a.findQuery &&
 		findMatchCache.caseSens == a.findCase &&
-		findMatchCache.useRegex == a.findRegex {
-		matches = findMatchCache.matches
+		findMatchCache.useRegex == a.findRegex
+	if hit {
+		matches = slices.Clone(findMatchCache.matches)
 		regexErr = findMatchCache.regexErr
-	} else {
+	}
+	findMatchCacheMu.Unlock()
+	if !hit {
 		text := tab.doc.Buffer.String()
 		matches, regexErr = computeFindMatches(text, a.findQuery, a.findCase, a.findRegex)
+		findMatchCacheMu.Lock()
 		findMatchCache = findMatchCacheEntry{
 			absPath:  tab.doc.AbsPath,
 			bufVer:   bufVer,
 			query:    a.findQuery,
 			caseSens: a.findCase,
 			useRegex: a.findRegex,
-			matches:  matches,
+			matches:  slices.Clone(matches),
 			regexErr: regexErr,
 		}
+		findMatchCacheMu.Unlock()
 	}
 	if len(matches) == 0 {
 		a.findMatchIdx = 0

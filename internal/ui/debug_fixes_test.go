@@ -24,6 +24,7 @@ func newDebugFixesTestApp(t *testing.T) *App {
 }
 
 func TestDebugConsoleClearResetsScrollAndShowsNewOutput(t *testing.T) {
+	t.Parallel()
 	app := newDebugFixesTestApp(t)
 	lines := make([]string, 0, 200)
 	for i := 0; i < 200; i++ {
@@ -85,6 +86,7 @@ func TestDebugConsoleClearResetsScrollAndShowsNewOutput(t *testing.T) {
 }
 
 func TestFormatDebugVarValueAndInspectorModal(t *testing.T) {
+	t.Parallel()
 	// Quoted JSON string auto-detects JSON pretty printing and supports Raw/Text switches.
 	rawJSON := `"{\"user\":\"alice\",\"roles\":[\"admin\",\"dev\"]}"`
 	disp, canUnq, canJSON, eff := formatDebugVarValue(rawJSON, "auto")

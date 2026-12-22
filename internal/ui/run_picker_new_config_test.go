@@ -14,6 +14,7 @@ import (
 // fresh configuration with a unique name, even when an existing debug configuration
 // targets the same default package or already uses the would-be "Go Build #n" name.
 func TestRunPickerNewAlwaysCreatesConfiguration(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":          "module example.com/newcfg\n\ngo 1.22\n",
 		"cmd/web/main.go": "package main\n\nfunc main() {}\n",

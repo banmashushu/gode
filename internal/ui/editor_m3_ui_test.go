@@ -100,6 +100,7 @@ func (f *fakeM3DepsProvider) CheckUpdates(_ context.Context, _ deps.ModuleDescri
 }
 
 func TestEditorM3ExternalDiskReadOnlyBannerAndProtection(t *testing.T) {
+	t.Parallel()
 	p := theme.Resolve(theme.Dark, true)
 	app, ws := newEditorM1TestApp(t, map[string]string{
 		"go.mod":  "module example.com/demo\n\ngo 1.24\n",
@@ -169,6 +170,7 @@ func TestEditorM3ExternalDiskReadOnlyBannerAndProtection(t *testing.T) {
 }
 
 func TestEditorM3ZipURIReadOnlyBannerAndTabBadge(t *testing.T) {
+	t.Parallel()
 	p := theme.Resolve(theme.Dark, true)
 	app, _ := newEditorM1TestApp(t, map[string]string{
 		"go.mod": "module example.com/demo\n\ngo 1.24\n",
@@ -223,6 +225,7 @@ func TestEditorM3ZipURIReadOnlyBannerAndTabBadge(t *testing.T) {
 }
 
 func TestEditorM3ManifestDirtySyncBannerAndDismiss(t *testing.T) {
+	t.Parallel()
 	p := theme.Resolve(theme.Dark, true)
 	app, ws := newEditorM1TestApp(t, map[string]string{
 		"go.mod":  "module example.com/demo\n\ngo 1.24\n",

@@ -17,6 +17,7 @@ import (
 )
 
 func TestPostUIDropsCallbacksAfterWindowCloseAndIsHeadlessStaysFalse(t *testing.T) {
+	t.Parallel()
 	app := &App{}
 
 	if !app.isHeadless() {
@@ -101,6 +102,7 @@ func TestPostUIDropsCallbacksAfterWindowCloseAndIsHeadlessStaysFalse(t *testing.
 }
 
 func TestRequestFilesRefreshNilEngineDoesNotPanic(t *testing.T) {
+	t.Parallel()
 	app := &App{}
 	// Headless with nil engine must not panic.
 	app.requestFilesRefresh()
@@ -115,6 +117,7 @@ func TestRequestFilesRefreshNilEngineDoesNotPanic(t *testing.T) {
 }
 
 func TestActiveEngineAndSetEngineConcurrentSafe(t *testing.T) {
+	t.Parallel()
 	engA, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatalf("engine.New A: %v", err)
@@ -173,6 +176,7 @@ func TestActiveEngineAndSetEngineConcurrentSafe(t *testing.T) {
 }
 
 func TestResolveRepoRefForGitRepoUsesLockedPRHostConfigs(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary not available")
 	}
@@ -247,6 +251,7 @@ func TestResolveRepoRefForGitRepoUsesLockedPRHostConfigs(t *testing.T) {
 }
 
 func TestPersistSettingsIncrementsEditorBindingsGen(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)
@@ -264,6 +269,7 @@ func TestPersistSettingsIncrementsEditorBindingsGen(t *testing.T) {
 }
 
 func TestAISlashAndFastModeSafeDuringConcurrentSessionMutation(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatalf("engine.New: %v", err)

@@ -14,6 +14,7 @@ import (
 )
 
 func TestEditorHoverLongDocumentation(t *testing.T) {
+	t.Parallel()
 	for _, split := range []bool{false, true} {
 		name := "main"
 		if split {
@@ -88,6 +89,7 @@ func TestEditorHoverLongDocumentation(t *testing.T) {
 }
 
 func TestEditorHoverSourceLinkAndCopy(t *testing.T) {
+	t.Parallel()
 	a, dir := newMediaTestApp(t, map[string][]byte{
 		"source.txt":      []byte("Symbol\n"),
 		"http server.txt": []byte("one\ntwo\n   ResponseWriter\n"),
@@ -121,6 +123,7 @@ func TestEditorHoverSourceLinkAndCopy(t *testing.T) {
 }
 
 func TestEditorHoverDiagnosticAndEscape(t *testing.T) {
+	t.Parallel()
 	st := &editor.State{Buffer: editor.NewBuffer("symbol")}
 	a := &App{}
 	st.RenderHover = func(c *ui.Context, panel ui.Element, h *editor.HoverCard) {
@@ -142,6 +145,7 @@ func TestEditorHoverDiagnosticAndEscape(t *testing.T) {
 }
 
 func TestEditorHoverClipsAtPanelEdge(t *testing.T) {
+	t.Parallel()
 	st := &editor.State{Buffer: editor.NewBuffer("symbol")}
 	a := &App{}
 	st.RenderHover = func(c *ui.Context, panel ui.Element, h *editor.HoverCard) {

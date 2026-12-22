@@ -110,6 +110,7 @@ func (f *widgetGridFixture) center(t *testing.T, label string) (float32, float32
 }
 
 func TestNativeGridWidgetVirtualizesBothAxes(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	if !f.focused || !f.tt.HasText("four") || !f.tt.HasText("Field 1") {
 		t.Fatalf("initial viewport: %v", f.tt.Texts())
@@ -137,6 +138,7 @@ func TestNativeGridWidgetVirtualizesBothAxes(t *testing.T) {
 }
 
 func TestNativeGridWidgetEdgeScrollBuildsOnce(t *testing.T) {
+	t.Parallel()
 	for _, sparse := range []bool{false, true} {
 		for _, hit := range []struct {
 			label        string
@@ -173,6 +175,7 @@ func TestNativeGridWidgetEdgeScrollBuildsOnce(t *testing.T) {
 }
 
 func TestNativeGridWidgetTooltipTracksScrolledCell(t *testing.T) {
+	t.Parallel()
 	f := widgetGridPane(1024, 640, true)
 	f.trackPointer = true
 	f.tips = map[gridPoint]string{{2, 1}: "first cell hint", {6, 1}: "next cell hint", {0, 0}: "formula hint"}
@@ -213,6 +216,7 @@ func TestNativeGridWidgetTooltipTracksScrolledCell(t *testing.T) {
 }
 
 func TestNativeGridWidgetRectangularSelectionAndClipboard(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	x, y := f.center(t, "C4")
 	x1, y1 := f.center(t, "B2")
@@ -235,6 +239,7 @@ func TestNativeGridWidgetRectangularSelectionAndClipboard(t *testing.T) {
 }
 
 func TestNativeGridWidgetEditUsesRawValueAndStableID(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	x, y := f.center(t, "A1")
 	f.tt.ClickAt(x, y)
@@ -274,6 +279,7 @@ func TestNativeGridWidgetEditUsesRawValueAndStableID(t *testing.T) {
 }
 
 func TestNativeGridWidgetCompositionAndHistory(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.tt.Key(0, ui.KeyRight)
 	f.tt.Compose("bei", 3)
@@ -303,6 +309,7 @@ func TestNativeGridWidgetCompositionAndHistory(t *testing.T) {
 }
 
 func TestNativeGridWidgetRetainsStaleDraft(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"revision", "view", "read-only", "disabled", "undeclared"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newWidgetGridFixture()
@@ -339,6 +346,7 @@ func TestNativeGridWidgetRetainsStaleDraft(t *testing.T) {
 }
 
 func TestNativeGridWidgetPreventsUnavailableEdits(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"read-only", "not-editable", "cell", "loading", "disabled", "undeclared", "busy"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newWidgetGridFixture()
@@ -373,6 +381,7 @@ func TestNativeGridWidgetPreventsUnavailableEdits(t *testing.T) {
 }
 
 func TestNativeGridWidgetReadOnlySortFilter(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.readOnly = true
 	f.tt.Frame()
@@ -397,6 +406,7 @@ func TestNativeGridWidgetReadOnlySortFilter(t *testing.T) {
 }
 
 func TestNativeGridWidgetStructureMenus(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ title, event string }{
 		{tr("在上方插入行", "Insert row above"), `grid.insertRow {"rowId":"r699999","position":"before"}`},
 		{tr("删除行", "Delete row"), `grid.deleteRow {"rowId":"r699999"}`},
@@ -423,6 +433,7 @@ func TestNativeGridWidgetStructureMenus(t *testing.T) {
 }
 
 func TestNativeGridWidgetEmptyAndRetry(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.loading = true
 	f.requests = 0
@@ -447,6 +458,7 @@ func TestNativeGridWidgetEmptyAndRetry(t *testing.T) {
 }
 
 func TestNativeGridWidgetDraftVersionCheckedBeforeNextFrame(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.tt.Type("手动输入")
 	f.view++
@@ -457,6 +469,7 @@ func TestNativeGridWidgetDraftVersionCheckedBeforeNextFrame(t *testing.T) {
 }
 
 func TestNativeGridWidgetFocusLossAndStaleDraft(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.tt.Key(0, ui.KeyRight)
 	f.tt.Type("00012")
@@ -480,6 +493,7 @@ func TestNativeGridWidgetFocusLossAndStaleDraft(t *testing.T) {
 }
 
 func TestNativeGridWidgetRetainsScrollOnRefresh(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.tt.Key(ui.Cmd, ui.KeyEnd)
 	f.tt.Type("x")
@@ -499,6 +513,7 @@ func TestNativeGridWidgetRetainsScrollOnRefresh(t *testing.T) {
 }
 
 func TestNativeGridWidgetFirstColumnAndRowInsertion(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.rows, f.cols = 0, 0
 	f.tt.Frame()
@@ -512,6 +527,7 @@ func TestNativeGridWidgetFirstColumnAndRowInsertion(t *testing.T) {
 }
 
 func TestNativeGridWidgetHeaderOnlyScrollAndMenu(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.rows = 0
 	f.node.Events = []string{"grid.insertColumn", "grid.renameColumn"}
@@ -534,6 +550,7 @@ func TestNativeGridWidgetHeaderOnlyScrollAndMenu(t *testing.T) {
 }
 
 func TestNativeGridWidgetNarrowEditorAndLongMultilineValue(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.tt.SetSize(280, 280)
 	f.tt.SetDark(true)
@@ -564,6 +581,7 @@ func TestNativeGridWidgetNarrowEditorAndLongMultilineValue(t *testing.T) {
 }
 
 func TestNativeGridWidgetBlankCellStaysText(t *testing.T) {
+	t.Parallel()
 	f := widgetGridPane(640, 360, true)
 	f.tt.Key(0, ui.KeyRight)
 	f.tt.Type("=not-a-formula")
@@ -596,6 +614,7 @@ func BenchmarkNativeGridWidgetSparse(b *testing.B) {
 }
 
 func TestNativeGridWidgetBurstBeforeRawEditorTakesFocus(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	// Consecutive key events may be delivered before MyGo builds the
 	// replacement text editor and moves the keyboard focus to it.
@@ -612,6 +631,7 @@ func TestNativeGridWidgetBurstBeforeRawEditorTakesFocus(t *testing.T) {
 }
 
 func TestNativeGridWidgetFocusAfterSave(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.tt.Type("fresh")
 	f.tt.Frame()
@@ -633,6 +653,7 @@ func TestNativeGridWidgetFocusAfterSave(t *testing.T) {
 	}
 }
 func TestNativeGridWidgetSaveDoesNotStealFilterFocus(t *testing.T) {
+	t.Parallel()
 	f := newWidgetGridFixture()
 	f.tt.Type("fresh")
 	f.tt.Frame()
@@ -648,6 +669,7 @@ func TestNativeGridWidgetSaveDoesNotStealFilterFocus(t *testing.T) {
 }
 
 func TestNativeGridWidgetInCompoundSurface(t *testing.T) {
+	t.Parallel()
 	h := newPageHarness(t, func(_ context.Context, q gp.RangeRequest) (gp.RangeResult, error) { return fixturePage(q, 100, 6), nil })
 	grid := gp.Node{ID: "data", Type: "grid", Props: gp.NodeProps{Editable: true}, Events: []string{"grid.edit"}}
 	form := gp.Node{ID: "form", Type: "column", Children: []gp.Node{
@@ -690,6 +712,7 @@ func TestNativeGridWidgetInCompoundSurface(t *testing.T) {
 }
 
 func TestNativeGridWidgetSparseRowColors(t *testing.T) {
+	t.Parallel()
 	for _, dark := range []bool{false, true} {
 		f := widgetGridPane(640, 360, true)
 		f.tt.SetDark(dark)
@@ -718,6 +741,7 @@ func TestNativeGridWidgetSparseRowColors(t *testing.T) {
 }
 
 func TestNativeGridWidgetTranslucentCardPreservesLayers(t *testing.T) {
+	t.Parallel()
 	var w nativeGridWidget
 	p := theme.Resolve(theme.Light, false)
 	p.CardBg = p.CardBg.Alpha(.5)

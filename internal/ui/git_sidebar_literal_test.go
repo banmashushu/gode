@@ -12,6 +12,7 @@ import (
 // Discarding "a[1].go" from the Git sidebar must never touch "a1.go", which the
 // name matches as a glob pathspec, and its undo must restore only a[1].go.
 func TestSidebarDiscardGlobLikeNameKeepsSibling(t *testing.T) {
+	t.Parallel()
 	r := newDiffSafetyRepo(t,
 		map[string]string{"a1.go": "v1\n", "a[1].go": "v1\n"},
 		map[string]string{"a1.go": "precious edit\n", "a[1].go": "discard me\n"})

@@ -90,6 +90,7 @@ func (f *fakeWave2BDepsProvider) ExternalLibraries(_ context.Context, _ deps.Mod
 }
 
 func TestQAWave2BManifestSyncRefreshesDepsSidebar(t *testing.T) {
+	t.Parallel()
 	app, ws := newEditorM1TestApp(t, map[string]string{
 		"go.mod":                "module example.com/demo-go\n\ngo 1.24\n",
 		"main.go":               "package main\n\nfunc main() {}\n",
@@ -163,6 +164,7 @@ func TestQAWave2BManifestSyncRefreshesDepsSidebar(t *testing.T) {
 }
 
 func TestQAWave2BPostfixLiveMultiCharAndExactSuffixUndo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	p := theme.Resolve(theme.Dark, true)
 
@@ -642,6 +644,7 @@ func tokenKindAtSubstring(t *testing.T, line string, toks []editor.Token, substr
 }
 
 func TestQAWave2BGoASTAndStatefulLexerSecondaryViews(t *testing.T) {
+	t.Parallel()
 	t.Run("tokenColorForKind_matches_BuildEditorTheme_TokenProperty", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
@@ -935,6 +938,7 @@ func TestQAWave2BGoASTAndStatefulLexerSecondaryViews(t *testing.T) {
 }
 
 func TestQAWave2BStickyScrollNoDuplicateVisibleHeader(t *testing.T) {
+	t.Parallel()
 	p := theme.Resolve(theme.Dark, true)
 
 	var b strings.Builder

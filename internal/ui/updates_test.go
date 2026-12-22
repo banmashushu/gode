@@ -19,6 +19,7 @@ import (
 )
 
 func TestAboutSettingsAndUpdateBanner(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -250,6 +251,7 @@ func TestRelaunchAfterUpdateRollbackOnError(t *testing.T) {
 }
 
 func TestDetachAllTerminalsClearsState(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	eng, err := engine.New(ws, "gui")
 	if err != nil {
@@ -277,6 +279,7 @@ func TestDetachAllTerminalsClearsState(t *testing.T) {
 }
 
 func TestFilterBilingualReleaseMarkdownAndChangelog(t *testing.T) {
+	t.Parallel()
 	bilingual := strings.Join([]string{
 		"### 中文",
 		"",
@@ -455,6 +458,7 @@ func TestAboutPageRendersBilingualMarkdownAndSwitchesLanguage(t *testing.T) {
 }
 
 func TestAboutShowsRateLimitRecovery(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	app, _ := newMediaTestApp(t, map[string][]byte{"main.go": []byte("package main\n")})
 	app.cfg.Locale = "zh-Hans"

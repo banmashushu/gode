@@ -30,6 +30,7 @@ func writeWorkspace(t *testing.T, files map[string]string) string {
 // sync, Run must add -mod=readonly even when the configuration has its own BuildFlags
 // (the same rule DebugLaunch uses), but never override an explicit -mod= flag.
 func TestRunTaskAddsModReadonlyAlongsideBuildFlags(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":             "module example.com/vendored\n\ngo 1.22\n\nrequire golang.org/x/text v0.3.0\n",
 		"main.go":            "package main\n\nfunc main() {}\n",

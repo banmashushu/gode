@@ -158,6 +158,8 @@ type pluginConfigSnapshot struct {
 
 type pluginUIState struct {
 	developer              *pluginDeveloper
+	devWatchInterval       time.Duration // optional per-App override for deterministic dev watcher tests
+	devSettleDelay         time.Duration // optional per-App override for deterministic dev reload tests
 	pickForTest            plugins.FilePicker
 	panels                 map[string]*surfacePanel
 	sidePanel, bottomPanel string

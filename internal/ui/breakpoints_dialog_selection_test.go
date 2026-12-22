@@ -14,6 +14,7 @@ import (
 // breakpoint while the dialog is open, the selection (and the condition being typed)
 // must stay on the same breakpoint instead of sliding to whatever now sits at its index.
 func TestBreakpointsDialogSelectionFollowsBreakpoint(t *testing.T) {
+	t.Parallel()
 	ws := writeWorkspace(t, map[string]string{
 		"go.mod":  "module example.com/bpdialog\n\ngo 1.22\n",
 		"main.go": "package main\n\nfunc main() {\n\ta := 1\n\tb := a + 1\n\tc := b + 1\n\td := c + 1\n\te := d + 1\n\t_ = e\n}\n",

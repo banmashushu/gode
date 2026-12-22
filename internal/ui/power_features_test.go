@@ -21,6 +21,7 @@ import (
 )
 
 func TestPowerFeaturesEndToEnd(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel string, data []byte) {
 		t.Helper()
@@ -167,6 +168,7 @@ func TestPowerFeaturesEndToEnd(t *testing.T) {
 }
 
 func TestTier1DogfoodFeaturesEndToEnd(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	mustWrite := func(rel, body string) {
 		t.Helper()

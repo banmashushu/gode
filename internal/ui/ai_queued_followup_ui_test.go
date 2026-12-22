@@ -47,6 +47,7 @@ func (b *runningFakeAIBackend) RunTurn(ctx context.Context, _ ai.TurnRequest, em
 }
 
 func TestAIChatPendingFollowUpAddEditRecallRemoveAndStopRestore(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0o644)
@@ -217,6 +218,7 @@ func (b *liveSteeringFakeBackend) RunTurn(ctx context.Context, req ai.TurnReques
 }
 
 func TestAIChatDeliveringSteerShowsInjectingStateThenJoinsTranscript(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
 

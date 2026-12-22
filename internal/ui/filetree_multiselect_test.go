@@ -11,6 +11,7 @@ import (
 )
 
 func TestDedupeNestedRelPaths(t *testing.T) {
+	t.Parallel()
 	got := dedupeNestedRelPaths([]string{
 		"pkg/sub/c.go",
 		"pkg/a.go",
@@ -28,6 +29,7 @@ func TestDedupeNestedRelPaths(t *testing.T) {
 }
 
 func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 
@@ -222,6 +224,7 @@ func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
 }
 
 func TestFileTreeKeyboardNavEnterAndMultiBarDelete(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 

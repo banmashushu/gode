@@ -15,6 +15,7 @@ import (
 )
 
 func TestMermaidNativeStandaloneControls(t *testing.T) {
+	t.Parallel()
 	const src = "flowchart LR\n    A[读取] --> B[写入]"
 	app, dir := newMediaTestApp(t, map[string][]byte{"demo.mmd": []byte(src)})
 	t.Cleanup(app.closePlugins)
@@ -44,6 +45,7 @@ func TestMermaidNativeStandaloneControls(t *testing.T) {
 }
 
 func TestMermaidNativeSourceNavigation(t *testing.T) {
+	t.Parallel()
 	const chart = "flowchart LR\n    A[开始] --> B[结束]\n"
 	for _, tc := range []struct {
 		file, src, label string
@@ -103,6 +105,7 @@ func TestMermaidNativeSourceNavigation(t *testing.T) {
 }
 
 func TestMermaidEditUndoRestoresNativeAndManualOverridesExpire(t *testing.T) {
+	t.Parallel()
 	const src = "pie showData\n\"完成\":3\n\"待办\":1"
 	app, dir := newMediaTestApp(t, map[string][]byte{"status.mmd": []byte(src)})
 	t.Cleanup(app.closePlugins)
@@ -139,6 +142,7 @@ func TestMermaidEditUndoRestoresNativeAndManualOverridesExpire(t *testing.T) {
 }
 
 func TestMermaidNativeCacheAndUnsupportedInput(t *testing.T) {
+	t.Parallel()
 	var cache diagramCache
 	var req diagramRequest
 	k := diagramKey{source: "sequenceDiagram\nA->>+B: 读取\nB-->>-A: 返回", width: 450}
@@ -176,6 +180,7 @@ func TestMermaidNativeCacheAndUnsupportedInput(t *testing.T) {
 }
 
 func TestMermaidNativeImmutableGeometryAcrossThemes(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	pal := theme.Resolve(theme.Dark, true)
 	const src = "```mermaid\nmindmap\n  root((计划))\n    测试\n    验收\n```"
@@ -193,6 +198,7 @@ func TestMermaidNativeImmutableGeometryAcrossThemes(t *testing.T) {
 }
 
 func TestMermaidNativeReadOnlyFallback(t *testing.T) {
+	t.Parallel()
 	app := &App{}
 	pt := &pluginDocTab{Key: "test", View: &godeplugin.DocumentView{
 		MarkdownBody: "# Preview\n\n```mermaid\ngitGraph\n    commit\n```\n",
@@ -214,6 +220,7 @@ func TestMermaidNativeReadOnlyFallback(t *testing.T) {
 }
 
 func TestMermaidNativeOffscreenAndOversize(t *testing.T) {
+	t.Parallel()
 	app := &App{}
 	pal := theme.Resolve(theme.Dark, true)
 	source := "flowchart LR\nA --> B"
@@ -246,6 +253,7 @@ func TestMermaidNativeOffscreenAndOversize(t *testing.T) {
 }
 
 func TestMermaidNativeModeScopedToDocument(t *testing.T) {
+	t.Parallel()
 	a := &App{}
 	pal := theme.Resolve(theme.Dark, true)
 	source := "```mermaid\nflowchart LR\nA --> B\n```\n"
@@ -269,6 +277,7 @@ func TestMermaidNativeModeScopedToDocument(t *testing.T) {
 }
 
 func TestMermaidNativeReadOnlyClickStaysInPlugin(t *testing.T) {
+	t.Parallel()
 	app, dir := newMediaTestApp(t, map[string][]byte{"other.md": []byte("do not move\n")})
 	t.Cleanup(app.closePlugins)
 	path := filepath.Join(dir, "other.md")
@@ -299,6 +308,7 @@ func TestMermaidNativeReadOnlyClickStaysInPlugin(t *testing.T) {
 }
 
 func TestMermaidNativeCacheEviction(t *testing.T) {
+	t.Parallel()
 	var cache diagramCache
 	for i := range 20 {
 		k := diagramKey{source: strings.Repeat("a", i+1), width: 500}
@@ -316,6 +326,7 @@ func TestMermaidNativeCacheEviction(t *testing.T) {
 }
 
 func TestMermaidCacheIncludesModelStorage(t *testing.T) {
+	t.Parallel()
 	var src strings.Builder
 	src.WriteString("pie")
 	for i := range 128 {

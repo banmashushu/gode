@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -15,10 +16,27 @@ import (
 
 const platformKeysSource = "package x\n\nfunc A() {\n\tprintln(1)\n}\n\nfunc B() {\n\tprintln(2)\n}\n\nfunc C() {}\n"
 
+var warmEditorDefaultBindingsOnce sync.Once
+
+// ensureHostEditorDefaultBindings warms mygo/ui/editor's process-wide lazy
+// defaultBindingList under the real host ui.Cmd before any test temporarily
+// overrides ui.Cmd via simulateCmdKey, preventing test-order poisoning.
+func ensureHostEditorDefaultBindings() {
+	warmEditorDefaultBindingsOnce.Do(func() {
+		st := &editor.State{Buffer: editor.NewBuffer("x")}
+		tt := ui.NewTester(func(c *ui.Context) {
+			editor.View(c.Key("warm-default-bindings"), st).Fill().AutoFocus()
+		}, 120, 40)
+		tt.Frame()
+		tt.Key(0, ui.KeyEscape)
+	})
+}
+
 // simulateCmdKey makes MyGo map ⌘ to cmd for the rest of the test: ui.Super as
 // on macOS, ui.Ctrl as on Linux and Windows.
 func simulateCmdKey(t *testing.T, cmd ui.Modifiers) {
 	t.Helper()
+	ensureHostEditorDefaultBindings()
 	orig := ui.Cmd
 	ui.Cmd = cmd
 	t.Cleanup(func() { ui.Cmd = orig })

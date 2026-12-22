@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
 
@@ -279,15 +278,13 @@ func wincFloatingCard(c *ui.Context, p theme.Palette, open *bool, width float32,
 	ui.DialogBase(c, open, func(backdrop, panel ui.Element) {
 		backdrop.Background(ui.Transparent)
 		shadowAlpha := float32(0.42)
-		tintAlpha := float32(0.90)
 		if !p.Dark {
 			shadowAlpha = 0.14
-			tintAlpha = 0.92
 		}
 		panel.Padding(0).Radius(theme.RadiusBar).
-			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.32}).
+			Background(p.PopupBg).
 			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
-			Shadow(0, 10, 30, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+			Shadow(0, 10, 26, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
 			Transition(theme.PopupTransition())
 		if width > 0 {
 			panel.Width(width)
@@ -435,10 +432,8 @@ func wincAnchoredFloatingCard(
 	x, y, cardW, maxH := computeAnchoredCardLayout(anchor, prefW, estHeight, winW, winH, topInset, bottomInset)
 
 	shadowAlpha := float32(0.42)
-	tintAlpha := float32(0.90)
 	if !p.Dark {
 		shadowAlpha = 0.14
-		tintAlpha = 0.92
 	}
 
 	ui.Overlay(c, func() {
@@ -453,9 +448,9 @@ func wincAnchoredFloatingCard(
 		}
 		ui.Column(c.Key(key+"-panel")).Absolute().Left(x).Top(y).Width(cardW).MaxWidth(cardW).MaxHeight(maxH).
 			Padding(0).Radius(theme.RadiusBar).
-			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.32}).
+			Background(p.PopupBg).
 			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
-			Shadow(0, 10, 30, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+			Shadow(0, 10, 26, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
 			Transition(theme.PopupTransition()).
 			Children(func() { body(cardW) })
 	})

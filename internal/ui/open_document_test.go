@@ -23,6 +23,7 @@ func documentTestWindow(t *testing.T, root string) *App {
 }
 
 func TestDocumentWindowMatchesMountedRootsAndFocus(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	root := filepath.Join(parent, "project")
 	nested := filepath.Join(root, "nested module")
@@ -70,6 +71,7 @@ func TestDocumentWindowMatchesMountedRootsAndFocus(t *testing.T) {
 }
 
 func TestDocumentWindowUsesMountedSpellingForFileAliases(t *testing.T) {
+	t.Parallel()
 	realDir := t.TempDir()
 	aliasDir := filepath.Join(t.TempDir(), "linked project")
 	if err := os.Symlink(realDir, aliasDir); err != nil {
@@ -147,6 +149,7 @@ func TestOpenFileInExistingWindowKeepsEditedTab(t *testing.T) {
 }
 
 func TestDocumentWindowPreservesInProjectFileSymlink(t *testing.T) {
+	t.Parallel()
 	project := t.TempDir()
 	external := filepath.Join(t.TempDir(), "source.md")
 	if err := os.WriteFile(external, []byte("external"), 0600); err != nil {
@@ -164,6 +167,7 @@ func TestDocumentWindowPreservesInProjectFileSymlink(t *testing.T) {
 }
 
 func TestDocumentWindowRecognizesCaseAliasesOnInsensitiveVolumes(t *testing.T) {
+	t.Parallel()
 	parent := t.TempDir()
 	project := filepath.Join(parent, "MixedCase")
 	if err := os.Mkdir(project, 0700); err != nil {
@@ -241,6 +245,7 @@ func (w *documentFocusRecorder) Restore() {
 func (w *documentFocusRecorder) Focus() { w.actions = append(w.actions, "focus") }
 
 func TestRestoreAndFocusOnlyRestoresMinimizedWindow(t *testing.T) {
+	t.Parallel()
 	w := &documentFocusRecorder{minimized: true}
 	restoreAndFocus(w)
 	if !slices.Equal(w.actions, []string{"restore", "focus"}) {

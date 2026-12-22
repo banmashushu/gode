@@ -14,6 +14,7 @@ import (
 )
 
 func TestBuildTerminalLaunchCommandDirectArgv(t *testing.T) {
+	t.Parallel()
 	origArgv := []string{"/opt/homebrew/bin/claude", "mcp", "auth", "my server; $(id) `uname` 'quoted'"}
 	opts := terminalLaunch{
 		shellPath: "/bin/zsh",
@@ -37,6 +38,7 @@ func TestBuildTerminalLaunchCommandDirectArgv(t *testing.T) {
 }
 
 func TestBuildTerminalLaunchCommandScriptAndInteractive(t *testing.T) {
+	t.Parallel()
 	resolved, cmd := buildTerminalLaunchCommand(terminalLaunch{
 		shellPath: "bash",
 		script:    "echo hello && pwd",
@@ -62,6 +64,7 @@ func TestBuildTerminalLaunchCommandScriptAndInteractive(t *testing.T) {
 }
 
 func TestBuildTerminalLaunchEnvSkipAutoVenv(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	var actPath string
 	if runtime.GOOS == "windows" {
@@ -132,6 +135,7 @@ func TestBuildTerminalLaunchEnvSkipAutoVenv(t *testing.T) {
 }
 
 func TestTermSessionFireExitOnceConcurrentRace(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	var gotCode atomic.Int32
 	gotCode.Store(999)
@@ -175,6 +179,7 @@ func TestTermSessionFireExitOnceConcurrentRace(t *testing.T) {
 }
 
 func TestCloseTerminalSessionFiresExitOnceForRunningOpOnly(t *testing.T) {
+	t.Parallel()
 	t.Run("manual close while running fires -1 once", func(t *testing.T) {
 		var codes []int
 		sess := &termSession{
@@ -256,6 +261,7 @@ func TestCloseTerminalSessionFiresExitOnceForRunningOpOnly(t *testing.T) {
 }
 
 func TestCancelAndHasRunningMCPAuthTerminal(t *testing.T) {
+	t.Parallel()
 	var exitedCalls, running10Calls, running11Calls int
 
 	regular := &termSession{id: 1, name: "zsh", opID: 0}
@@ -346,6 +352,7 @@ func TestCancelAndHasRunningMCPAuthTerminal(t *testing.T) {
 }
 
 func TestSpawnMCPAuthTerminalValidationAndImmediateFailure(t *testing.T) {
+	t.Parallel()
 	t.Run("rejects empty argv without opening panel", func(t *testing.T) {
 		app := &App{showBottom: false, bottomTab: bottomProblems}
 		if got := app.spawnMCPAuthTerminal("OAuth", "", nil, nil, 7, nil); got != nil {

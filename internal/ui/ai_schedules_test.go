@@ -12,6 +12,7 @@ import (
 )
 
 func TestAIScheduleSidebarCreatePauseAndHistory(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +64,7 @@ func TestAIScheduleSidebarCreatePauseAndHistory(t *testing.T) {
 }
 
 func TestAIScheduleRunIndicatorAndTranscript(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)
@@ -102,6 +104,7 @@ func TestAIScheduleRunIndicatorAndTranscript(t *testing.T) {
 }
 
 func TestAIScheduleImportedSourceSummaryAndExplicitAdoption(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +136,7 @@ func TestAIScheduleImportedSourceSummaryAndExplicitAdoption(t *testing.T) {
 }
 
 func TestAIScheduleImportPreviewShowsSourceAndActiveRuns(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)
@@ -162,6 +166,7 @@ func TestAIScheduleImportPreviewShowsSourceAndActiveRuns(t *testing.T) {
 }
 
 func TestAIScheduleSourceRuleInNarrowSidebar(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)
@@ -213,6 +218,7 @@ func TestAIScheduleSourceRuleInNarrowSidebar(t *testing.T) {
 }
 
 func TestAIScheduleRejectedForegroundSendKeepsDraft(t *testing.T) {
+	t.Parallel()
 	eng, err := engine.New(t.TempDir(), "test")
 	if err != nil {
 		t.Fatal(err)

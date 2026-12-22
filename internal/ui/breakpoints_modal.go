@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -504,7 +505,10 @@ type bpPreviewCacheEntry struct {
 	startLine1 int
 }
 
-var bpPreviewCache bpPreviewCacheEntry
+var (
+	bpPreviewCacheMu sync.Mutex
+	bpPreviewCache   bpPreviewCacheEntry
+)
 
 func (a *App) breakpointPreviewLines(bp engine.Breakpoint, ctxRadius int) (lines []string, startLine1 int) {
 	var fullLines []string
@@ -521,9 +525,14 @@ func (a *App) breakpointPreviewLines(bp engine.Breakpoint, ctxRadius int) (lines
 	if st, sErr := os.Stat(bp.Path); sErr == nil {
 		mtime = st.ModTime().UnixNano()
 	}
+	bpPreviewCacheMu.Lock()
 	if bpPreviewCache.path == bp.Path && bpPreviewCache.line == bp.Line && bpPreviewCache.radius == ctxRadius && bpPreviewCache.modTime == mtime && len(bpPreviewCache.lines) > 0 {
-		return bpPreviewCache.lines, bpPreviewCache.startLine1
+		cachedLines := slices.Clone(bpPreviewCache.lines)
+		cachedStart := bpPreviewCache.startLine1
+		bpPreviewCacheMu.Unlock()
+		return cachedLines, cachedStart
 	}
+	bpPreviewCacheMu.Unlock()
 	data, err := os.ReadFile(bp.Path)
 	if err != nil {
 		return []string{"(无法读取源文件)"}, bp.Line
@@ -535,13 +544,15 @@ func (a *App) breakpointPreviewLines(bp engine.Breakpoint, ctxRadius int) (lines
 	if start0 <= end0 {
 		out = all[start0 : end0+1]
 	}
+	bpPreviewCacheMu.Lock()
 	bpPreviewCache = bpPreviewCacheEntry{
 		path:       bp.Path,
 		line:       bp.Line,
 		radius:     ctxRadius,
 		modTime:    mtime,
-		lines:      out,
+		lines:      slices.Clone(out),
 		startLine1: start0 + 1,
 	}
+	bpPreviewCacheMu.Unlock()
 	return out, start0 + 1
 }

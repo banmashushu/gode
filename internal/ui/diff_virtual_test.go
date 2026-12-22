@@ -13,6 +13,7 @@ import (
 )
 
 func TestVisibleRowRange(t *testing.T) {
+	t.Parallel()
 	// Fully below viewport.
 	if s, e := visibleRowRange(2000, 20, 100, 0, 1000); s != 0 || e != 0 {
 		t.Fatalf("below viewport: got [%d,%d), want [0,0)", s, e)
@@ -34,6 +35,7 @@ func TestVisibleRowRange(t *testing.T) {
 }
 
 func TestLookupBlameLine(t *testing.T) {
+	t.Parallel()
 	dense := []git.BlameLine{
 		{Line: 1, Author: "alice"},
 		{Line: 2, Author: "bob"},
@@ -56,6 +58,7 @@ func TestLookupBlameLine(t *testing.T) {
 }
 
 func TestMultiFileDiffVirtualizationRender(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	eng, err := engine.New(ws, "gui")
 	if err != nil {
@@ -144,6 +147,7 @@ func TestMultiFileDiffVirtualizationRender(t *testing.T) {
 }
 
 func TestSingleHugeHunkLineVirtualization(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	eng, err := engine.New(ws, "gui")
 	if err != nil {

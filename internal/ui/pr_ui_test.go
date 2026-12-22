@@ -402,6 +402,7 @@ func setupPRTestRepo(t *testing.T) (*App, *mockPRProvider, string) {
 }
 
 func TestPRSidebarSwitchInboxSpotlightAndTabFlow(t *testing.T) {
+	t.Parallel()
 	app, prov, _ := setupPRTestRepo(t)
 	app.showSidebar = true
 	app.sidebarTab = 2
@@ -517,6 +518,7 @@ func TestPRSidebarSwitchInboxSpotlightAndTabFlow(t *testing.T) {
 }
 
 func TestPRGitLinkagesStatusBarPushBranchPickerGitLogAndSuggestion(t *testing.T) {
+	t.Parallel()
 	app, prov, ws := setupPRTestRepo(t)
 	tt := ui.NewTester(app.view, 1440, 900)
 	tt.Frame()
@@ -633,6 +635,7 @@ func (m *memPRSecretBackend) Delete(service, account string) error {
 }
 
 func TestSettingsGitPRHostAuthCard(t *testing.T) {
+	t.Parallel()
 	restore := secrets.SetBackendForTest(&memPRSecretBackend{})
 	defer restore()
 
@@ -663,6 +666,7 @@ func (b *prChatMockBackend) RunTurn(_ context.Context, _ ai.TurnRequest, emit fu
 }
 
 func TestPRAIReviewOpensReadOnlyChatAndSyncsHotspotsWithoutPosting(t *testing.T) {
+	t.Parallel()
 	app, prov, _ := setupPRTestRepo(t)
 	app.initAI()
 	mockB := &prChatMockBackend{
@@ -738,6 +742,7 @@ func TestPRAIReviewOpensReadOnlyChatAndSyncsHotspotsWithoutPosting(t *testing.T)
 }
 
 func TestPRMCPPermissionModalAlwaysConfirmsAndRendersPreview(t *testing.T) {
+	t.Parallel()
 	app, _, _ := setupPRTestRepo(t)
 	app.eng.SetGUIAttached(true)
 	app.eng.SetMCPPolicy("Auto", true)
@@ -780,6 +785,7 @@ func TestPRMCPPermissionModalAlwaysConfirmsAndRendersPreview(t *testing.T) {
 }
 
 func TestPRWideFullscreenLayoutLabelEditingAndMarkdownComments(t *testing.T) {
+	t.Parallel()
 	app, prov, _ := setupPRTestRepo(t)
 	// Inject a long underscore branch name and a bot review comment with HTML metadata + Markdown.
 	det := prov.details[412]

@@ -15,6 +15,7 @@ import (
 )
 
 func TestBuildSheetUIKeepsSheetRowsSparse(t *testing.T) {
+	t.Parallel()
 	sh := &docfmt.SpreadsheetSheet{
 		Headers: []string{"a", "b", "c"},
 		Rows:    [][]string{{"1"}, {"x", "y", "z"}},
@@ -32,6 +33,7 @@ func TestBuildSheetUIKeepsSheetRowsSparse(t *testing.T) {
 }
 
 func TestXLSXPreviewShowsNoticeWhenWorkbookBudgetTruncates(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 
@@ -69,6 +71,7 @@ func (f *fakePDFPages) RenderPage(int, float64) (*image.RGBA, error) {
 func (f *fakePDFPages) Close() {}
 
 func TestPDFPageFailureIsCachedUntilFileChanges(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "bad.pdf")
 	if err := os.WriteFile(p, []byte("%PDF-1.4 broken"), 0o644); err != nil {
 		t.Fatal(err)
@@ -101,6 +104,7 @@ func TestPDFPageFailureIsCachedUntilFileChanges(t *testing.T) {
 }
 
 func TestDOCXPreviewNeverUsesImageLoadingMarkdownOptions(t *testing.T) {
+	t.Parallel()
 	docx := makeZipBytes(t, map[string]string{
 		"word/document.xml": `<document><body>
 <p><r><t>![x](//attacker.example/share/x.png)</t></r></p>

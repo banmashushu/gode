@@ -15,6 +15,7 @@ import (
 )
 
 func TestDebugPanelAllStatesRenderCleanly(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	write := func(rel, content string) {
 		t.Helper()
@@ -98,6 +99,7 @@ func TestDebugPanelAllStatesRenderCleanly(t *testing.T) {
 }
 
 func TestDebugSubTabsAutoSwitchANSIVirtualizationAndStackLinks(t *testing.T) {
+	t.Parallel()
 	ws := t.TempDir()
 	svcPath := filepath.Join(ws, "app", "service", "svc.go")
 	if err := os.MkdirAll(filepath.Dir(svcPath), 0o755); err != nil {

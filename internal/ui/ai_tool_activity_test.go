@@ -37,6 +37,7 @@ func TestChatLongActivityKeepsDisclosureInView(t *testing.T) {
 }
 
 func TestChatActivityReadFileAndPlanContext(t *testing.T) {
+	t.Parallel()
 	app, _, path := newAIChatCopyTestApp(t, []ai.Message{{ID: "a", Role: "assistant", Done: true,
 		PlanSteps: []ai.PlanStep{{Title: "检查入口", Status: "done"}},
 		Blocks: []ai.ContentBlock{
@@ -313,6 +314,7 @@ func TestChatActivityKeepsExpansionWithTool(t *testing.T) {
 }
 
 func TestChatLegacyWriteHasNeutralLabel(t *testing.T) {
+	t.Parallel()
 	tool := &ai.ToolCallBlock{ID: "call", Name: "Edit", FilePath: "old.go", Target: "old.go"}
 	got := summarizeActivity([]ai.ContentBlock{{Type: "tool", Tool: tool}}, false)
 	if strings.Contains(got.label, "已编辑") || !strings.Contains(got.label, "old.go") {

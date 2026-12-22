@@ -38,6 +38,7 @@ func sortedSelection(m map[string]bool) []string {
 // `pkg` container row, so batch delete removed the whole folder including the
 // non-matching pkg/keep.go while the confirmation only listed "pkg".
 func TestFileTreeFilterSelectAllNeverTargetsContainerDirs(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 
@@ -89,6 +90,7 @@ func TestFileTreeFilterSelectAllNeverTargetsContainerDirs(t *testing.T) {
 // TestFileTreeFilterShiftRangeSkipsContainerDirs ensures Shift-range selection in
 // filter mode never pulls in directory rows that are only shown as containers.
 func TestFileTreeFilterShiftRangeSkipsContainerDirs(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 
@@ -136,6 +138,7 @@ func TestFileTreeFilterShiftRangeSkipsContainerDirs(t *testing.T) {
 // TestFileTreeDeleteConfirmWarnsAboutUnsavedTabs makes the delete confirmation state
 // how many affected open files have unsaved edits that will be discarded.
 func TestFileTreeDeleteConfirmWarnsAboutUnsavedTabs(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { SetUILocale("zh-Hans") })
 	SetUILocale("zh-Hans")
 

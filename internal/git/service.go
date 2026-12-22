@@ -19,9 +19,74 @@ type Repo struct {
 	root string
 }
 
+// hasGitRepoOnDisk walks from dir up to the filesystem root looking for a .git
+// entry (directory or worktree/submodule gitfile) or bare repository markers
+// (HEAD + objects). When GIT_DIR or GIT_WORK_TREE is set, it returns true so
+// git CLI resolves the custom environment normally.
+func hasGitRepoOnDisk(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	if os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" {
+		return true
+	}
+	cur, err := filepath.Abs(dir)
+	if err != nil {
+		return true
+	}
+	cur = filepath.Clean(cur)
+	for {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return true
+		}
+		if fi, err := os.Stat(filepath.Join(cur, "objects")); err == nil && fi.IsDir() {
+			if _, err := os.Stat(filepath.Join(cur, "HEAD")); err == nil {
+				return true
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
 // NewRepo returns a Repo rooted at dir (resolving the git top-level if inside a subdir).
 func NewRepo(dir string) *Repo {
 	r := &Repo{root: dir}
+	if !hasGitRepoOnDisk(dir) {
+		return r
+	}
+	// Fast path: when dir itself contains a valid .git entry and no custom
+	// GIT_DIR/GIT_WORK_TREE override is active, dir is already the repository
+	// top-level. Match `git rev-parse --show-toplevel` symlink normalization
+	// without spawning a subprocess.
+	if os.Getenv("GIT_DIR") == "" && os.Getenv("GIT_WORK_TREE") == "" && strings.TrimSpace(dir) != "" {
+		dotGit := filepath.Join(dir, ".git")
+		if info, err := os.Stat(dotGit); err == nil {
+			validTop := false
+			if info.IsDir() {
+				if _, headErr := os.Stat(filepath.Join(dotGit, "HEAD")); headErr == nil {
+					validTop = true
+				}
+			} else if data, err := os.ReadFile(dotGit); err == nil {
+				line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+				if raw, ok := strings.CutPrefix(line, "gitdir:"); ok && strings.TrimSpace(raw) != "" {
+					validTop = true
+				}
+			}
+			if validTop {
+				if abs, err := filepath.Abs(dir); err == nil {
+					if realPath, err := filepath.EvalSymlinks(abs); err == nil {
+						abs = realPath
+					}
+					r.root = filepath.Clean(abs)
+					return r
+				}
+			}
+		}
+	}
 	if top, err := r.run(context.Background(), "rev-parse", "--show-toplevel"); err == nil {
 		top = strings.TrimSpace(top)
 		if top != "" {
@@ -36,6 +101,9 @@ func (r *Repo) Root() string { return r.root }
 
 // IsRepo reports whether root is inside a valid Git work tree.
 func (r *Repo) IsRepo(ctx context.Context) bool {
+	if !hasGitRepoOnDisk(r.root) {
+		return false
+	}
 	out, err := r.run(ctx, "rev-parse", "--is-inside-work-tree")
 	return err == nil && strings.TrimSpace(out) == "true"
 }
@@ -349,6 +417,27 @@ func (r *Repo) execGit(ctx context.Context, stdin string, extraEnv []string, arg
 
 // gitDir resolves the repository's .git directory (handling linked worktrees accurately).
 func (r *Repo) gitDir(ctx context.Context) (string, error) {
+	if os.Getenv("GIT_DIR") == "" && strings.TrimSpace(r.root) != "" {
+		dotGit := filepath.Join(r.root, ".git")
+		if info, err := os.Stat(dotGit); err == nil {
+			if info.IsDir() {
+				if _, headErr := os.Stat(filepath.Join(dotGit, "HEAD")); headErr == nil {
+					return filepath.Clean(dotGit), nil
+				}
+			} else if data, err := os.ReadFile(dotGit); err == nil {
+				line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+				if raw, ok := strings.CutPrefix(line, "gitdir:"); ok {
+					gd := strings.TrimSpace(raw)
+					if gd != "" {
+						if !filepath.IsAbs(gd) {
+							gd = filepath.Join(r.root, gd)
+						}
+						return filepath.Clean(gd), nil
+					}
+				}
+			}
+		}
+	}
 	out, err := r.run(ctx, "rev-parse", "--git-dir")
 	if err != nil {
 		return "", err
@@ -403,6 +492,9 @@ func (r *Repo) RemoveIndexLock(ctx context.Context) error {
 // as well as any present index.lock file.
 func (r *Repo) RepoState(ctx context.Context) RepoOpState {
 	var state RepoOpState
+	if !hasGitRepoOnDisk(r.root) {
+		return state
+	}
 	gd, err := r.gitDir(ctx)
 	if err != nil {
 		return state
@@ -512,6 +604,9 @@ func shortSHA(s string) string {
 // Status collects branch, ahead/behind, staged, unstaged, conflicts, operation state, and stashes.
 func (r *Repo) Status(ctx context.Context) StatusSnapshot {
 	snap := StatusSnapshot{Ignored: make(map[string]bool)}
+	if !hasGitRepoOnDisk(r.root) {
+		return snap
+	}
 
 	var (
 		out      string
@@ -745,7 +840,146 @@ func (r *Repo) CommitAndPush(ctx context.Context, msg string, amend bool) error 
 	return nil
 }
 
+// commonGitDir resolves both the repository's git-dir and common-dir (handling
+// linked worktrees) without spawning git. Returns ok=false when custom env vars
+// or the reftable ref backend are in use so callers fall back to git CLI.
+func (r *Repo) commonGitDir(ctx context.Context) (gd, common string, ok bool) {
+	if os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_COMMON_DIR") != "" {
+		return "", "", false
+	}
+	gd, err := r.gitDir(ctx)
+	if err != nil {
+		return "", "", false
+	}
+	common = gd
+	if data, err := os.ReadFile(filepath.Join(gd, "commondir")); err == nil {
+		if rel := strings.TrimSpace(string(data)); rel != "" {
+			if filepath.IsAbs(rel) {
+				common = filepath.Clean(rel)
+			} else {
+				common = filepath.Clean(filepath.Join(gd, rel))
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(common, "reftable")); err == nil {
+		return "", "", false
+	}
+	return gd, common, true
+}
+
+// hasRefsUnder reports whether a repository has any loose or packed refs under
+// refPrefix (e.g. "refs/remotes" or "refs/tags"). Returns true whenever uncertain.
+func hasRefsUnder(commonDir, refPrefix string) bool {
+	dir := filepath.Join(commonDir, filepath.FromSlash(refPrefix))
+	entries, err := os.ReadDir(dir)
+	if err == nil {
+		if len(entries) > 0 {
+			return true
+		}
+	} else if !os.IsNotExist(err) {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(commonDir, "packed-refs"))
+	if err == nil {
+		return bytes.Contains(data, []byte(refPrefix+"/"))
+	}
+	return !os.IsNotExist(err)
+}
+
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// readHeadRefAndSHA resolves HEAD's full commit SHA and current branch name
+// directly from disk when stored as a loose or packed ref. Returns ok=false for
+// unborn branches or unexpected formats so callers fall back to git CLI.
+func readHeadRefAndSHA(gd, common string) (headSHA, curBranch string, ok bool) {
+	raw, err := os.ReadFile(filepath.Join(gd, "HEAD"))
+	if err != nil {
+		return "", "", false
+	}
+	line := strings.TrimSpace(string(raw))
+	if ref, isSym := strings.CutPrefix(line, "ref:"); isSym {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			return "", "", false
+		}
+		if b, isHead := strings.CutPrefix(ref, "refs/heads/"); isHead {
+			curBranch = b
+		}
+		if loose, err := os.ReadFile(filepath.Join(common, filepath.FromSlash(ref))); err == nil {
+			sha := strings.TrimSpace(string(loose))
+			if isHexSHA(sha) {
+				return sha, curBranch, true
+			}
+		}
+		if packed, err := os.ReadFile(filepath.Join(common, "packed-refs")); err == nil {
+			for _, pl := range strings.Split(string(packed), "\n") {
+				pl = strings.TrimSpace(pl)
+				if pl == "" || pl[0] == '#' || pl[0] == '^' {
+					continue
+				}
+				fields := strings.Fields(pl)
+				if len(fields) >= 2 && fields[1] == ref && isHexSHA(fields[0]) {
+					return fields[0], curBranch, true
+				}
+			}
+		}
+		return "", "", false
+	}
+	if isHexSHA(line) {
+		return line, "", true
+	}
+	return "", "", false
+}
+
+// hasBranchUpstreamConfig reports whether local .git/config configures an
+// upstream merge/remote section for branch. Returns true whenever uncertain.
+func hasBranchUpstreamConfig(common, branch string) bool {
+	if branch == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(common, "config"))
+	if err != nil {
+		return true
+	}
+	return bytes.Contains(data, []byte(`[branch "`+branch+`"]`))
+}
+
+// hasStashRefOnDisk reports whether a repository might have any stash entries
+// without spawning `git stash list`. Returns true whenever uncertain (e.g.
+// reftable backend or read error) so the caller falls back to git CLI.
+func (r *Repo) hasStashRefOnDisk(ctx context.Context) bool {
+	_, commonDir, ok := r.commonGitDir(ctx)
+	if !ok {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(commonDir, "refs", "stash")); err == nil {
+		return true
+	} else if !os.IsNotExist(err) {
+		return true
+	}
+	if data, err := os.ReadFile(filepath.Join(commonDir, "packed-refs")); err == nil {
+		return bytes.Contains(data, []byte("refs/stash"))
+	} else if !os.IsNotExist(err) {
+		return true
+	}
+	return false
+}
+
 func (r *Repo) StashList(ctx context.Context) []StashEntry {
+	if !hasGitRepoOnDisk(r.root) || !r.hasStashRefOnDisk(ctx) {
+		return nil
+	}
 	out, err := r.run(ctx, "stash", "list", "--format=%gd\t%cr\t%s")
 	if err != nil {
 		return nil
