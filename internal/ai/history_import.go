@@ -650,7 +650,11 @@ func loadClaudeExternalSession(ext ExternalSession) (*Session, error) {
 		applyImportedPlan := func(msg *Message, added []ContentBlock) {
 			for _, b := range added {
 				if b.Type == "tool" && b.Tool != nil && IsPlanToolName(b.Tool.Name) && b.Tool.InputJSON != "" {
-					if steps, intro, ok := ApplyPlanUpdateJSON(msg.PlanSteps, msg.PlanIntro, []byte(b.Tool.InputJSON)); ok {
+					baseSteps, baseIntro := msg.PlanSteps, msg.PlanIntro
+					if len(baseSteps) == 0 && len(sess.Messages) > 1 {
+						baseSteps, baseIntro = latestHistoryPlan(sess.Messages[:len(sess.Messages)-1])
+					}
+					if steps, intro, ok := ApplyPlanUpdateJSON(baseSteps, baseIntro, []byte(b.Tool.InputJSON)); ok {
 						msg.PlanSteps = steps
 						msg.PlanIntro = intro
 					}

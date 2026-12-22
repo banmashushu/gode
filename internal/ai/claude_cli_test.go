@@ -361,6 +361,21 @@ func TestToolClassifierAndReadOnlySummary(t *testing.T) {
 	if !strings.Contains(sum, "探索了 2 个文件/目录") || !strings.Contains(sum, "1 次 LSP 查询") || !strings.Contains(sum, "1 次搜索") {
 		t.Fatalf("unexpected SummarizeReadOnlyTools: %q", sum)
 	}
+
+	mPlan := ClassifyTool("mcp__gode__update_plan", `{"done":[3,4]}`)
+	if !mPlan.ReadOnly || mPlan.Category != "plan" {
+		t.Fatalf("unexpected plan tool classification: %+v", mPlan)
+	}
+	if got := SummarizeReadOnlyTools([]*ToolCallBlock{{Name: "mcp__gode__update_plan"}}); got != "更新任务计划" {
+		t.Fatalf("single update_plan summary = %q, want %q", got, "更新任务计划")
+	}
+	mixed := SummarizeReadOnlyTools([]*ToolCallBlock{
+		{Name: "editor_read"},
+		{Name: "mcp__gode__update_plan"},
+	})
+	if mixed != "探索了 1 个文件/目录 · 更新了 1 次任务进度" {
+		t.Fatalf("mixed read+plan summary = %q", mixed)
+	}
 }
 
 func TestResolveAPIKeyEnvAndKeyless(t *testing.T) {

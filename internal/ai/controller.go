@@ -942,6 +942,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	session.UpdatedAt = now
 
 	// Snapshot prior history BEFORE appending this turn (for API backends or CLI handoff).
+	session.attachLegacyPlan()
 	historyCopy := cloneMessages(session.Messages)
 
 	turnID := fmt.Sprintf("turn-%d", now.UnixNano())
@@ -973,7 +974,6 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 		Role:      "assistant",
 		CreatedAt: now,
 	}
-	session.attachLegacyPlan()
 	session.PlanSteps = nil
 	session.PlanIntro = ""
 	session.Messages = append(session.Messages, userMsg, asstMsg)

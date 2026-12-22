@@ -2072,6 +2072,7 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 	}()
 
 	parser := newClaudeStreamParser(emit)
+	parser.seedPlan(latestHistoryPlan(req.History))
 	parser.procID = "oneshot:" + rand.Text()
 	parser.observeModel(b.ResolveContextModel(req.Model))
 	scanner := bufio.NewScanner(stdout)
@@ -2124,14 +2125,16 @@ type claudePendingSteer struct {
 }
 
 type claudeStreamParser struct {
-	procID      string
-	permissions *claudePermissions
-	background  *claudeBackground
-	lastCost    float64
-	emit        func(Event)
-	progress    claudeProgress
-	planIntro   string
-	answer      claudeAnswer
+	procID        string
+	permissions   *claudePermissions
+	background    *claudeBackground
+	lastCost      float64
+	emit          func(Event)
+	progress      claudeProgress
+	planIntro     string
+	seedPlanSteps []PlanStep
+	seedPlanIntro string
+	answer        claudeAnswer
 
 	initialUserUUID   string
 	initialReplaySeen bool
@@ -2590,7 +2593,15 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 		FilePath:    meta.FilePath,
 	})
 	if IsPlanToolName(name) {
-		if steps, intro, ok := ApplyPlanUpdateJSON(p.currentPlanSteps(), p.planIntro, []byte(inputJSON)); ok {
+		baseSteps := p.currentPlanSteps()
+		baseIntro := p.planIntro
+		if len(baseSteps) == 0 && len(p.seedPlanSteps) > 0 {
+			baseSteps = p.seedPlanSteps
+			baseIntro = p.seedPlanIntro
+		}
+		if steps, intro, ok := ApplyPlanUpdateJSON(baseSteps, baseIntro, []byte(inputJSON)); ok {
+			p.seedPlanSteps = nil
+			p.seedPlanIntro = ""
 			p.syncTodoSteps(steps)
 			p.planIntro = intro
 			p.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps, PlanIntro: intro})

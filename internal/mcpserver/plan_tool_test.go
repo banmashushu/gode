@@ -2,6 +2,7 @@ package mcpserver_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -60,6 +61,12 @@ func TestMCPUpdatePlanTool(t *testing.T) {
 			found = true
 			if v, ok := tool.Meta["anthropic/alwaysLoad"].(bool); !ok || !v {
 				t.Fatalf("update_plan must opt in to _meta[\"anthropic/alwaysLoad\"]=true, got %#v", tool.Meta)
+			}
+			if strings.Contains(tool.Description, "Never spend a message on this tool alone") {
+				t.Fatalf("update_plan description must not forbid a closing completion call: %q", tool.Description)
+			}
+			if !strings.Contains(tool.Description, "BEFORE writing your final response") {
+				t.Fatalf("update_plan description missing closing completion instruction: %q", tool.Description)
 			}
 		case "workspace_roots", "editor_read":
 			sawDeferredOther = true

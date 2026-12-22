@@ -436,3 +436,29 @@ func TestChatScrolledActivityToggleStaysAnchored(t *testing.T) {
 		t.Fatalf("expected plan steps visible after expand")
 	}
 }
+
+func TestSummarizeActivityPlanToolNotMislabelledAsFileExploration(t *testing.T) {
+	prev := UILocale()
+	t.Cleanup(func() { SetUILocale(prev) })
+
+	blocks := []ai.ContentBlock{{
+		Type: "tool",
+		Tool: &ai.ToolCallBlock{
+			ID:          "u-fix",
+			Name:        "mcp__gode__update_plan",
+			DisplayVerb: "更新任务计划",
+			ReadOnly:    true,
+			Outcome:     "done",
+		},
+	}}
+
+	SetUILocale("zh-Hans")
+	if got := summarizeActivity(blocks, false).label; got != "更新任务计划" {
+		t.Fatalf("zh-Hans plan tool summary = %q, want %q", got, "更新任务计划")
+	}
+
+	SetUILocale("en")
+	if got := summarizeActivity(blocks, false).label; got != "Updated task checklist" {
+		t.Fatalf("en plan tool summary = %q, want %q", got, "Updated task checklist")
+	}
+}

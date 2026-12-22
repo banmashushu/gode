@@ -141,10 +141,14 @@ func (a *claudeAttempt) interruption(err error) string {
 }
 
 func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, req TurnRequest, emit func(Event)) error {
+	priorSteps, priorIntro := latestHistoryPlan(req.History)
 	if !req.canDelegate() {
-		return b.runPersistentAttempt(ctx, bin, req, newClaudeStreamParser(emit), false)
+		parser := newClaudeStreamParser(emit)
+		parser.seedPlan(priorSteps, priorIntro)
+		return b.runPersistentAttempt(ctx, bin, req, parser, false)
 	}
 	first := newClaudeAttempt(emit)
+	first.parser.seedPlan(priorSteps, priorIntro)
 	err := b.runPersistentAttempt(ctx, bin, req, first.parser, false)
 	reason := first.interruption(err)
 	if reason == "" || ctx.Err() != nil || errors.Is(err, context.Canceled) || first.stopped() {
@@ -157,6 +161,12 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 	req.CLISessionID, req.ForkCLISession = sid, false
 	emit(Event{Kind: EventAgentRecovery, Text: reason})
 	second := newClaudeAttempt(emit)
+	if curSteps := first.parser.currentPlanSteps(); len(curSteps) > 0 {
+		second.parser.syncTodoSteps(curSteps)
+		second.parser.planIntro = first.parser.planIntro
+	} else {
+		second.parser.seedPlan(priorSteps, priorIntro)
+	}
 	second.parser.answer.sequence = first.parser.answer.sequence
 	second.parser.answer.byUUID = first.parser.answer.byUUID
 	second.parser.lastCost = first.parser.lastCost

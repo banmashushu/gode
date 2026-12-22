@@ -385,6 +385,11 @@ func (p *claudeStreamParser) currentPlanSteps() []PlanStep {
 	return steps
 }
 
+func (p *claudeStreamParser) seedPlan(steps []PlanStep, intro string) {
+	p.seedPlanSteps = slices.Clone(steps)
+	p.seedPlanIntro = strings.TrimSpace(intro)
+}
+
 func (p *claudeStreamParser) syncTodoSteps(steps []PlanStep) {
 	tasks := make([]claudePlanTask, 0, len(steps))
 	for i, s := range steps {
@@ -426,6 +431,7 @@ func (p *claudeStreamParser) updateClaudePlan(st claudeToolState, text string, r
 			t.Subject = t.label()
 			normalized = append(normalized, claudePlanTask{ID: t.ID, Subject: t.Subject, Status: t.Status})
 		}
+		p.seedPlanSteps, p.seedPlanIntro = nil, ""
 		if slices.Equal(tasks, normalized) {
 			return
 		}
@@ -438,6 +444,7 @@ func (p *claudeStreamParser) updateClaudePlan(st claudeToolState, text string, r
 		}
 		switch st.name {
 		case "TaskCreate":
+			p.seedPlanSteps, p.seedPlanIntro = nil, ""
 			if task.ID == "" {
 				task.ID = cmp.Or(response.TaskID, response.TaskIDSnake)
 			}
@@ -456,6 +463,23 @@ func (p *claudeStreamParser) updateClaudePlan(st claudeToolState, text string, r
 			task.ID = cmp.Or(resID, argTaskID, task.ID)
 			task.Subject = cmp.Or(argSubject, task.Subject)
 			task.Status = cmp.Or(response.statusTo(), args.Status)
+			if len(tasks) == 0 && len(p.seedPlanSteps) > 0 && task.ID != "" {
+				seeded := make([]claudePlanTask, 0, len(p.seedPlanSteps))
+				for i, s := range p.seedPlanSteps {
+					seeded = append(seeded, claudePlanTask{
+						ID:      strconv.Itoa(i + 1),
+						Subject: s.Title,
+						Status:  s.Status,
+					})
+				}
+				if slices.IndexFunc(seeded, func(t claudePlanTask) bool { return t.ID == task.ID }) >= 0 {
+					tasks = seeded
+					if p.planIntro == "" {
+						p.planIntro = p.seedPlanIntro
+					}
+					p.seedPlanSteps, p.seedPlanIntro = nil, ""
+				}
+			}
 		case "TaskGet":
 			task.ID = cmp.Or(task.ID, response.taskID(), argTaskID)
 		}

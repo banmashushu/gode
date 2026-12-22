@@ -314,3 +314,113 @@ func TestACPTurnStateIdempotentPlanAdvance(t *testing.T) {
 		t.Fatalf("ACP idempotent advance produced intro=%q steps=%+v, want %+v", last.PlanIntro, last.PlanSteps, want)
 	}
 }
+
+func TestCrossTurnPlanContinuationAndInterruptedAdvance(t *testing.T) {
+	priorIntro := "核对 POS 解绑文档并给出建议。"
+	priorSteps := []PlanStep{
+		{Title: "查代码调用链", Status: "done"},
+		{Title: "查线上日志", Status: "done"},
+		{Title: "核对 Stream 文档", Status: "interrupted"},
+		{Title: "输出结论和建议", Status: "pending"},
+	}
+
+	// 1. ApplyPlanUpdateJSON advance on an interrupted step marks it done and promotes pending.
+	next, intro, ok := ApplyPlanUpdateJSON(priorSteps, priorIntro, []byte(`{"advance": true}`))
+	if !ok || intro != priorIntro {
+		t.Fatalf("advance on interrupted ok=%v intro=%q", ok, intro)
+	}
+	wantAdv := []PlanStep{
+		{Title: "查代码调用链", Status: "done"},
+		{Title: "查线上日志", Status: "done"},
+		{Title: "核对 Stream 文档", Status: "done"},
+		{Title: "输出结论和建议", Status: "in_progress"},
+	}
+	if !slices.Equal(next, wantAdv) {
+		t.Fatalf("advance on interrupted steps = %+v, want %+v", next, wantAdv)
+	}
+
+	// 2. latestHistoryPlan extracts the most recent assistant checklist without mutating history.
+	history := []Message{
+		{Role: "user", Text: "排查 POS 解绑"},
+		{Role: "assistant", PlanIntro: priorIntro, PlanSteps: priorSteps},
+		{Role: "user", Text: "顺便问下另一个小问题"},
+		{Role: "assistant", Text: "答复"},
+	}
+	seedSteps, seedIntro := latestHistoryPlan(history)
+	if seedIntro != priorIntro || !slices.Equal(seedSteps, priorSteps) {
+		t.Fatalf("latestHistoryPlan = (%+v, %q), want (%+v, %q)", seedSteps, seedIntro, priorSteps, priorIntro)
+	}
+
+	// 3. Claude parser seeded with prior turn's checklist:
+	//    - emits nothing on turns that don't touch update_plan
+	//    - applies incremental {"done":[3,4]} cleanly when the model checks off remaining items
+	var updates []Event
+	p := newClaudeStreamParser(func(ev Event) {
+		if ev.Kind == EventPlanUpdate {
+			updates = append(updates, ev)
+		}
+	})
+	p.seedPlan(seedSteps, seedIntro)
+	p.FeedLine(`{"type":"assistant","message":{"content":[{"type":"text","text":"我现在把它勾上。"}]}}`)
+	if len(updates) != 0 {
+		t.Fatalf("seed alone must not emit EventPlanUpdate, got %+v", updates)
+	}
+	p.FeedLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u-fix","name":"mcp__gode__update_plan","input":{"done":[3,4]}}]}}`)
+	if len(updates) != 1 {
+		t.Fatalf("expected 1 cross-turn plan update, got %d: %+v", len(updates), updates)
+	}
+	wantDone := []PlanStep{
+		{Title: "查代码调用链", Status: "done"},
+		{Title: "查线上日志", Status: "done"},
+		{Title: "核对 Stream 文档", Status: "done"},
+		{Title: "输出结论和建议", Status: "done"},
+	}
+	if updates[0].PlanIntro != priorIntro || !slices.Equal(updates[0].PlanSteps, wantDone) {
+		t.Fatalf("cross-turn update = (%+v, %q), want (%+v, %q)", updates[0].PlanSteps, updates[0].PlanIntro, wantDone, priorIntro)
+	}
+
+	// 4. Native TaskCreate in a new turn starts fresh without leaking Turn 1's seeded items,
+	//    while TaskUpdate for an existing seeded task ID updates Turn 1's list cleanly.
+	var taskCreateUpdates []Event
+	pCreate := newClaudeStreamParser(func(ev Event) {
+		if ev.Kind == EventPlanUpdate {
+			taskCreateUpdates = append(taskCreateUpdates, ev)
+		}
+	})
+	pCreate.seedPlan(seedSteps, seedIntro)
+	pCreate.FeedLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tc1","name":"TaskCreate","input":{"subject":"全新任务步骤"}}]}}`)
+	pCreate.FeedLine(`{"type":"user","tool_use_result":{"task":{"id":"1","subject":"全新任务步骤","status":"pending"}},"message":{"content":[{"type":"tool_result","tool_use_id":"tc1","content":"Task #1 created"}]}}`)
+	if len(taskCreateUpdates) != 1 || len(taskCreateUpdates[0].PlanSteps) != 1 || taskCreateUpdates[0].PlanSteps[0].Title != "全新任务步骤" {
+		t.Fatalf("TaskCreate leaked prior turn seed: %+v", taskCreateUpdates)
+	}
+
+	var taskUpdUpdates []Event
+	pUpd := newClaudeStreamParser(func(ev Event) {
+		if ev.Kind == EventPlanUpdate {
+			taskUpdUpdates = append(taskUpdUpdates, ev)
+		}
+	})
+	pUpd.seedPlan(seedSteps, seedIntro)
+	pUpd.FeedLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu3","name":"TaskUpdate","input":{"taskId":"3","status":"completed"}}]}}`)
+	pUpd.FeedLine(`{"type":"user","tool_use_result":{"taskId":"3","statusChange":{"to":"completed"}},"message":{"content":[{"type":"tool_result","tool_use_id":"tu3","content":"Updated"}]}}`)
+	if len(taskUpdUpdates) != 1 || len(taskUpdUpdates[0].PlanSteps) != 4 || taskUpdUpdates[0].PlanSteps[2].Status != "done" || taskUpdUpdates[0].PlanIntro != priorIntro {
+		t.Fatalf("cross-turn TaskUpdate = %+v", taskUpdUpdates)
+	}
+
+	// 5. Prompt instructions must remind models to mark completed items done before finishing
+	//    and must not ban a final update_plan call.
+	now := time.Now()
+	for name, instr := range map[string]string{
+		"claude-agent": claudeInstructions(TurnRequest{Mode: ModeAgent, Approval: ApprovalReview, interactiveAt: now}),
+		"claude-plan":  claudeInstructions(TurnRequest{Mode: ModePlan, interactiveAt: now}),
+		"direct-agent": buildDirectSystemPrompt(TurnRequest{Mode: ModeAgent, Approval: ApprovalReview, interactiveAt: now}),
+		"direct-plan":  buildDirectSystemPrompt(TurnRequest{Mode: ModePlan, interactiveAt: now}),
+	} {
+		if strings.Contains(instr, "never as a solo round trip") {
+			t.Fatalf("%s still forbids final update_plan round trip: %s", name, instr)
+		}
+		if !strings.Contains(strings.ToLower(instr), "before writing your final response") {
+			t.Fatalf("%s missing final checklist completion reminder: %s", name, instr)
+		}
+	}
+}

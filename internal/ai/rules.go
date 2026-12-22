@@ -3,6 +3,7 @@ package ai
 import (
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -279,6 +280,14 @@ func ApplyPlanUpdateJSON(prev []PlanStep, prevIntro string, raw []byte) ([]PlanS
 				break
 			}
 		}
+		if activeIdx < 0 {
+			for i := range next {
+				if next[i].Status == "interrupted" {
+					activeIdx = i
+					break
+				}
+			}
+		}
 		if activeIdx >= 0 {
 			next[activeIdx].Status = "done"
 			changed = true
@@ -332,4 +341,18 @@ func ApplyPlanUpdateJSON(prev []PlanStep, prevIntro string, raw []byte) ([]PlanS
 		return nil, "", false
 	}
 	return next, intro, true
+}
+
+// latestHistoryPlan returns a cloned copy of the most recent assistant
+// message's checklist from prior turns, so incremental follow-up updates
+// (such as {"done": [3, 4]} or {"advance": true}) can continue the previous
+// list without emitting a stale card on unrelated turns.
+func latestHistoryPlan(history []Message) ([]PlanStep, string) {
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m.Role == "assistant" && len(m.PlanSteps) > 0 {
+			return slices.Clone(m.PlanSteps), strings.TrimSpace(m.PlanIntro)
+		}
+	}
+	return nil, ""
 }

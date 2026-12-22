@@ -775,14 +775,14 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		instructions = req.scheduleInstructions()
 	}
 	if req.canDelegate() {
-		instructions += "\nFor any multi-step task (2+ steps, including reading or comparing docs, Slack/Jira/log checks, multi-repo investigation, drafting specs/plans, or implementing and testing code), publish a concise 1-sentence intro/explanation and 2-5 concrete checklist items in the user's language via your planning tool (or mcp__gode__update_plan) before starting, and keep each step's status current as you progress. When native subagents are available, use them for independent investigations or explicit delegation requests. Wait for their results, verify them and summarize. Preserve the current sandbox and approvals."
+		instructions += "\nFor any multi-step task (2+ steps, including reading or comparing docs, Slack/Jira/log checks, multi-repo investigation, drafting specs/plans, or implementing and testing code), publish a concise 1-sentence intro/explanation and 2-5 concrete checklist items in the user's language via your planning tool (or mcp__gode__update_plan) before starting, keep each step's status current as you progress, and before writing your final response mark every completed item done so finished steps never stay incomplete. When native subagents are available, use them for independent investigations or explicit delegation requests. Wait for their results, verify them and summarize. Preserve the current sandbox and approvals."
 		if req.Approval != ApprovalReadOnly {
 			instructions += " Assign each editing worker distinct files and serialize dependent edits."
 		} else {
 			instructions += " Delegate read-only analysis only."
 		}
 	} else if req.Mode == ModePlan && !req.interactiveAt.IsZero() && !req.DisableTools && req.schedulePermission == "" {
-		instructions += "\nFor any multi-step investigation or plan (2+ steps), publish a concise 1-sentence intro/explanation and 2-5 concrete checklist items in the user's language via your planning tool (or mcp__gode__update_plan) before starting and keep their statuses current."
+		instructions += "\nFor any multi-step investigation or plan (2+ steps), publish a concise 1-sentence intro/explanation and 2-5 concrete checklist items in the user's language via your planning tool (or mcp__gode__update_plan) before starting, keep their statuses current, and before writing your final response mark every completed item done."
 	}
 	if req.Mode == ModeAgent && req.wantsPlanProposal() {
 		instructions += "\n" + planProposalInstructions()
@@ -797,6 +797,7 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 	})
 	promptBlocks = append(promptBlocks, imageBlocks...)
 
+	priorPlanSteps, priorPlanIntro := latestHistoryPlan(req.History)
 	turn = &acpTurnState{
 		ctx:                turnCtx,
 		request:            req,
@@ -810,6 +811,8 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		emit:               safeEmit,
 		broker:             b.Broker,
 		tools:              make(map[string]*acpToolTracker),
+		planSteps:          priorPlanSteps,
+		planIntro:          priorPlanIntro,
 	}
 	proc.setActiveTurn(turn)
 
