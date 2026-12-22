@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.7.31 (2026-12-22)
+
+### 中文
+
+- **Git 差异还原与左侧变更列表响应大幅提速（消除卡顿与长时间不消失）**：
+  - **消除 UI 主线程阻塞**：将单文件放弃更改、还原改动块及 `⌘Z`/`⇧⌘Z` 撤回/重做后的同步全盘扫描 `refreshFiles()` 改为异步 `requestFilesRefresh()`，并将工作区还原/保存后的刷新从重型全量 `refreshGit()` 切换为轻量 `refreshGitStatusOnly()`。
+  - **批量目录丢弃与忽略目录快判**：新增 `DiscardFilesExact`（`git ls-files -z` 批量分拣后单次 `git checkout --` / `git clean -fd --`，严格使用字面 pathspec 防止误伤兄弟文件）与 `StatusFast`（增量状态刷新省略 `--ignored=matching` 并复用已缓存忽略表），大幅削减大仓库中的 `git` 子进程数与磁盘扫描开销。
+  - **即时乐观更新与多仓库解耦**：单文件/目录/批量丢弃及 Diff 视图还原最后一个改动块后立即从左侧未暂存列表乐观移除并同步干净的已打开缓冲，同时解耦活跃仓库状态发布与 `NumStat`/其他挂载仓库刷新，不再被多根工作区中较慢的兄弟仓库阻塞。
+- **全面优化启动、Git/LSP/macOS 路径探测与单测性能**：
+  - **Git / 路径 / LSP 热路径加速**：新增非 Git 目录快判、`NewRepo`/`gitDir`/`StashList`/`BranchesWithStatus`/`annotateCommitStatus` 磁盘直读与空引用跳过（单次刷新子进程数削减约 3.5 倍）；macOS `canonicalSchedulePath` 改为 O(1) `fcntl(F_GETPATH)` 替代逐级 `os.ReadDir`；LSP `findToolFallback` 按父目录 mtime 缓存 Homebrew/版本管理器 glob 展开；清理合并弹窗、分支选择器和浮卡冗余的毛玻璃软光栅开销。
+  - **UI 测试并发化与稳定性加固**：为 379 条严格隔离的 `internal/ui` 单测开启 `t.Parallel()`，并修复 `platform_keys_test` 键表初始化顺序及异步 MCP 测试清理竞态，使 UI 测试耗时显著缩短。
+- **插件扩展文档完善**：
+  - 补充 `action/1` Surface Effect 与 `ClickAction` 三向联动的 SDK 与协议文档说明。
+
+### English
+
+- **Make Git diff discard/revert and sidebar updates instantaneous**:
+  - **Eliminate UI thread freezes**: Replaced synchronous full-workspace `refreshFiles()` walks after file discard, hunk revert, and diff `⌘Z`/`⇧⌘Z` undo/redo with asynchronous `requestFilesRefresh()`, and switched working-tree revert/save refreshes from heavy full `refreshGit()` to lightweight `refreshGitStatusOnly()`.
+  - **Batched directory discard & fast status scan**: Added `DiscardFilesExact` (batch `git ls-files -z` partitioning followed by a single literal-pathspec `git checkout --` / `git clean -fd --`) and `StatusFast` (omitting `--ignored=matching` during incremental refreshes while preserving cached ignored entries) to avoid redundant subprocesses and ignored-tree walks in large repositories.
+  - **Optimistic UI removal & multi-root decoupling**: Discarding files/directories or reverting the final hunk in Diff View now optimistically prunes `Unstaged` entries and syncs clean open buffers immediately, while decoupling active-repository status publication from `NumStat` and slower sibling workspace repositories.
+- **Accelerate runtime Git/LSP/macOS path hot paths and UI test execution**:
+  - **Git, path, and LSP fast paths**: Added on-disk fast paths for non-Git directories, `NewRepo`, `gitDir`, `StashList`, `BranchesWithStatus`, and `annotateCommitStatus` (~3.5x fewer git forks per refresh); replaced per-segment `os.ReadDir` in macOS `canonicalSchedulePath` with O(1) `fcntl(F_GETPATH)`; cached LSP `findToolFallback` glob expansions by parent directory mtime; and removed unnecessary modal/card glass backdrop blur overhead.
+  - **Safe UI test parallelism & hardening**: Enabled `t.Parallel()` across 379 strictly isolated `internal/ui` tests and fixed latent `platform_keys_test` default-binding initialization ordering and async MCP cleanup races.
+- **Plugin extension documentation**:
+  - Documented the `action/1` surface effect and `ClickAction` three-way linkage across the plugin SDK and protocol docs.
+
 ## v0.7.30 (2026-12-21)
 
 ### 中文
