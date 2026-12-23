@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3117,18 +3118,7 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 						a.editAIPreset(i)
 					}
 					if wincDangerBtn(c, p, fmt.Sprintf("ai-pr-del-%d", i), a.tr("删除", "Delete")) {
-						if strings.HasPrefix(preset.KeyRef, "keychain:") {
-							_ = ai.DeleteAPIKey(preset.KeyRef)
-						}
-						a.cfg.AI.Presets = append(a.cfg.AI.Presets[:i], a.cfg.AI.Presets[i+1:]...)
-						if a.cfg.AI.DefaultBackend == preset.ID {
-							a.cfg.AI.DefaultBackend = "claude_cli"
-						}
-						if a.ai.editingPresetIdx == i {
-							a.ai.editingPresetIdx = -1
-						}
-						a.persistSettings()
-						a.syncAIBackends()
+						a.deleteAIPreset(i)
 					}
 				})
 			}
@@ -3363,6 +3353,25 @@ func (a *App) editAIPreset(idx int) {
 	a.openAIPresetEditor(idx, a.cfg.AI.Presets[idx])
 }
 
+func (a *App) deleteAIPreset(idx int) {
+	preset := a.cfg.AI.Presets[idx]
+	if strings.HasPrefix(preset.KeyRef, "keychain:") {
+		_ = ai.DeleteAPIKey(preset.KeyRef)
+	}
+	a.cfg.AI.Presets = slices.Delete(slices.Clone(a.cfg.AI.Presets), idx, idx+1)
+	if a.cfg.AI.DefaultBackend == preset.ID {
+		a.cfg.AI.DefaultBackend = "claude_cli"
+	}
+	switch {
+	case a.ai.editingPresetIdx == idx:
+		a.ai.editingPresetIdx = -1
+	case a.ai.editingPresetIdx > idx:
+		a.ai.editingPresetIdx--
+	}
+	a.persistSettings()
+	a.syncAIBackends()
+}
+
 func (a *App) openAIPresetEditor(idx int, draft config.AIProviderPreset) {
 	a.ai.editingPresetIdx = idx
 	a.ai.presetDraft = draft
@@ -3450,7 +3459,7 @@ func (a *App) settingsAIPresetEditor(c *ui.Context, p theme.Palette) {
 		// API Key (Keychain or $ENV_VAR, never plaintext JSON!)
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "API Key").FontSize(11).TextColor(p.TextMuted).Width(72)
-			keyPH := a.tr("留空保留现有 Key；输入密钥自动存入 macOS 钥匙串，或填 $ENV_VAR", "Paste key (saved in macOS Keychain) or $ENV_VAR")
+			keyPH := a.tr("输入密钥自动存入 macOS 钥匙串，或填 $ENV_VAR；留空则不使用 Key", "Paste key (saved in macOS Keychain) or $ENV_VAR; blank for no key")
 			if strings.HasPrefix(a.ai.presetDraft.KeyRef, "keychain:") {
 				keyPH = a.tr("🔐 已保存在 macOS 钥匙串（留空保持不变，或输入新密钥覆盖）", "🔐 Stored in macOS Keychain (leave blank to keep)")
 			}
@@ -3540,7 +3549,9 @@ func (a *App) testAIPresetDraft() {
 		a.ai.presetTestErr = err.Error()
 		return
 	}
-	a.ai.presetDraft = draft
+	if !strings.HasPrefix(draft.KeyRef, "$") {
+		a.ai.presetDraft = draft // keep the reference to a key that was just stored
+	}
 	a.ai.presetTestRunning = true
 	a.ai.presetTestMsg = ""
 	a.ai.presetTestErr = ""

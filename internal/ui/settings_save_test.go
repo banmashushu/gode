@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo"
@@ -307,5 +308,58 @@ func TestClearingPresetKeyInEditor(t *testing.T) {
 	got := config.Load(cfgPath).AI.Presets
 	if len(got) != 2 || got[0].KeyRef != "" || got[1].KeyRef != "keychain:stored" {
 		t.Errorf("got %+v", got)
+	}
+}
+
+// Trying out a $VARIABLE does not give up the key in the keychain.
+func TestTestingPresetKeepsItsStoredKey(t *testing.T) {
+	t.Setenv("GODE_TEST_PRESET_KEY", "")
+	a := newSettingsTestWindow(t, filepath.Join(t.TempDir(), "settings.json"))
+	a.cfg.AI.Presets = []config.AIProviderPreset{{ID: "stored", Name: "Stored", BaseURL: "https://stored.example.invalid", KeyRef: "keychain:stored"}}
+	a.editAIPreset(0)
+	a.ai.presetKeyInput = "$GODE_TEST_PRESET_KEY"
+	a.testAIPresetDraft()
+	a.ai.presetKeyInput = ""
+	a.saveAIPresetDraft()
+	if got := a.cfg.AI.Presets[0].KeyRef; got != "keychain:stored" {
+		t.Errorf("key reference is %q", got)
+	}
+}
+
+// Saving goes to the preset that was opened, or adds the new one, even if
+// another preset was deleted in the meantime.
+func TestDeletingPresetWhileEditingAnother(t *testing.T) {
+	names := func(a *App) string {
+		var out []string
+		for _, preset := range config.Load(a.cfgPath).AI.Presets {
+			out = append(out, preset.ID+"="+preset.Name)
+		}
+		return strings.Join(out, " ")
+	}
+	for _, tc := range []struct {
+		edit, remove int
+		want         string
+	}{
+		{edit: 1, remove: 0, want: "two=Edited three=Three"},
+		{edit: 1, remove: 2, want: "one=One two=Edited"},
+		{edit: 3, remove: 0, want: "two=Two three=Three new=Edited"},
+	} {
+		a := newSettingsTestWindow(t, filepath.Join(t.TempDir(), "settings.json"))
+		a.cfg.AI.Presets = []config.AIProviderPreset{
+			{ID: "one", Name: "One", BaseURL: "https://one.example"},
+			{ID: "two", Name: "Two", BaseURL: "https://two.example"},
+			{ID: "three", Name: "Three", BaseURL: "https://three.example"},
+		}
+		if tc.edit < len(a.cfg.AI.Presets) {
+			a.editAIPreset(tc.edit)
+		} else {
+			a.openAIPresetEditor(tc.edit, config.AIProviderPreset{ID: "new", BaseURL: "https://new.example"})
+		}
+		a.ai.presetDraft.Name = "Edited"
+		a.deleteAIPreset(tc.remove)
+		a.saveAIPresetDraft()
+		if got := names(a); got != tc.want {
+			t.Errorf("edit %d, delete %d: got %q, want %q", tc.edit, tc.remove, got, tc.want)
+		}
 	}
 }
