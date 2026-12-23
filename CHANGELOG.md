@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.9.2 (2026-12-23)
+
+### 中文
+
+> v0.9.0 和 v0.9.1 因自动构建未完成，没有发布安装包。本版本包含这两个版本的全部内容；多 Agent 并行任务工作台、执行目标隔离与草稿恢复等新功能详见下方 v0.9.0 条目。
+
+- **Windows 修复**：
+  - 修复目录或文件被同名替换后仍被当作原来那个的问题，避免 AI 任务、文件操作或 Git 操作作用到替换后的内容上。
+  - 修复排队中的 Live 任务在轮到执行时，因路径大小写不同被误判为“目录已更换”而中断。
+  - 保存会话、任务和定时计划时，若文件被杀毒软件、索引服务或另一个 Gode 窗口短暂占用，会自动重试，不再直接报错。
+- **Linux 修复**：
+  - 符号链接在删除确认期间被删掉重建时，即使系统复用了同一个 inode 编号也能识别出来，不再误删新的链接。
+- **发布与测试**：
+  - 发布流程新增 Intel 机器作为第三备选：两种 Apple 芯片机器都排不到时自动切换，并在打包前确认产出的仍是 Apple 芯片应用。
+  - 修复几个在繁忙机器上偶发失败的测试；UI 测试复用 Go 编译缓存，本机全量耗时从约 12 分钟降到约 4.5 分钟。
+
+### English
+
+> v0.9.0 and v0.9.1 were tagged but never published because their automated builds did not finish. This release includes everything in both. See the v0.9.0 entry below for the new features, including the multi-agent parallel workspace, execution target isolation and draft recovery.
+
+- **Windows fixes**:
+  - Detect a directory or file that was replaced by another of the same name, so AI tasks, file operations and Git operations no longer act on the replacement.
+  - Queued Live tasks are no longer interrupted as "replaced or retargeted" when their turn comes just because the path differs in letter case.
+  - Saving sessions, tasks and schedules now retries when antivirus, an indexer or another Gode window briefly holds the file open, instead of failing straight away.
+- **Linux fixes**:
+  - Recognize a symlink that was deleted and recreated while a delete was being confirmed, even when the system reuses its inode number, so the new link is not deleted by mistake.
+- **Releases & tests**:
+  - Release builds now fall back to an Intel machine when neither Apple silicon pool has one free, and check that the packaged app is still built for Apple silicon.
+  - Fixed several tests that occasionally failed on busy machines. UI tests reuse the Go build cache, so a full local run drops from about 12 minutes to about 4.5.
+
 ## v0.9.1 (2026-12-23)
 
 ### 中文
