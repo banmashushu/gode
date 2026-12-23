@@ -678,7 +678,8 @@ func TestR23VerifiedFileMutations(t *testing.T) {
 			t.Fatalf("CaptureFileSourcePrecondition(dangling link): %v", err)
 		}
 		// Replace symlink with a brand-new symlink pointing to the SAME target -> must reject!
-		if err := os.Remove(link); err != nil {
+		// Keep the old link alive so its inode number cannot be reused.
+		if err := os.Rename(link, link+".old"); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink("missing-target", link); err != nil {

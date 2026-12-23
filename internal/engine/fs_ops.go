@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -251,6 +252,23 @@ func (e *Engine) CaptureFileDestPrecondition(path string) (FileDestPrecondition,
 	}, nil
 }
 
+// sameSourceEntry reports whether cur is still the entry captured in want.
+//
+// Linux filesystems may give a new entry the inode number of one just removed,
+// so os.SameFile alone can accept a replacement. A symlink cannot be edited in
+// place, so a different modification time also proves it was replaced. Regular
+// files are exempt because saving them is legitimate, and Windows is exempt
+// because its file IDs are not reused this way.
+func sameSourceEntry(want, cur os.FileInfo) bool {
+	if !os.SameFile(want, cur) {
+		return false
+	}
+	if runtime.GOOS == "windows" || want.Mode()&os.ModeSymlink == 0 {
+		return true
+	}
+	return want.ModTime().Equal(cur.ModTime())
+}
+
 func (e *Engine) verifyFileSourcePrecondition(abs string, src FileSourcePrecondition) (os.FileInfo, error) {
 	if !src.Root.Active || src.Root.DirInfo == nil || isEmptyEnginePath(src.Root.CanonDir) {
 		return nil, fmt.Errorf("%w: missing active source root identity", ErrFilePreconditionFailed)
@@ -291,7 +309,7 @@ func (e *Engine) verifyFileSourcePrecondition(abs string, src FileSourcePrecondi
 			return nil, fmt.Errorf("%w: source symlink target changed for %s", ErrFilePreconditionFailed, filepath.Base(abs))
 		}
 	}
-	if !os.SameFile(src.ExpectedInfo, curLstat) {
+	if !sameSourceEntry(src.ExpectedInfo, curLstat) {
 		return nil, fmt.Errorf("%w: source physical identity changed for %s", ErrFilePreconditionFailed, filepath.Base(abs))
 	}
 	return curLstat, nil
@@ -703,7 +721,7 @@ func nonOverwritingRenameVerified(srcRoot, dstRoot RootIdentity, oldAbs, newAbs 
 	if err != nil {
 		return fmt.Errorf("%w: source vanished: %w", ErrFilePreconditionFailed, err)
 	}
-	if !os.SameFile(src.ExpectedInfo, curSrcInfo) {
+	if !sameSourceEntry(src.ExpectedInfo, curSrcInfo) {
 		return fmt.Errorf("%w: source physical identity changed for %s", ErrFilePreconditionFailed, srcBase)
 	}
 	if _, dstErr := dstParentH.Lstat(dstBase); dstErr == nil {
@@ -775,7 +793,7 @@ func nonOverwritingRenameVerified(srcRoot, dstRoot RootIdentity, oldAbs, newAbs 
 	}
 	// Fallback (e.g. EXDEV across filesystems or filesystems lacking hard links):
 	// re-verify source identity and destination absence under fsMutMu before rename.
-	if curSrc2, err2 := srcParentH.Lstat(srcBase); err2 != nil || !os.SameFile(src.ExpectedInfo, curSrc2) {
+	if curSrc2, err2 := srcParentH.Lstat(srcBase); err2 != nil || !sameSourceEntry(src.ExpectedInfo, curSrc2) {
 		return fmt.Errorf("%w: source changed during rename of %s", ErrFilePreconditionFailed, srcBase)
 	}
 	if _, dstErr := dstParentH.Lstat(dstBase); dstErr == nil {
@@ -1112,7 +1130,7 @@ func (e *Engine) DeletePathVerified(ctx context.Context, path string, src FileSo
 		return err
 	}
 	entInfo, lErr := parentH.Lstat(base)
-	if lErr != nil || !os.SameFile(src.ExpectedInfo, entInfo) {
+	if lErr != nil || !sameSourceEntry(src.ExpectedInfo, entInfo) {
 		closeVerifiedHandles(rootH, parentH)
 		unlockMut()
 		if lErr != nil {
