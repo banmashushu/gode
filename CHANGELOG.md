@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.9.4 (2026-12-23)
+
+### 中文
+
+> v0.9.3 因自动构建未完成，没有发布安装包。本版本包含 v0.9.3 的全部内容。
+
+- **AI 对话卡顿修复**：
+  - 修复对话较长、工作区文件较多时，AI 对话每帧都重新扫描全部文件来识别代码链接，导致界面卡顿甚至卡死的问题。在 2 万个文件、300 处行内代码的模拟场景中，每帧的链接解析耗时从约 208 ms 降到 0.3 ms 以内。
+  - 界面不再因此卡顿后，拖选文字到对话顶部边缘时，也更不容易出现松开鼠标后仍继续上滑的情况。
+- **测试**：
+  - 改进三个在较慢或繁忙的构建机器上会误报失败的测试，减少发布被误拦的情况。
+
+### English
+
+> v0.9.3 was tagged but never published because its automated build did not complete. This release includes everything in v0.9.3.
+
+- **AI chat freeze fix**:
+  - Fix stutters and freezes in long conversations in large workspaces, where the AI chat rescanned every workspace file on each frame to recognize code links. In a simulated workspace of 20,000 files with 300 inline code spans, resolving links drops from about 208 ms a frame to under 0.3 ms.
+  - With those stalls gone, dragging a text selection to the top edge of the chat is also less likely to keep scrolling after the mouse button is released.
+- **Tests**:
+  - Improve three tests that could fail on slow or busy build machines, so they are less likely to hold up a release.
+
 ## v0.9.3 (2026-12-23)
 
 ### 中文
