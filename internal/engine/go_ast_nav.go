@@ -34,9 +34,7 @@ const (
 	astFullFuncMaxBytes    = 128 << 10
 	astHugeWindowBefore    = 32 << 10
 	astHugeWindowAfter     = 8 << 10
-	astLargeScanBudget     = 150 * time.Millisecond
 	astCandidateMaxFiles   = 200
-	astCandidateBudget     = 80 * time.Millisecond
 	astMaxRecvInferDepth   = 4
 	astMaxTypeResolveDepth = 8
 	astMaxDiskReadBytes    = 32 << 20
@@ -46,6 +44,12 @@ const (
 	astMaxTypeExprBytes    = 256
 	astMaxImportPathBytes  = 512
 	astLargeSkipMinBytes   = 512
+)
+
+// Time limits that keep a jump responsive. Only tests change them.
+var (
+	astLargeScanBudget = 150 * time.Millisecond
+	astCandidateBudget = 80 * time.Millisecond
 )
 
 // goASTNavCache holds bounded per-file Go declaration and import metadata
