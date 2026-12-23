@@ -298,6 +298,7 @@ type aiUIState struct {
 	forkNext         bool
 	input            string
 	composer         ui.Handle
+	composerStyle    markdownInput
 	attachments      []ai.ContextAttachment
 	composerDoc      *ComposerDocument
 	filePick         *attachmentPick
@@ -11445,7 +11446,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						}
 						// Shift+Enter inserts a newline inside the multi-line composer.
 						if k.Mods == ui.Shift && k.Key == ui.KeyEnter {
-							return false
+							return a.ai.composerStyle.lineBreak(k)
 						}
 						cur := k.Text()
 						// Up arrow in an empty composer recalls the latest pending follow-up
@@ -11573,6 +11574,9 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						}
 						return false
 					})
+
+				// Before the document below reads the text: a line break may change it.
+				a.ai.composerStyle.style(ta, &a.ai.input, p)
 
 				// Synchronize ComposerDocument with TextArea's observed text and selection
 				// (skipping intermediate IME preedit frames).
