@@ -4,9 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 
@@ -386,4 +388,150 @@ func TestDocCommentOtherWindowWaits(t *testing.T) {
 	close(release)
 	waitFrame(t, tt, "the reply", func() bool { return tt.HasText("答完了") && !tt.HasText("正在回复") })
 	waitFrame(t, ot, "the reply in the other window", func() bool { return ot.HasText("答完了") })
+}
+
+func TestDocCommentRetryWaitsForRunningReply(t *testing.T) {
+	app := chatTestApp(t)
+	b := agentBackend(app, "fake", "Fake")
+	release := make(chan struct{})
+	b.run = func(_ context.Context, req ai.TurnRequest, emit func(ai.Event)) error {
+		if strings.Contains(req.Prompt, "问题一") && len(req.History) == 0 {
+			return os.ErrDeadlineExceeded
+		}
+		<-release
+		answer := "回答二"
+		if strings.HasSuffix(req.Prompt, "问题一") {
+			answer = "回答一"
+		}
+		emit(ai.Event{Kind: ai.EventTextDelta, Text: answer})
+		return nil
+	}
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	comment(t, app, tt, retryPara, 5, 9, "@Fake 问题一")
+	nextRequest(t, b)
+	waitFrame(t, tt, "the failure", func() bool { return tt.HasText("重试") && !tt.HasText("正在回复") })
+	tt.Type("问题二")
+	tt.Key(ui.Cmd, ui.KeyEnter)
+	nextRequest(t, b)
+	waitFrame(t, tt, "the second question", func() bool { return tt.HasText("正在回复") })
+	if _, ok := tt.Find("重试"); ok {
+		t.Fatal("offers to retry while a reply is on its way")
+	}
+	// Another window, or a key pressed before the frame, may still ask.
+	entries := storedThreads(t, app, path)[0].Entries
+	app.retryDocCommentReply(path, storedThreads(t, app, path)[0].ID, entries[1].ID)
+	close(release)
+	waitFrame(t, tt, "the second answer", func() bool { return tt.HasText("回答二") && !tt.HasText("正在回复") })
+	chatClick(t, tt, "重试")
+	waitFrame(t, tt, "the first answer", func() bool { return tt.HasText("回答一") && !tt.HasText("正在回复") })
+	answers := map[string]int{}
+	for _, e := range storedThreads(t, app, path)[0].Entries {
+		answers[e.Text]++
+	}
+	if answers["回答一"] != 1 || answers["回答二"] != 1 {
+		t.Fatalf("entries %+v", answers)
+	}
+}
+
+func TestDocCommentUnstorableReplyDoesNotFlood(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs a folder that can't be written")
+	}
+	app := chatTestApp(t)
+	b := agentBackend(app, "fake", "Fake")
+	release := make(chan struct{})
+	b.run = func(_ context.Context, _ ai.TurnRequest, emit func(ai.Event)) error {
+		<-release
+		emit(ai.Event{Kind: ai.EventTextDelta, Text: "答完了"})
+		return nil
+	}
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	comment(t, app, tt, retryPara, 5, 9, "@Fake 为什么？")
+	dir := filepath.Join(filepath.Dir(app.cfgPath), "doc_comments")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	toasts := len(app.pendingToasts)
+	close(release)
+	waitFrame(t, tt, "the answer", func() bool { return tt.HasText("答完了") && !tt.HasText("正在回复") })
+	for range 50 {
+		tt.Frame()
+	}
+	if n := len(app.pendingToasts) - toasts; n > 1 {
+		t.Fatalf("%d toasts for one failure", n)
+	}
+	// Once it can be stored, it is.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.replyDocComment(path, app.docCommentsAt(path).file.Threads[0].ID, "谢谢"); err != nil {
+		t.Fatal(err)
+	}
+	if e := storedThreads(t, app, path)[0].Entries; len(e) != 3 || !e[1].Done || e[1].Text != "答完了" {
+		t.Fatalf("stored %+v", e)
+	}
+}
+
+// Another process can't see this one's agent, and may take its reply for
+// interrupted. The answer still counts.
+func TestDocCommentAnswerReplacesInterruption(t *testing.T) {
+	app := chatTestApp(t)
+	b := agentBackend(app, "fake", "Fake")
+	release := make(chan struct{})
+	b.run = func(_ context.Context, _ ai.TurnRequest, emit func(ai.Event)) error {
+		<-release
+		emit(ai.Event{Kind: ai.EventTextDelta, Text: "答完了"})
+		return nil
+	}
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	comment(t, app, tt, retryPara, 5, 9, "@Fake 为什么？")
+	if _, err := app.docCommentStore().Update(path, func(f *doccomment.File) {
+		e := &f.Threads[0].Entries[1]
+		e.Done, e.Error = true, replyInterrupted
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	waitFrame(t, tt, "the answer", func() bool {
+		return tt.HasText("答完了") && !tt.HasText("正在回复") && !tt.HasText("回复中断")
+	})
+	if e := storedThreads(t, app, path)[0].Entries[1]; e.Text != "答完了" || e.Error != "" {
+		t.Fatalf("stored %+v", e)
+	}
+}
+
+func TestDocCommentPromptIsBounded(t *testing.T) {
+	app := chatTestApp(t)
+	text := strings.Repeat("很长的一段文字。\n\n", 9000)
+	th := doccomment.Thread{Anchor: doccomment.NewAnchor(text, 0, len(text), "全文", false)}
+	_, att := app.docCommentPrompt(filepath.Join(app.eng.RootDir(), "a.md"), text, th, "看下", false)
+	if len(att.Content) > 48<<10 || !utf8.ValidString(att.Content) || !att.Truncated {
+		t.Fatalf("%d bytes for a document of %d, truncated %v", len(att.Content), len(text), att.Truncated)
+	}
+}
+
+func TestDocCommentChatIsNotRestored(t *testing.T) {
+	app := chatTestApp(t)
+	agentBackend(app, "fake", "Fake")
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	comment(t, app, tt, retryPara, 5, 9, "@Fake 为什么？")
+	waitFrame(t, tt, "the reply", func() bool { return tt.HasText("好的") && !tt.HasText("正在回复") })
+	session := storedThreads(t, app, path)[0].Sessions["fake"]
+	app.openDocCommentChat(session)
+	if app.ensureActiveAISession().ID != session {
+		t.Fatal("the comment's conversation did not open")
+	}
+	// It would take the next chat message after a restart, out of sight.
+	if got := app.savedChatID(); got != "" {
+		t.Fatalf("saves %s as the active chat", got)
+	}
+	app.selectAIConversation("")
+	if chat := app.ensureActiveAISession(); chat.ID == session || app.savedChatID() != chat.ID {
+		t.Fatalf("active chat %s, saved %s", chat.ID, app.savedChatID())
+	}
 }

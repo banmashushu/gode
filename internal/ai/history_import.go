@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -228,7 +229,12 @@ func ScanExternalSessions(ctx context.Context, opts ScanHistoryOptions) []Extern
 
 	importedByKey := make(map[string]string, len(opts.ExistingSessions))
 	importedClaudeBySID := make(map[string]string, len(opts.ExistingSessions))
+	comments := make(map[string]bool) // conversations that answer document comments
 	for _, s := range opts.ExistingSessions {
+		if s.Origin == OriginDocComment {
+			comments[s.CLISessionID] = s.CLISessionID != ""
+			continue
+		}
 		if s.ImportedFrom != "" && s.ExternalID != "" {
 			importedByKey[s.ImportedFrom+":"+s.ExternalID] = s.ID
 		}
@@ -245,6 +251,7 @@ func ScanExternalSessions(ctx context.Context, opts ScanHistoryOptions) []Extern
 		out = append(out, scanCodexExternalSessions(ctx, codexDir, maxFiles)...)
 	}
 
+	out = slices.DeleteFunc(out, func(s ExternalSession) bool { return comments[s.ExternalID] })
 	for i := range out {
 		s := &out[i]
 		if s.WorkspaceRoot != "" {

@@ -93,6 +93,7 @@ type SessionSummary struct {
 	CLISessionID  string      `json:"cli_session_id,omitempty"`
 	ImportedFrom  string      `json:"imported_from,omitempty"`
 	ExternalID    string      `json:"external_id,omitempty"`
+	Origin        string      `json:"origin,omitempty"`
 	TurnCount     int         `json:"turn_count"`
 	PreviewText   string      `json:"preview_text,omitempty"`
 	CreatedAt     time.Time   `json:"created_at"`
@@ -277,6 +278,7 @@ func (s *Session) Summary() SessionSummary {
 		CLISessionID:  s.CLISessionID,
 		ImportedFrom:  s.ImportedFrom,
 		ExternalID:    s.ExternalID,
+		Origin:        s.Origin,
 		TurnCount:     turns,
 		PreviewText:   preview,
 		CreatedAt:     s.CreatedAt,
@@ -338,6 +340,7 @@ func (s *Session) Fork(messageIndex int) *Session {
 	cp.attachLegacyPlan()
 	cp.ID = fmt.Sprintf("s-%d", now.UnixNano())
 	cp.Title = s.Title + " (分支)"
+	cp.Origin = "" // a chat of its own
 	cp.Pinned = false
 	cp.AcceptedDeliveryIDs = nil
 	cp.CreatedAt = now
@@ -2132,7 +2135,17 @@ func (st *SessionStore) findAliasPath(workspaceRoot, sessionID string) string {
 // When workspaceRoot is non-empty, only sessions for that workspace are returned;
 // when workspaceRoot is empty, sessions across ALL workspaces are returned.
 // Optional query performs case-insensitive substring matching on title, preview, or scope root.
+// Conversations of document comments aren't listed.
 func (st *SessionStore) List(workspaceRoot, query string) []SessionSummary {
+	return st.list(workspaceRoot, query, false)
+}
+
+// ListAll includes the conversations of document comments.
+func (st *SessionStore) ListAll(workspaceRoot string) []SessionSummary {
+	return st.list(workspaceRoot, "", true)
+}
+
+func (st *SessionStore) list(workspaceRoot, query string, comments bool) []SessionSummary {
 	var dirs []string
 	if !isEmptyFSPath(workspaceRoot) {
 		dirs = []string{filepath.Join(st.baseDir, workspaceHash(workspaceRoot))}
@@ -2164,7 +2177,7 @@ func (st *SessionStore) List(workspaceRoot, query string) []SessionSummary {
 				continue
 			}
 			var s Session
-			if json.Unmarshal(data, &s) != nil || s.IsDraft() || s.Origin == OriginDocComment {
+			if json.Unmarshal(data, &s) != nil || s.IsDraft() || s.Origin == OriginDocComment && !comments {
 				continue
 			}
 			sum := s.Summary()

@@ -154,6 +154,16 @@ func (a *App) askDocCommentAgent(path, thread string, b ai.Backend, text, replac
 		sess.Title = a.tr("评论：", "Comment: ") + ai.DeriveTitleFromPrompt(th.Anchor.Display)
 		a.ai.mgr.PutSession(sess)
 	}
+	if a.ai.mgr.IsRunning(sess.ID) {
+		// It is answered in the sidebar just now. A second prompt would be
+		// queued there and its answer lost to the comment.
+		busy := doccomment.Entry{ID: newCommentID(), Backend: b.ID(), BackendName: b.Name(), SessionID: sess.ID, CreatedAt: time.Now(), Done: true,
+			Error: a.tr("正在这条评论的对话里回答别的问题，请稍后重试。", "Busy with another question in this comment's conversation. Retry in a moment.")}
+		a.docCommentFailed(a.changeDocComment(path, thread, func(th *doccomment.Thread) {
+			th.Entries = append(slices.DeleteFunc(th.Entries, func(e doccomment.Entry) bool { return e.ID == replace }), busy)
+		}))
+		return
+	}
 	// Edits always wait for a review, whatever new chats default to.
 	a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) {
 		s.Mode, s.Approval, s.ScopeRoot = mode, ai.ApprovalReview, a.rootNameOf(path)
@@ -204,14 +214,33 @@ func (a *App) rootNameOf(path string) (name string) {
 const (
 	commentWholeDoc  = 24 << 10
 	commentAroundDoc = 8 << 10 // on each side of the text in a longer document
+	commentQuoted    = 8 << 10 // of the text itself, and of the discussion
 )
+
+// clip shortens s to about n bytes, from its start or its end.
+func clip(s string, n int, end bool) (string, bool) {
+	if len(s) <= n {
+		return s, false
+	}
+	at := n
+	if end {
+		at = len(s) - n
+	}
+	for at > 0 && !utf8.RuneStart(s[at]) {
+		at--
+	}
+	if end {
+		return "…" + s[at:], true
+	}
+	return s[:at] + "…", true
+}
 
 func (a *App) docCommentPrompt(path, src string, th doccomment.Thread, text string, readOnly bool) (string, ai.ContextAttachment) {
 	name := a.eng.VirtualRelPath(path)
 	if name == "" || readOnly {
 		name = path
 	}
-	_, start, end, match := th.Anchor.Follow(src)
+	_, start, end, match := th.Anchor.Follow(doccomment.NewEdit(a.docCommentsAt(path).text, src))
 	first, last := 0, 0
 	where := a.tr("（原文已不在文档里）", " (its text is no longer there)")
 	if match != doccomment.Lost {
@@ -232,14 +261,16 @@ func (a *App) docCommentPrompt(path, src string, th doccomment.Thread, text stri
 		name, where, rule, text)
 
 	var b strings.Builder
+	cut := false
 	section := func(title, body string) {
 		fmt.Fprintf(&b, "%s\n<<<\n%s\n>>>\n\n", title, strings.TrimRight(body, "\n"))
 	}
+	title, quote := a.tr("评论的原文", "The commented text"), src[start:end]
 	if match == doccomment.Lost {
-		section(a.tr("评论时的原文（文档里已找不到）", "The commented text, no longer in the document"), th.Anchor.Quote)
-	} else {
-		section(a.tr("评论的原文", "The commented text"), src[start:end])
+		title, quote = a.tr("评论时的原文（文档里已找不到）", "The commented text, no longer in the document"), th.Anchor.Quote
 	}
+	quote, cut = clip(quote, commentQuoted, false)
+	section(title, quote)
 	var talk strings.Builder
 	for _, e := range th.Entries {
 		who := e.BackendName
@@ -250,11 +281,13 @@ func (a *App) docCommentPrompt(path, src string, th doccomment.Thread, text stri
 			fmt.Fprintf(&talk, "%s: %s\n", who, e.Text)
 		}
 	}
-	section(a.tr("这条评论的讨论", "The discussion so far"), talk.String())
+	discussion, _ := clip(talk.String(), commentQuoted, true)
+	section(a.tr("这条评论的讨论", "The discussion so far"), discussion)
 	from, to := 0, len(src)
-	title := a.tr("文档内容，含未保存的改动", "The document, with unsaved changes")
+	title = a.tr("文档内容，含未保存的改动", "The document, with unsaved changes")
 	if len(src) > commentWholeDoc {
-		from, to = max(0, start-commentAroundDoc), min(len(src), max(start, end)+commentAroundDoc)
+		from, to = max(0, start-commentAroundDoc), min(len(src), start+commentAroundDoc, max(start, end))
+		to = min(len(src), to+commentAroundDoc)
 		for from > 0 && !utf8.RuneStart(src[from]) {
 			from--
 		}
@@ -269,7 +302,7 @@ func (a *App) docCommentPrompt(path, src string, th doccomment.Thread, text stri
 	if first > 0 {
 		label = fmt.Sprintf("%s:L%d", label, first)
 	}
-	return prompt, ai.ContextAttachment{Kind: "doc_comment", Label: label, Path: name, StartLine: first, EndLine: last, Content: b.String()}
+	return prompt, ai.ContextAttachment{Kind: "doc_comment", Label: label, Path: name, StartLine: first, EndLine: last, Content: b.String(), Truncated: cut}
 }
 
 // commentReply returns what the agent has said since the prompt message.
@@ -303,13 +336,15 @@ func (a *App) syncDocCommentReplies() {
 func (a *App) finishDocCommentReply(entry string, run *commentRun) {
 	setCommentRun(entry, nil)
 	snap, found := run.mgr.SessionSnapshot(run.session)
-	err := a.changeDocComment(run.path, run.thread, func(th *doccomment.Thread) {
+	finish := func(th *doccomment.Thread) {
 		for i := range th.Entries {
 			e := &th.Entries[i]
-			if e.ID != entry || e.Done {
+			// Another process can't see this run and may have given it up.
+			if e.ID != entry || e.Done && e.Error != replyInterrupted {
 				continue
 			}
 			complete := false
+			e.Text, e.Error = "", ""
 			if found {
 				e.Text, e.Error, complete = commentReply(snap, e.MessageID)
 			}
@@ -321,10 +356,18 @@ func (a *App) finishDocCommentReply(entry string, run *commentRun) {
 			}
 			e.Done = true
 		}
-	})
-	if !errors.Is(err, errNoComment) {
-		a.docCommentFailed(err)
 	}
+	err := a.changeDocComment(run.path, run.thread, finish)
+	if err == nil || errors.Is(err, errNoComment) {
+		return
+	}
+	// Show it all the same. The next change that can be stored takes it along.
+	dc := a.docCommentsAt(run.path)
+	if th := dc.file.Thread(run.thread); th != nil {
+		finish(th)
+		dc.stale = true
+	}
+	a.docCommentFailed(err)
 }
 
 // settleDocComments ends replies that no window waits for any more, as after
@@ -377,7 +420,7 @@ func (a *App) cancelDocCommentReplies() {
 
 func (a *App) retryDocCommentReply(path, thread, entry string) {
 	th := a.docCommentsAt(path).file.Thread(thread)
-	if th == nil || a.ai.mgr == nil {
+	if th == nil || a.ai.mgr == nil || slices.ContainsFunc(th.Entries, awaited) {
 		return
 	}
 	question := ""
@@ -413,6 +456,15 @@ func (a *App) dropDocCommentAgents(th doccomment.Thread) {
 		}
 		_ = a.ai.mgr.DeleteSession(a.eng.RootDir(), session)
 	}
+}
+
+// savedChatID is the chat to open again after a restart. A comment's
+// conversation isn't one: messages typed there would be hard to find.
+func (a *App) savedChatID() string {
+	if s := a.currentAISessionSnapshot(); s != nil && s.Origin != "" {
+		return ""
+	}
+	return a.ai.activeID
 }
 
 // openDocCommentChat shows a comment's conversation in the sidebar, where
@@ -459,7 +511,7 @@ func (a *App) docCommentReplyStatus(c *ui.Context, p theme.Palette, dc *docComme
 				label, color = a.tr("回复中断", "Reply interrupted"), p.Warning
 			}
 			ui.Text(c, label).FontSize(11).TextColor(color).Grow(1).MinWidth(0).Wrap()
-			if !th.Resolved && wincPillBtn(c, p, "retry", a.tr("重试", "Retry"), false) {
+			if !th.Resolved && !slices.ContainsFunc(th.Entries, awaited) && wincPillBtn(c, p, "retry", a.tr("重试", "Retry"), false) {
 				a.retryDocCommentReply(dc.path, th.ID, e.ID)
 			}
 			return

@@ -1190,7 +1190,7 @@ func (a *App) saveSession() {
 		BottomTab:             a.bottomTab,
 		ShowAI:                &showAI,
 		AIWidth:               a.ai.width,
-		ActiveAISessionID:     a.ai.activeID,
+		ActiveAISessionID:     a.savedChatID(),
 		DebugWatches:          dbgWatches,
 		DebugBreakpoints:      a.eng.ExportSavedBreakpoints(),
 		DebugBreakpointsMuted: a.eng.BreakpointsMuted(),

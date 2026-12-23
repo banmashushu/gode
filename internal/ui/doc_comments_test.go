@@ -504,3 +504,131 @@ func TestDocCommentDiagram(t *testing.T) {
 		t.Fatalf("no way back to the comment: %q", tt.Texts())
 	}
 }
+
+const sectionsDoc = "# 分工\n\n### 模块甲\n\n- 负责人：待定\n- 状态：待定\n\n### 模块乙\n\n- 负责人：待定\n- 状态：待定\n"
+
+func TestDocCommentStaysInItsSection(t *testing.T) {
+	app := chatTestApp(t)
+	path := openComments(t, app, "owners.md", sectionsDoc)
+	tt := commentTester(app, 1100, 700)
+	at := strings.Index(sectionsDoc, "待定")
+	if _, err := app.addDocComment(path, commentRange{start: at, end: at + len("待定")}, "待定", "填一下"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	edited := strings.Replace(sectionsDoc, "负责人：待定", "负责人：张三", 1)
+	app.tabs[path].doc.Buffer.Set(edited)
+	tt.Frame()
+	if th := app.docCommentsAt(path).located[0]; th.match != doccomment.Changed || edited[th.start:th.end] != "张三" {
+		t.Fatalf("%v on %q", th.match, edited[th.start:th.end])
+	}
+	app.tabs[path].doc.Buffer.Set(sectionsDoc)
+	tt.Frame()
+	if th := app.docCommentsAt(path).located[0]; th.match != doccomment.Exact || th.start != at {
+		t.Fatalf("after reverting: %v at %d, want %d", th.match, th.start, at)
+	}
+}
+
+func TestDocCommentDraftFollowsEdits(t *testing.T) {
+	app := chatTestApp(t)
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	dragText(t, app, tt, findText(t, tt, retryPara), 5, 9)
+	chatClick(t, tt, "评论")
+	tt.Type("为什么？")
+	tt.Frame()
+	buf := app.tabs[path].doc.Buffer
+	buf.Set("# 前言\n\n别处先改了这份文档。\n\n" + retryDoc)
+	tt.Frame()
+	chatClick(t, tt, "发表")
+	threads := storedThreads(t, app, path)
+	if len(threads) != 1 || threads[0].Anchor.Quote != "重试三次" {
+		t.Fatalf("stored %+v", threads)
+	}
+
+	// The buffer may be ahead of the preview when the comment is posted.
+	at := strings.Index(buf.String(), "写入本地")
+	ahead := "再加一段。\n\n" + buf.String()
+	buf.Set(ahead)
+	if _, err := app.addDocComment(path, commentRange{start: at, end: at + len("写入本地")}, "写入本地", "路径？"); err != nil {
+		t.Fatal(err)
+	}
+	if got := storedThreads(t, app, path)[1].Anchor.Quote; got != "写入本地" {
+		t.Fatalf("anchored to %q", got)
+	}
+}
+
+func TestDocCommentDraftWhoseTextIsGone(t *testing.T) {
+	app := chatTestApp(t)
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	dragText(t, app, tt, findText(t, tt, retryPara), 5, 9)
+	chatClick(t, tt, "评论")
+	tt.Type("别丢了我")
+	tt.Frame()
+	app.tabs[path].doc.Buffer.Set("全部重写\n")
+	tt.Frame()
+	if !tt.HasText("选中的文字已不在文档里") {
+		t.Fatalf("no explanation: %q", tt.Texts())
+	}
+	tt.Key(ui.Cmd, ui.KeyEnter)
+	tt.Frame()
+	dc := app.docCommentsAt(path)
+	if len(storedThreads(t, app, path)) != 0 || dc.draft == nil || dc.draft.box.text != "别丢了我" {
+		t.Fatalf("draft %+v", dc.draft)
+	}
+	app.tabs[path].doc.Buffer.Set(retryDoc)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyEnter)
+	tt.Frame()
+	if threads := storedThreads(t, app, path); len(threads) != 1 || threads[0].Anchor.Quote != "重试三次" {
+		t.Fatalf("after undoing: %+v", threads)
+	}
+}
+
+func TestDocCommentKeepsScrollPosition(t *testing.T) {
+	app := chatTestApp(t)
+	text := "# 开头\n\n" + strings.Repeat("一段普通的文字\n\n", 60) + retryPara + "\n\n" + strings.Repeat("另一段文字\n\n", 60)
+	path := openComments(t, app, "long.md", text)
+	app.cfg.MarkdownMaxWidth = false
+	tt := commentTester(app, 1100, 600)
+	tt.Scroll(400, 300, 0, findText(t, tt, retryPara).Y-300)
+	tt.Frame()
+	visible := func(when string) {
+		t.Helper()
+		tt.Frame()
+		if r := findText(t, tt, retryPara); r.Y < 34 || r.Y > 560 {
+			t.Fatalf("%s: the commented text went to %v", when, r.Y)
+		}
+	}
+	visible("scrolled")
+	comment(t, app, tt, retryPara, 5, 9, "为什么？")
+	visible("commented")
+	chatClick(t, tt, "关闭评论")
+	visible("panel closed")
+	chatClick(t, tt, "显示目录")
+	visible("outline open")
+	chatClick(t, tt, "隐藏目录")
+	visible("outline closed")
+	app.docCommentsAt(path).open = true
+	visible("panel open")
+}
+
+func TestDocCommentEscapeKeepsText(t *testing.T) {
+	app := chatTestApp(t)
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	dragText(t, app, tt, findText(t, tt, retryPara), 5, 9)
+	chatClick(t, tt, "评论")
+	tt.Type("写了很久")
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Frame()
+	if d := app.docCommentsAt(path).draft; d == nil || d.box.text != "写了很久" {
+		t.Fatalf("Escape dropped the text: %+v", d)
+	}
+	chatClick(t, tt, "取消")
+	if app.docCommentsAt(path).draft != nil {
+		t.Fatal("Cancel kept the draft")
+	}
+}

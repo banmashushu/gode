@@ -12375,6 +12375,7 @@ func (m *Manager) ForkSession(workspaceRoot, sourceSessionID string) (*Session, 
 	forkID := NewSessionID()
 	forked.ID = forkID
 	forked.Title = src.Title + " (分支)"
+	forked.Origin = "" // a chat of its own
 	forked.Pinned = false
 	forked.AcceptedDeliveryIDs = nil
 	forked.CreatedAt = now

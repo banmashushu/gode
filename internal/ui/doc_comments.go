@@ -79,9 +79,10 @@ type commentPick struct {
 }
 
 type commentDraft struct {
-	at      commentRange
-	display string
-	box     commentBox
+	at     commentRange
+	anchor doccomment.Anchor // moves at along with edits
+	lost   bool
+	box    commentBox
 }
 
 // commentBox is a text box of the panel. Keys come between frames, so it
@@ -107,7 +108,10 @@ func (b *commentBox) unsent() bool {
 	return strings.TrimSpace(b.text) != "" && b.text != b.mention
 }
 
-var errNoComment = errors.New("the comment no longer exists")
+var (
+	errNoComment = errors.New("the comment no longer exists")
+	errTextGone  = errors.New("the text is no longer in the document")
+)
 
 var commentSeq atomic.Uint64
 
@@ -168,6 +172,17 @@ func (dc *docComments) sync(text string, ext parser.Extensions, prose *markdownP
 	if !edited && !dc.stale {
 		return
 	}
+	edit, search := doccomment.NewEdit(dc.text, text), doccomment.NewEdit("", text)
+	known := make(map[string]bool) // threads whose place in the old text is certain
+	for _, th := range dc.located {
+		known[th.ID] = th.match != doccomment.Lost
+	}
+	follow := func(a doccomment.Anchor, known bool) (doccomment.Anchor, int, int, doccomment.Match) {
+		if known {
+			return a.Follow(edit)
+		}
+		return a.Follow(search)
+	}
 	if edited {
 		dc.text, dc.ext, dc.prose, dc.src = text, ext, prose, nil
 		if prose == nil {
@@ -178,10 +193,16 @@ func (dc *docComments) sync(text string, ext parser.Extensions, prose *markdownP
 	}
 	dc.stale = false
 
+	if d := dc.draft; d != nil && edited {
+		next, start, end, match := follow(d.anchor, !d.lost)
+		if d.lost = match == doccomment.Lost; !d.lost {
+			d.anchor, d.at.start, d.at.end = next, start, end
+		}
+	}
 	dc.located = dc.located[:0]
 	for i := range dc.file.Threads {
 		th := &dc.file.Threads[i]
-		next, start, end, match := th.Anchor.Follow(text)
+		next, start, end, match := follow(th.Anchor, known[th.ID])
 		dc.moved = dc.moved || next != th.Anchor
 		th.Anchor = next
 		dc.located = append(dc.located, locatedThread{*th, start, end, match})
@@ -213,7 +234,7 @@ func (dc *docComments) highlight() {
 			dc.covered[block] = append(dc.covered[block], th.ID)
 		}
 	}
-	if dc.draft != nil {
+	if dc.draft != nil && !dc.draft.lost {
 		dc.ranges = append(dc.ranges, dc.draft.at)
 	}
 	if dc.src != nil && len(dc.ranges) > 0 {
@@ -354,6 +375,7 @@ func (a *App) updateDocComments(path string, fn func(*doccomment.File) error) er
 		for i := range f.Threads {
 			if th := dc.file.Thread(f.Threads[i].ID); th != nil {
 				f.Threads[i].Anchor = th.Anchor
+				keepReplies(f.Threads[i].Entries, th.Entries)
 			}
 		}
 		if fn != nil {
@@ -365,6 +387,15 @@ func (a *App) updateDocComments(path string, fn func(*doccomment.File) error) er
 	}
 	dc.file, dc.moved, dc.stale = f, false, true
 	return failed
+}
+
+// keepReplies fills in replies that came while they couldn't be stored.
+func keepReplies(stored, shown []doccomment.Entry) {
+	for i, e := range stored {
+		if at := slices.IndexFunc(shown, func(s doccomment.Entry) bool { return s.ID == e.ID && s.Done }); at >= 0 && awaited(e) {
+			stored[i] = shown[at]
+		}
+	}
 }
 
 func (a *App) flushDocComments(path string) {
@@ -388,18 +419,25 @@ func (a *App) releaseDocComments(path string) {
 	delete(a.docComments.docs, path)
 }
 
+// addDocComment comments on a range of the text the preview shows, which the
+// buffer may be ahead of.
 func (a *App) addDocComment(path string, at commentRange, display, text string) (string, error) {
 	dc := a.docCommentsAt(path)
 	src := dc.text
 	if tab := a.tabs[path]; tab != nil && tab.doc != nil {
 		src = tab.doc.Buffer.String()
 	}
-	if at.start < 0 || at.end > len(src) || at.start >= at.end {
-		return "", errNoComment
+	shown := cmp.Or(dc.text, src)
+	if at.start < 0 || at.end > len(shown) || at.start >= at.end {
+		return "", errTextGone
+	}
+	anchor, _, _, match := doccomment.NewAnchor(shown, at.start, at.end, display, at.block).Follow(doccomment.NewEdit(shown, src))
+	if match == doccomment.Lost {
+		return "", errTextGone
 	}
 	now := time.Now()
 	th := doccomment.Thread{
-		ID: newCommentID(), Anchor: doccomment.NewAnchor(src, at.start, at.end, display, at.block), CreatedAt: now,
+		ID: newCommentID(), Anchor: anchor, CreatedAt: now,
 		Entries: []doccomment.Entry{{ID: newCommentID(), Text: strings.TrimSpace(text), CreatedAt: now}},
 	}
 	err := a.updateDocComments(path, func(f *doccomment.File) error {
@@ -460,8 +498,11 @@ func (a *App) docCommentFailed(err error) bool {
 		return false
 	}
 	detail := err.Error()
-	if errors.Is(err, errNoComment) {
+	switch {
+	case errors.Is(err, errNoComment):
 		detail = a.tr("这条评论已被删除。", "This comment was deleted.")
+	case errors.Is(err, errTextGone):
+		detail = a.tr("选中的文字已不在文档里。", "The selected text is no longer in the document.")
 	}
 	a.notifyToast(a.tr("评论未保存", "Comment not saved"), detail, "error")
 	return true

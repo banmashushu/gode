@@ -897,7 +897,7 @@ func (a *App) refreshAIImportHistoryAsync() {
 			roots = []string{a.eng.RootDir()}
 		}
 	}
-	existing := a.ai.mgr.Store().List("", "")
+	existing := a.ai.mgr.Store().ListAll("")
 
 	var opts ai.ScanHistoryOptions
 	if a.ai.importScanOpts != nil {

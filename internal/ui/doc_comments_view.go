@@ -176,7 +176,7 @@ func (a *App) draftDocComment(dc *docComments, at commentRange, display string) 
 	if dc.draft != nil {
 		text = dc.draft.box.text // aimed anew
 	}
-	dc.draft = &commentDraft{at: at, display: display, box: commentBox{text: text, focus: true}}
+	dc.draft = &commentDraft{at: at, anchor: doccomment.NewAnchor(dc.text, at.start, at.end, display, at.block), box: commentBox{text: text, focus: true}}
 	dc.pick, dc.active, dc.stale = nil, "", true
 	dc.open = true
 	a.mediaState().mdTOCOpen = false
@@ -280,20 +280,28 @@ func (a *App) docCommentDraft(c *ui.Context, p theme.Palette, dc *docComments) {
 	draft := dc.draft
 	card := commentCard(c, p, "comment-draft", true)
 	card.Children(func() {
-		commentQuote(c, p, draft.display)
+		commentQuote(c, p, draft.anchor.Display)
 		box := &draft.box
+		if draft.lost {
+			ui.Text(c, a.tr("选中的文字已不在文档里。撤销改动，或重新选择文字。", "The selected text is no longer in the document. Undo the edit or select text again.")).
+				FontSize(11).TextColor(p.Warning).Wrap()
+		}
 		a.commentInput(c, p, box, a.tr("评论内容", "Comment text"), a.tr("写下评论…", "Write a comment…"))
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Justify(ui.End).Children(func() {
 			cancel := wincPillBtn(c, p, "cancel", a.tr("取消", "Cancel"), false)
-			if cancel || box.take(&box.cancel) {
+			// Escape leaves what was written.
+			if escape := box.take(&box.cancel); cancel || escape && !box.unsent() {
 				dc.draft, dc.stale = nil, true
 				return
 			}
-			post := wincPillBtn(c, p, "post", a.tr("发表", "Post"), true)
-			if !post && !box.take(&box.submit) || !box.unsent() {
+			submit := box.take(&box.submit)
+			if draft.lost {
 				return
 			}
-			id, err := a.addDocComment(dc.path, draft.at, draft.display, box.text)
+			if post := wincPillBtn(c, p, "post", a.tr("发表", "Post"), true); !post && !submit || !box.unsent() {
+				return
+			}
+			id, err := a.addDocComment(dc.path, draft.at, draft.anchor.Display, box.text)
 			if !a.docCommentFailed(err) {
 				dc.draft, dc.stale = nil, true
 				dc.show(id)

@@ -1,20 +1,24 @@
 package doccomment
 
 import (
-	"cmp"
 	"strings"
 	"unicode/utf8"
 )
 
 // Anchor remembers a range of a document by its text and the text around it.
 type Anchor struct {
-	Quote    string `json:"quote"`              // source text, as last seen in the file
-	Original string `json:"original,omitempty"` // the quote commented on, once it changed
-	Prefix   string `json:"prefix,omitempty"`
-	Suffix   string `json:"suffix,omitempty"`
-	Display  string `json:"display"` // what the user selected, as shown
-	Start    int    `json:"start"`   // byte offset when it was last seen
-	Block    bool   `json:"block,omitempty"`
+	Quote   string `json:"quote"` // source text, as last seen in the file
+	Prefix  string `json:"prefix,omitempty"`
+	Suffix  string `json:"suffix,omitempty"`
+	Display string `json:"display"` // what the user selected, as shown
+	Start   int    `json:"start"`   // byte offset when it was last seen
+	Block   bool   `json:"block,omitempty"`
+	// Twin is how much context tells the quote from equal text elsewhere in
+	// the document, 0 when there is none. Sections made from a template
+	// repeat their neighbors too.
+	Twin int `json:"twin,omitempty"`
+	// First is the anchor as the user made it, once its text has changed.
+	First *Anchor `json:"first,omitempty"`
 }
 
 // Match tells how an anchor was found.
@@ -22,7 +26,7 @@ type Match uint8
 
 const (
 	Exact   Match = iota
-	Changed       // the text was rewritten between the same neighbors
+	Changed       // the text was rewritten in its place
 	Lost
 )
 
@@ -31,64 +35,104 @@ const (
 	bracketRunes = 24 // of them, needed on each side of rewritten text
 	enoughRunes  = 8  // of context that tell short equal quotes apart
 	uniqueRunes  = 12 // a quote this long identifies itself
+	movedRunes   = 24 // of context that moved along with a quote
 )
 
 func NewAnchor(src string, start, end int, display string, block bool) Anchor {
-	return Anchor{
+	a := Anchor{
 		Quote: src[start:end], Prefix: lastRunes(src[:start], contextRunes), Suffix: firstRunes(src[end:], contextRunes),
 		Display: display, Start: start, Block: block,
 	}
-}
-
-// Follow locates the anchor in an edited src and anchors it there anew, so
-// that it survives a series of edits around and within its text.
-func (a Anchor) Follow(src string) (next Anchor, start, end int, m Match) {
-	start, end, m = a.Locate(src)
-	if m != Exact && a.Original != "" { // edits undone
-		was := a
-		was.Quote = a.Original
-		if at, to, back := was.Locate(src); back == Exact {
-			start, end, m = at, to, back
+	for at := range occurrences(src, a.Quote) {
+		if at != start {
+			a.Twin = max(a.Twin, 1+a.context(src, at))
 		}
 	}
-	if m == Lost {
-		return a, 0, 0, Lost
-	}
-	next = NewAnchor(src, start, end, a.Display, a.Block)
-	if original := cmp.Or(a.Original, a.Quote); original != next.Quote {
-		next.Original = original
-		return next, start, end, Changed
-	}
-	return next, start, end, Exact
+	return a
 }
 
-// Locate finds the anchored text in src. It prefers to lose a comment over
-// attaching it to equal text elsewhere.
+// context counts the runes of the anchor's neighbors around its quote at at.
+func (a Anchor) context(src string, at int) int {
+	return commonSuffix(src[:at], a.Prefix) + commonPrefix(src[at+len(a.Quote):], a.Suffix)
+}
+
+// Follow takes the anchor through an edit. Where the anchor was known before
+// it, it moves with its text, however alike other parts of the document are.
+func (a Anchor) Follow(e *Edit) (next Anchor, start, end int, m Match) {
+	if from, to := a.Start, a.Start+len(a.Quote); a.Quote != "" && to <= len(e.old) && e.old[from:to] == a.Quote {
+		if start, end, ok := e.shift(from, to); ok {
+			if e.src[start:end] == a.Quote {
+				return a.at(e.src, start, end)
+			}
+			if at, n := a.exact(e.src); at >= 0 && n >= movedRunes {
+				return a.at(e.src, at, at+len(a.Quote)) // the section moved
+			}
+			return a.at(e.src, start, end)
+		}
+		if at, _ := a.exact(e.src); at >= 0 {
+			return a.at(e.src, at, at+len(a.Quote))
+		}
+		return a, 0, 0, Lost
+	}
+	if start, end, m = a.Locate(e.src); m != Lost {
+		return a.at(e.src, start, end)
+	}
+	if a.First != nil { // all edits undone
+		if at, _ := a.First.exact(e.src); at >= 0 {
+			return a.at(e.src, at, at+len(a.First.Quote))
+		}
+	}
+	return a, 0, 0, Lost
+}
+
+func (a Anchor) at(src string, start, end int) (Anchor, int, int, Match) {
+	next, first := NewAnchor(src, start, end, a.Display, a.Block), a.First
+	if first == nil {
+		first = &a
+	}
+	if next.Quote == first.Quote {
+		return next, start, end, Exact
+	}
+	next.First = first
+	return next, start, end, Changed
+}
+
+// Locate finds the anchored text in a document edited out of sight. It
+// prefers to lose a comment over attaching it to equal text elsewhere.
 func (a Anchor) Locate(src string) (start, end int, m Match) {
 	if a.Quote == "" {
 		return 0, 0, Lost
 	}
-	need := min(enoughRunes, utf8.RuneCountInString(a.Prefix)+utf8.RuneCountInString(a.Suffix))
+	if at, _ := a.exact(src); at >= 0 {
+		return at, at + len(a.Quote), Exact
+	}
+	return a.bracket(src)
+}
+
+// exact returns where the quote stands in src, among n runes of its old
+// neighbors, or -1 when equal text can't be told from it.
+func (a Anchor) exact(src string) (at, n int) {
+	all := utf8.RuneCountInString(a.Prefix) + utf8.RuneCountInString(a.Suffix)
+	need := min(enoughRunes, all)
 	if utf8.RuneCountInString(a.Quote) >= uniqueRunes {
 		need = 0
 	}
-	best, score := -1, 0
-	for at := range occurrences(src, a.Quote) {
-		n := commonSuffix(src[:at], a.Prefix) + commonPrefix(src[at+len(a.Quote):], a.Suffix)
-		if n < need || best >= 0 && (n < score || n == score && distance(at, a.Start) >= distance(best, a.Start)) {
-			continue
+	need = min(max(need, a.Twin), all)
+	at = -1
+	for i := range occurrences(src, a.Quote) {
+		if c := a.context(src, i); c >= need && (at < 0 || c > n || c == n && distance(i, a.Start) < distance(at, a.Start)) {
+			at, n = i, c
 		}
-		best, score = at, n
 	}
-	if best >= 0 {
-		return best, best + len(a.Quote), Exact
-	}
-	return a.bracket(src)
+	return at, n
 }
 
 // bracket finds what now stands between the anchor's old neighbors.
 func (a Anchor) bracket(src string) (start, end int, m Match) {
 	before, after := lastRunes(a.Prefix, bracketRunes), firstRunes(a.Suffix, bracketRunes)
+	if a.Twin > 0 {
+		before, after = a.Prefix, a.Suffix
+	}
 	if utf8.RuneCountInString(before)+utf8.RuneCountInString(after) < enoughRunes {
 		return 0, 0, Lost
 	}
