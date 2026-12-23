@@ -68,3 +68,39 @@ func TestLocateFindsNearestOfIdenticalRows(t *testing.T) {
 		t.Fatalf("moved from %d to %d (%v)", at, start, match)
 	}
 }
+
+func TestFollowKeepsUpWithEdits(t *testing.T) {
+	const src = "网络请求失败时，客户端重试三次后放弃，并写入日志。\n"
+	a := nth(t, src, "重试三次", 1)
+	for _, step := range []struct {
+		text, want string
+		match      Match
+	}{
+		{strings.Replace(src, "三次", "五次", 1), "重试五次", Changed},
+		{"网络请求失败时，SDK 自动重试五次后放弃，并写入日志。\n", "重试五次", Changed}, // the words before it change too
+		{"前言\n\n网络请求失败时，SDK 自动重试五次后停止，并报警。\n", "重试五次", Changed},
+		{"前言\n\n网络请求失败时，SDK 自动重试三次后停止，并报警。\n", "重试三次", Exact}, // back to what was commented on
+		{"没有了\n", "", Lost},
+		{"前言\n\n网络请求失败时，SDK 自动重试三次后停止，并报警。\n", "重试三次", Exact}, // undone
+	} {
+		next, start, end, match := a.Follow(step.text)
+		if match != step.match || match != Lost && step.text[start:end] != step.want {
+			t.Fatalf("%q: %v %q", step.text, match, step.text[start:end])
+		}
+		if next.Display != "重试三次" {
+			t.Fatalf("forgot the selection: %+v", next)
+		}
+		a = next
+	}
+}
+
+func TestFollowRecognizesUndoneRewrite(t *testing.T) {
+	const src = "请求失败时重试三次后放弃，并写入日志。\n"
+	a := nth(t, src, "三次", 1)
+	for _, text := range []string{"前言\n\n" + strings.Replace(src, "三次", "五次", 1), "没有了\n"} {
+		a, _, _, _ = a.Follow(text)
+	}
+	if _, start, end, match := a.Follow(src); match != Exact || src[start:end] != "三次" {
+		t.Fatalf("undone edit left the comment %v at %q", match, src[start:end])
+	}
+}

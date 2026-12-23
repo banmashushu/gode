@@ -91,20 +91,37 @@ type proseLayout struct {
 	top           int
 }
 
-func (d *markdownDocument) view(c *ui.Context, key string, opts *markdown.Options, viewport ui.Rect) {
+func (d *markdownDocument) index(extensions parser.Extensions) {
 	if !d.indexed {
-		d.prose = indexMarkdownProse(d.source, opts.Extensions)
+		d.prose = indexMarkdownProse(d.source, extensions)
 		d.indexed = true
 	}
-	if d.prose == nil {
-		markdown.View(c.Key(key), d.source, opts).FillWidth()
-		return
-	}
-	root := ui.Column(c.Key(key + ":prose")).FillWidth().Selectable()
-	d.prose.render(c, root, opts, viewport)
 }
 
-func (p *markdownProse) render(c *ui.Context, root ui.Element, opts *markdown.Options, viewport ui.Rect) {
+// view shows the document, with the highlights of comments when it has any,
+// and returns the element that holds its selection.
+func (d *markdownDocument) view(c *ui.Context, key string, opts *markdown.Options, viewport ui.Rect, dc *docComments) ui.Element {
+	d.index(opts.Extensions)
+	// An anchor is a request. Kept, it would scroll there again whenever a
+	// comment changes the text shown.
+	defer func() { opts.Anchor = "" }()
+	if d.prose != nil {
+		root := ui.Column(c.Key(key + ":prose")).FillWidth().Selectable()
+		d.prose.render(c, root, opts, viewport, dc)
+		return root
+	}
+	opts.ShareSelection = dc != nil && len(dc.ranges) > 0
+	if !opts.ShareSelection {
+		return markdown.View(c.Key(key), d.source, opts).FillWidth()
+	}
+	// The view would copy the marks along as Markdown.
+	root := ui.Column(c.Key(key + ":comments")).FillWidth().Selectable()
+	bindMarkdownCopy(c, root, dc.src.copy)
+	root.Children(func() { markdown.View(c, dc.marked, opts).FillWidth() })
+	return root
+}
+
+func (p *markdownProse) render(c *ui.Context, root ui.Element, opts *markdown.Options, viewport ui.Rect, dc *docComments) {
 	state := ui.Local(root, "prose", func() proseLayout { return proseLayout{} })
 	w, scale := root.LayoutBounds().W, c.Preferences().TextScale
 	styleChanged := state.style != opts.Theme || state.base != *c.Theme()
@@ -117,8 +134,11 @@ func (p *markdownProse) render(c *ui.Context, root ui.Element, opts *markdown.Op
 	measure := state.doc != p || styleChanged || (state.width > 0 && state.width != w) || state.scale != scale
 	jump := -1
 	if opts.Anchor != "" && (state.doc != p || state.anchor != opts.Anchor || state.anchorVersion != opts.AnchorVersion) {
-		if target, ok := p.anchors[strings.TrimPrefix(opts.Anchor, "#")]; ok {
+		name := strings.TrimPrefix(opts.Anchor, "#")
+		if target, ok := p.anchors[name]; ok {
 			jump = target
+		} else {
+			jump = commentAnchorBlock(name)
 		}
 	} else if measure && state.doc == p && state.top > 0 {
 		jump = state.top
@@ -131,7 +151,7 @@ func (p *markdownProse) render(c *ui.Context, root ui.Element, opts *markdown.Op
 	if th.Font != "" {
 		root.Font(th.Font)
 	}
-	p.bindCopy(c, root)
+	bindMarkdownCopy(c, root, p.selection)
 	first, last := -1, -1
 	if parts := root.SelectedTexts(); len(parts) != 0 {
 		first, last = p.ids[parts[0].ID], p.ids[parts[len(parts)-1].ID]
@@ -154,7 +174,7 @@ func (p *markdownProse) render(c *ui.Context, root ui.Element, opts *markdown.Op
 			}
 			page.Children(func() {
 				for i := start; i < end; i++ {
-					el := p.paragraph(c, th, i)
+					el := p.paragraph(c, th, i, dc)
 					p.ids[el.ID()] = i
 					if i == jump {
 						el.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
@@ -172,7 +192,7 @@ func (p *markdownProse) render(c *ui.Context, root ui.Element, opts *markdown.Op
 }
 
 // Match MyGo's spacing between adjacent top-level blocks, also across pages.
-func (p *markdownProse) paragraph(c *ui.Context, th *markdown.Theme, i int) ui.Element {
+func (p *markdownProse) paragraph(c *ui.Context, th *markdown.Theme, i int, dc *docComments) ui.Element {
 	b := p.blocks[i]
 	gap := th.BlockSpacing
 	if i > 0 && p.blocks[i-1].level > 0 {
@@ -184,7 +204,14 @@ func (p *markdownProse) paragraph(c *ui.Context, th *markdown.Theme, i int) ui.E
 		span.Size, span.Weight = h.Size*th.FontSize, h.Weight
 		gap = max(gap, h.Top)
 	}
-	el := ui.RichText(c.Key(i), span)
+	spans := []ui.Span{span}
+	if dc != nil && len(dc.ranges) > 0 && overlaps(dc.ranges, b.body, b.end) {
+		spans = p.highlight(span, b, dc.ranges, th.Mark)
+	}
+	el := ui.RichText(c.Key(i), spans...)
+	if dc != nil && len(dc.covered[i]) > 0 {
+		dc.rects[i] = el.Bounds()
+	}
 	if b.level > 0 {
 		el.Role(ui.RoleHeading).Level(b.level)
 		if th.Headings[b.level-1].Rule {
@@ -197,10 +224,41 @@ func (p *markdownProse) paragraph(c *ui.Context, th *markdown.Theme, i int) ui.E
 	return el
 }
 
-func (p *markdownProse) bindCopy(c *ui.Context, root ui.Element) {
-	root.CopyData(p.copyData)
+// highlight splits a paragraph where comments start and end.
+func (p *markdownProse) highlight(span ui.Span, b proseBlock, ranges []commentRange, mark ui.Color) (spans []ui.Span) {
+	at := b.body
+	add := func(end int, background ui.Color) {
+		if at < end {
+			part := span
+			part.Text, part.Background = p.source[at:end], background
+			spans, at = append(spans, part), end
+		}
+	}
+	for _, r := range ranges {
+		if r.start < b.end && b.body < r.end {
+			add(max(r.start, b.body), span.Background)
+			add(min(r.end, b.end), mark)
+		}
+	}
+	add(b.end, span.Background)
+	return spans
+}
+
+// bindMarkdownCopy copies a selection as copy returns it: as text, HTML and
+// Markdown.
+func bindMarkdownCopy(c *ui.Context, root ui.Element, copy func([]ui.SelectedText) (text, md string)) {
+	root.CopyData(func(parts []ui.SelectedText) transfer.Data {
+		text, md := copy(parts)
+		doc := parser.New(parser.Default)
+		doc.Set(md)
+		return transfer.New(transfer.NewItem(
+			transfer.Bytes(transfer.Text, []byte(text)),
+			transfer.Bytes(transfer.HTML, []byte(`<meta charset="utf-8">`+doc.HTML())),
+			transfer.Bytes(transfer.Markdown, []byte(md)),
+		))
+	})
 	copyMarkdown := func() {
-		_, md := p.selection(root.SelectedTexts())
+		_, md := copy(root.SelectedTexts())
 		c.Services().WriteClipboardData(transfer.New(transfer.NewItem(
 			transfer.Bytes(transfer.Text, []byte(md)), transfer.Bytes(transfer.Markdown, []byte(md)))))
 	}
@@ -226,25 +284,35 @@ func proseByteOffset(text string, n int) int {
 	return len(text)
 }
 
-func (p *markdownProse) selection(parts []ui.SelectedText) (text, md string) {
+// sourceRange returns the bytes of the source that a selection holds.
+func (p *markdownProse) sourceRange(parts []ui.SelectedText) (start, end int, ok bool) {
 	if len(parts) == 0 {
-		return "", p.source
+		return 0, 0, false
 	}
 	first, last := parts[0], parts[len(parts)-1]
 	lo, foundFirst := p.ids[first.ID]
 	hi, foundLast := p.ids[last.ID]
 	if !foundFirst || !foundLast || lo > hi {
-		return "", ""
+		return 0, 0, false
 	}
 	a, b := p.blocks[lo], p.blocks[hi]
 	if first.Text != p.source[a.body:a.end] || last.Text != p.source[b.body:b.end] {
+		return 0, 0, false
+	}
+	start = a.body + proseByteOffset(first.Text, first.Start)
+	end = b.body + proseByteOffset(last.Text, last.End)
+	return start, end, start <= end
+}
+
+func (p *markdownProse) selection(parts []ui.SelectedText) (text, md string) {
+	if len(parts) == 0 {
+		return "", p.source
+	}
+	start, end, ok := p.sourceRange(parts)
+	if !ok {
 		return "", ""
 	}
-	start := a.body + proseByteOffset(first.Text, first.Start)
-	end := b.body + proseByteOffset(last.Text, last.End)
-	if end < start {
-		return "", ""
-	}
+	lo, hi := p.ids[parts[0].ID], p.ids[parts[len(parts)-1].ID]
 	var out strings.Builder
 	for i := lo; i <= hi; i++ {
 		if i > lo {
@@ -253,19 +321,8 @@ func (p *markdownProse) selection(parts []ui.SelectedText) (text, md string) {
 		block := p.blocks[i]
 		out.WriteString(p.source[max(block.body, start):min(block.end, end)])
 	}
-	if first.Start == 0 {
-		start = a.start
+	if parts[0].Start == 0 {
+		start = p.blocks[lo].start
 	}
 	return out.String(), p.source[start:end]
-}
-
-func (p *markdownProse) copyData(parts []ui.SelectedText) transfer.Data {
-	text, md := p.selection(parts)
-	doc := parser.New(parser.Default)
-	doc.Set(md)
-	return transfer.New(transfer.NewItem(
-		transfer.Bytes(transfer.Text, []byte(text)),
-		transfer.Bytes(transfer.HTML, []byte(`<meta charset="utf-8">`+doc.HTML())),
-		transfer.Bytes(transfer.Markdown, []byte(md)),
-	))
 }

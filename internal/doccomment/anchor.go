@@ -1,18 +1,20 @@
 package doccomment
 
 import (
+	"cmp"
 	"strings"
 	"unicode/utf8"
 )
 
 // Anchor remembers a range of a document by its text and the text around it.
 type Anchor struct {
-	Quote   string `json:"quote"` // source text, as in the file
-	Prefix  string `json:"prefix,omitempty"`
-	Suffix  string `json:"suffix,omitempty"`
-	Display string `json:"display"` // what the user selected, as shown
-	Start   int    `json:"start"`   // byte offset when it was last anchored
-	Block   bool   `json:"block,omitempty"`
+	Quote    string `json:"quote"`              // source text, as last seen in the file
+	Original string `json:"original,omitempty"` // the quote commented on, once it changed
+	Prefix   string `json:"prefix,omitempty"`
+	Suffix   string `json:"suffix,omitempty"`
+	Display  string `json:"display"` // what the user selected, as shown
+	Start    int    `json:"start"`   // byte offset when it was last seen
+	Block    bool   `json:"block,omitempty"`
 }
 
 // Match tells how an anchor was found.
@@ -36,6 +38,28 @@ func NewAnchor(src string, start, end int, display string, block bool) Anchor {
 		Quote: src[start:end], Prefix: lastRunes(src[:start], contextRunes), Suffix: firstRunes(src[end:], contextRunes),
 		Display: display, Start: start, Block: block,
 	}
+}
+
+// Follow locates the anchor in an edited src and anchors it there anew, so
+// that it survives a series of edits around and within its text.
+func (a Anchor) Follow(src string) (next Anchor, start, end int, m Match) {
+	start, end, m = a.Locate(src)
+	if m != Exact && a.Original != "" { // edits undone
+		was := a
+		was.Quote = a.Original
+		if at, to, back := was.Locate(src); back == Exact {
+			start, end, m = at, to, back
+		}
+	}
+	if m == Lost {
+		return a, 0, 0, Lost
+	}
+	next = NewAnchor(src, start, end, a.Display, a.Block)
+	if original := cmp.Or(a.Original, a.Quote); original != next.Quote {
+		next.Original = original
+		return next, start, end, Changed
+	}
+	return next, start, end, Exact
 }
 
 // Locate finds the anchored text in src. It prefers to lose a comment over

@@ -27,6 +27,9 @@ type commentSource struct {
 	shown string
 	chars []shownChar
 	at    []int32 // the char at each byte of shown, and len(chars) at its end
+	// repeats are the blocks that hold a paragraph shown elsewhere too.
+	// Only their place on screen tells which one was selected.
+	repeats map[int]bool
 }
 
 type shownChar struct {
@@ -66,7 +69,28 @@ func newCommentSource(src string, ext parser.Extensions) *commentSource {
 	}
 	s.shown = shown.String()
 	s.at = append(s.at, int32(len(s.chars)))
+	s.findRepeats()
 	return s
+}
+
+func (s *commentSource) findRepeats() {
+	s.repeats = make(map[int]bool)
+	seen := make(map[string]int) // paragraph → its block
+	byteAt, start := 0, 0
+	for i := range s.chars {
+		_, size := utf8.DecodeRuneInString(s.shown[byteAt:])
+		byteAt += size
+		if i+1 < len(s.chars) && !s.chars[i+1].first {
+			continue
+		}
+		text, block := s.shown[start:byteAt], s.viewBlock(int(s.chars[i].block))
+		if other, ok := seen[text]; ok {
+			s.repeats[other], s.repeats[block] = true, true
+		} else {
+			seen[text] = block
+		}
+		start = byteAt
+	}
 }
 
 type indexBuilder struct {
@@ -495,6 +519,9 @@ func inlineShape(in []parser.Inline) string {
 // copy returns a selection as text and as Markdown, from the source itself
 // rather than from the marked one the view shows.
 func (s *commentSource) copy(parts []ui.SelectedText) (text, md string) {
+	if len(parts) == 0 {
+		return "", s.src
+	}
 	places := s.selected(parts)
 	if len(places) == 0 {
 		var lines []string

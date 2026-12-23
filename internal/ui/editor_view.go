@@ -265,8 +265,21 @@ func (a *App) markdownToolbar(c *ui.Context, p theme.Palette, ms *mediaPreviewSt
 			if ms.mdTOCOpen {
 				outline = a.tr("隐藏目录", "Hide outline")
 			}
+			comments := a.docComments.docs[a.activeAbs]
 			if wincIconBtn(c, p, "md-toc-toggle", theme.IconOutline, size, ms.mdTOCOpen, false, outline) {
 				ms.mdTOCOpen = !ms.mdTOCOpen
+				if ms.mdTOCOpen && comments != nil {
+					comments.open = false
+				}
+			}
+			if comments != nil {
+				label := a.tr("显示评论", "Show comments")
+				if comments.open {
+					label = a.tr("隐藏评论", "Hide comments")
+				}
+				if wincIconBtn(c, p, "md-comments-toggle", theme.IconComment, size, comments.open, false, label) {
+					a.toggleDocComments(comments)
+				}
 			}
 			widthIcon, widthTip := theme.IconCenter, a.tr("切换到居中", "Center content")
 			if a.cfg.MarkdownMaxWidth {

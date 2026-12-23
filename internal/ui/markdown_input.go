@@ -23,7 +23,7 @@ type markdownInput struct {
 	theme  theme.ID
 	dark   bool
 	ranges []ui.TextRange
-	broke  bool // Shift+Enter waits for the caret, which only the build knows
+	broke  bool // a line break waits for the caret, which only the build knows
 }
 
 func (m *markdownInput) style(ta ui.Element, text *string, p theme.Palette) {
@@ -43,10 +43,10 @@ func (m *markdownInput) style(ta ui.Element, text *string, p theme.Palette) {
 	ta.TextRanges(m.ranges...)
 }
 
-// lineBreak takes Shift+Enter where a list or a quote may continue. Other
-// text keeps the input's own newline.
+// lineBreak takes Enter, pressed for a new line, where a list or a quote may
+// continue. Other text keeps the input's own newline.
 func (m *markdownInput) lineBreak(k ui.TextKey) bool {
-	if k.Mods != ui.Shift || k.Key != ui.KeyEnter || !markdownContinues.MatchString(k.Text()) {
+	if k.Key != ui.KeyEnter || !markdownContinues.MatchString(k.Text()) {
 		return false
 	}
 	m.broke = true

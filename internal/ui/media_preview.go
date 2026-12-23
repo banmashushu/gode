@@ -1008,14 +1008,17 @@ func (a *App) markdownPreviewScroll(c *ui.Context, p theme.Palette, text string)
 	a.markdownPreviewView(c, p, text, absPath)
 }
 
-func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath string) {
-	baseDir := ""
+func (a *App) previewBaseDir(absPath string) string {
 	if absPath != "" {
-		baseDir = filepath.Dir(absPath)
+		return filepath.Dir(absPath)
 	} else if a.eng != nil {
-		baseDir = a.eng.RootDir()
+		return a.eng.RootDir()
 	}
+	return ""
+}
 
+func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath string) {
+	baseDir := a.previewBaseDir(absPath)
 	ms := a.mediaState()
 	opts := a.ensureMarkdownOptions(c.Services(), p, baseDir, absPath)
 	if ms.mdDoc.source != text {
@@ -1032,6 +1035,9 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 		})
 		return
 	}
+	ms.mdDoc.index(opts.Extensions)
+	comments := a.previewComments(absPath, text, opts.Extensions, ms.mdDoc.prose)
+	opts.Block, opts.AnchorBlock = a.docCommentBlock(p, comments), comments.anchorBlock
 	scrollKey := "md-preview-scroll"
 	viewKey := "md-view"
 	if absPath != "" {
@@ -1047,7 +1053,12 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 			sc.FillWidth()
 		}
 		body := func() {
-			ms.mdDoc.view(c, viewKey, opts, sc.Bounds())
+			ui.Column(c).FillWidth().Children(func() { // the origin of what floats over the document
+				root := ms.mdDoc.view(c, viewKey, opts, sc.Bounds(), comments)
+				if comments != nil {
+					a.docCommentSelection(c, p, comments, root, sc.Bounds())
+				}
+			})
 		}
 		sc.Children(func() {
 			if a.cfg.MarkdownMaxWidth {
@@ -1060,6 +1071,20 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 		})
 	}
 
+	if comments != nil && comments.open {
+		row := ui.Row(c.Key("md-comments:" + absPath)).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Clip()
+		width := row.LayoutBounds().W
+		row.Children(func() {
+			renderDoc(true)
+			panel := ui.Column(c.Key("comment-panel")).Width(commentPanelW).Shrink(0).FillHeight().MinHeight(0).Clip().
+				Background(p.GroupBg).BorderWidth(0, 0, 0, 1).BorderColor(p.Border)
+			if width > 0 && width < commentBesideW {
+				panel.Absolute().Top(0).Bottom(0).Right(0).ZIndex(8).Width(min(commentPanelW, width-24)).Shadow(-6, 0, 18, 0, ui.RGBA(0, 0, 0, .28))
+			}
+			panel.Children(func() { a.docCommentPanel(c, p, comments, opts) })
+		})
+		return
+	}
 	if ms.mdTOCOpen && isMarkdownFile(absPath) {
 		headings := ms.mdDoc.outline()
 		ui.Row(c).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Clip().Children(func() {
@@ -1113,6 +1138,7 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 }
 
 func (a *App) releaseMarkdownPreview(absPath string) {
+	a.releaseDocComments(absPath)
 	if asset := a.mediaCache[mediaUIStateKey]; asset != nil && asset.uiState != nil && asset.uiState.mdPath == absPath {
 		asset.uiState.mdLinks = markdownLinkCache{}
 		asset.uiState.mdDoc = markdownDocument{}
