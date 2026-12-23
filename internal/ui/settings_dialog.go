@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -3358,7 +3359,7 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 func (a *App) startNewAIPresetDraft(baseID, name, baseURL, model, keyRef string) {
 	a.ai.editingPresetIdx = len(a.cfg.AI.Presets)
 	a.ai.presetDraft = config.AIProviderPreset{
-		ID:       fmt.Sprintf("%s-%d", baseID, time.Now().UnixNano()),
+		ID:       baseID + "-" + strings.ToLower(rand.Text()),
 		Name:     name,
 		Protocol: "openai",
 		BaseURL:  baseURL,
