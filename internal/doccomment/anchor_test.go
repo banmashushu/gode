@@ -177,6 +177,7 @@ func TestFollowThroughOneBigEdit(t *testing.T) {
 		{"paragraph rewritten", "重试三次", "# 重试\n\n第一段说明背景。\n\n出错后最多重试五次，随后写日志。\n\n最后一段说明日志。\n", "重试五次", Changed},
 		{"sections reordered", "请求失败时重试三次后放弃。", "# 重试\n\n请求失败时重试三次后放弃。\n\n最后一段说明日志。\n\n第一段说明背景。\n", "请求失败时重试三次后放弃。", Exact},
 		{"text added right before and after", "三次", "# 重试\n\n第一段说明背景。\n\n请求失败时重试至少三次以上后放弃。\n\n最后一段说明日志。\n", "三次", Exact},
+		{"rewritten with words added at both ends", "重试三次", "# 重试\n\n第一段说明背景。\n\n请求失败时最多重试五次左右后放弃。\n\n最后一段说明日志。\n", "最多重试五次左右", Changed},
 		{"paragraph deleted", "重试三次", "# 重试\n\n第一段说明背景。\n\n最后一段说明日志。\n", "", Lost},
 		{"document replaced", "重试三次", "完全是另一份文档\n\n讲的是缓存\n", "", Lost},
 	} {

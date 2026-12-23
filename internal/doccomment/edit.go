@@ -74,10 +74,30 @@ func (e *Edit) shift(start, end int) (from, to int, ok bool) {
 		}
 		to = k.b
 	}
+	if from < to && e.src[from:to] != e.old[start:end] {
+		// Words added right beside rewritten ones belong to the rewrite, up to
+		// the next punctuation.
+		for i, k := range kept {
+			if k.a == start && i > 0 && kept[i-1].a+kept[i-1].n == start {
+				if at := kept[i-1].b + kept[i-1].n; isWord(e.src[at:from]) {
+					from = at
+				}
+			}
+			if k.a+k.n == end && i+1 < len(kept) && kept[i+1].a == end {
+				if at := kept[i+1].b; isWord(e.src[to:at]) {
+					to = at
+				}
+			}
+		}
+	}
 	if from >= to || to-from > 4*(end-start)+400 || strings.TrimSpace(e.src[from:to]) == "" {
 		return 0, 0, false
 	}
 	return from, to, e.vouched(kept, start, end)
+}
+
+func isWord(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 }
 
 // vouched reports whether enough of the neighbors of a range were kept, in
