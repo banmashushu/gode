@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       macos_runner:
-        description: "First macOS image (switch to macos-26 after 3 minutes queued on macos-15)"
+        description: "First macOS image (macos-15 moves to macos-26 after 3 minutes in queue, then to macos-15-intel after 6)"
         required: false
         default: "macos-15"
         type: choice

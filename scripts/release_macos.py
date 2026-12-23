@@ -10,9 +10,16 @@ import urllib.error
 import urllib.request
 
 WORKFLOW = "release-macos.yml"
-BACKUP = {"macos-15": "macos-26", "macos-26": "macos-15", "macos-15-intel": "macos-15"}
+# Intel machines are a separate pool and cross-compile the same arm64 app.
+BACKUPS = {
+    "macos-15": ("macos-26", "macos-15-intel"),
+    "macos-26": ("macos-15", "macos-15-intel"),
+    "macos-15-intel": ("macos-15", "macos-26"),
+}
 POLL_SECONDS = 15
 QUEUE_SECONDS = 180
+# A congested pool often assigns a machine about 300 seconds after queueing.
+BACKUP_QUEUE_SECONDS = 360
 
 
 def github(method, path, body=None):
@@ -68,7 +75,17 @@ def cancel_worker(api, path):
     return True
 
 
-def wait_for_build(api, run_id, runner, primary, clock, sleep):
+def queue_limit(runner, position, last):
+    """Seconds to queue before switching pools, or None to wait for GitHub."""
+    if last:
+        return None
+    if position > 0:
+        return BACKUP_QUEUE_SECONDS
+    # Any other first choice was picked by hand, so do not give up on it early.
+    return QUEUE_SECONDS if runner == "macos-15" else None
+
+
+def wait_for_build(api, run_id, runner, limit, last, clock, sleep):
     """Return False only for a confirmed allocation failure or a queue switch."""
     path = f"runs/{run_id}"
     assigned = False
@@ -83,7 +100,7 @@ def wait_for_build(api, run_id, runner, primary, clock, sleep):
                 return True
             # A user cancelling the worker cancels the run. A missed allocation
             # can instead fail the run with a cancelled job and zero steps.
-            if primary and not assigned and result == "failure":
+            if not last and not assigned and result == "failure":
                 job = worker_job(api, path)
                 if (job and job["status"] == "completed" and not acquired(job)
                         and job["conclusion"] in ("cancelled", "failure")):
@@ -92,11 +109,11 @@ def wait_for_build(api, run_id, runner, primary, clock, sleep):
             raise RuntimeError(f"macOS worker {run_id}: {result}")
 
         delay = POLL_SECONDS
-        if primary and not assigned:
+        if not last and not assigned:
             job = worker_job(api, path)
-            if runner == "macos-15" and queued(job):
+            if limit is not None and queued(job):
                 created = datetime.datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
-                remaining = created.timestamp() + QUEUE_SECONDS - clock()
+                remaining = created.timestamp() + limit - clock()
                 if remaining > 0:
                     delay = min(delay, remaining)
                 else:
@@ -105,7 +122,7 @@ def wait_for_build(api, run_id, runner, primary, clock, sleep):
                     job_id = job["id"]
                     job = worker_job(api, path)
                     if queued(job) and job["id"] == job_id and cancel_worker(api, path):
-                        print(f"release: {runner} still queued after {QUEUE_SECONDS}s, switching", flush=True)
+                        print(f"release: {runner} still queued after {limit}s, switching", flush=True)
                         return False
             if job and acquired(job):
                 assigned = True
@@ -115,7 +132,9 @@ def wait_for_build(api, run_id, runner, primary, clock, sleep):
 
 def build(primary, ref, tag, commit, *, api=github, clock=time.time, sleep=time.sleep):
     """Only a successful worker can supply the artifact to the parent."""
-    for runner in (primary, BACKUP[primary]):
+    runners = (primary, *BACKUPS[primary])
+    for position, runner in enumerate(runners):
+        last = position == len(runners) - 1
         data = api("POST", f"workflows/{WORKFLOW}/dispatches", {
             "ref": ref, "inputs": {"macos_runner": runner, "tag": tag, "commit": commit},
         })
@@ -124,7 +143,8 @@ def build(primary, ref, tag, commit, *, api=github, clock=time.time, sleep=time.
             raise RuntimeError("missing or invalid macOS worker run ID")
         print(f"release: {tag} on {runner}, worker {data.get('html_url') or run_id}", flush=True)
         try:
-            if wait_for_build(api, run_id, runner, runner == primary, clock, sleep):
+            limit = queue_limit(runner, position, last)
+            if wait_for_build(api, run_id, runner, limit, last, clock, sleep):
                 return run_id
         except KeyboardInterrupt:
             cancel_worker(api, f"runs/{run_id}")

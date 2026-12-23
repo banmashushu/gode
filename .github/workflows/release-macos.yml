@@ -83,6 +83,9 @@ jobs:
         run: |
           mkdir -p dist
           VERSION="${RELEASE_TAG#v}"
+          # An Intel runner must still produce the Apple silicon app.
+          ARCHS="$(lipo -archs build/darwin-arm64/gode.app/Contents/MacOS/gode)"
+          [[ "$ARCHS" == arm64 ]] || { echo "::error::release: built for $ARCHS, not arm64" >&2; exit 1; }
           shopt -s nullglob
           for dmg in build/darwin-arm64/*.dmg; do
             cp "$dmg" "dist/gode-${VERSION}-darwin-arm64.dmg"

@@ -54,7 +54,7 @@ class WorkerTests(unittest.TestCase):
 
     def sleep(self, seconds):
         self.now += seconds
-        if self.now > 1200:
+        if self.now > 1800:
             self.fail("controller did not terminate")
 
     def build(self, runner="macos-15"):
@@ -67,6 +67,9 @@ class WorkerTests(unittest.TestCase):
         # GitHub populates started_at even before a runner exists.
         return dict(id=17, created_at=stamp, started_at=stamp, status="queued",
                     runner_id=None, runner_name=None, steps=[], conclusion=None)
+
+    def unassigned(self):
+        return dict(self.queued(), status="completed", runner_id=0, conclusion="cancelled")
 
     def test_queue_deadline_uses_job_creation_not_watch_start(self):
         self.workers[101] = lambda: (None, self.queued(13) if self.now >= 13 else None)
@@ -113,18 +116,37 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.build(), 101)
         self.assertEqual(len(self.dispatches), 1)
 
-    def test_unassigned_failure_allows_one_retry_even_if_job_was_cancelled(self):
+    def test_intel_takes_over_when_both_arm_pools_stay_queued(self):
+        self.workers[101] = lambda: (None, self.queued(0))
+        self.workers[102] = lambda: (None, self.queued(180))
+        # The last pool has nothing to switch to, so it keeps waiting.
+        self.workers[103] = lambda: ("success" if self.now >= 1100 else None, self.queued(540))
+        self.assertEqual(self.build(), 103)
+        self.assertEqual(self.dispatches,
+                         [(0, "macos-15"), (180, "macos-26"), (540, "macos-15-intel")])
+        self.assertEqual(self.cancelled, [101, 102])
+
+    def test_backup_assigned_after_five_minutes_is_not_cancelled(self):
+        # v0.9.1: macos-26 got a machine 303 seconds after it was queued.
+        self.workers[101] = lambda: (None, self.queued(0))
+        self.workers[102] = lambda: (
+            "success" if self.now >= 1000 else None,
+            dict(self.queued(180), runner_id=45) if self.now >= 483 else self.queued(180))
+        self.assertEqual(self.build(), 102)
+        self.assertEqual(self.cancelled, [101])
+
+    def test_unassigned_failure_moves_on_even_if_job_was_cancelled(self):
         # v0.7.18 attempt 1: the *run* failed but the unassigned *job*
         # was cancelled. This also preserves the manual runner choices.
-        for runner, backup in (("macos-15", "macos-26"), ("macos-26", "macos-15"),
-                               ("macos-15-intel", "macos-15")):
-            with self.subTest(runner=runner):
+        for order in (("macos-15", "macos-26", "macos-15-intel"),
+                      ("macos-26", "macos-15", "macos-15-intel"),
+                      ("macos-15-intel", "macos-15", "macos-26")):
+            with self.subTest(runner=order[0]):
                 self.dispatches.clear()
-                self.workers[101] = lambda: ("failure", dict(self.queued(), status="completed",
-                                                           runner_id=0, conclusion="cancelled"))
-                self.workers[102] = lambda: ("success", None)
-                self.assertEqual(self.build(runner), 102)
-                self.assertEqual(self.dispatches, [(0, runner), (0, backup)])
+                self.workers[101] = self.workers[102] = lambda: ("failure", self.unassigned())
+                self.workers[103] = lambda: ("success", None)
+                self.assertEqual(self.build(order[0]), 103)
+                self.assertEqual(self.dispatches, [(0, runner) for runner in order])
                 self.assertFalse(self.cancelled)
 
     def test_real_failures_user_cancellation_and_unknown_state_never_fall_back(self):
@@ -142,9 +164,17 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(len(self.dispatches), 1)
                 self.assertFalse(self.cancelled)
 
-    def test_failed_backup_does_not_select_a_late_primary_or_retry(self):
+    def test_no_pool_available_does_not_select_a_late_primary_or_retry(self):
         self.workers[101] = lambda: ("success" if self.now > 180 else None, self.queued())
-        self.workers[102] = lambda: ("failure", dict(self.queued(), conclusion="cancelled"))
+        self.workers[102] = self.workers[103] = lambda: ("failure", self.unassigned())
+        with self.assertRaises(RuntimeError):
+            self.build()
+        self.assertEqual(self.dispatches,
+                         [(0, "macos-15"), (180, "macos-26"), (180, "macos-15-intel")])
+
+    def test_real_backup_failure_never_reaches_the_next_pool(self):
+        self.workers[101] = lambda: (None, self.queued())
+        self.workers[102] = lambda: ("failure", dict(self.queued(180), runner_id=9, conclusion="failure"))
         with self.assertRaises(RuntimeError):
             self.build()
         self.assertEqual(self.dispatches, [(0, "macos-15"), (180, "macos-26")])
