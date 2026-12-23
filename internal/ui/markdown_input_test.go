@@ -209,3 +209,28 @@ func TestSentMessageRendersMarkdown(t *testing.T) {
 		t.Fatalf("short message at %v", r)
 	}
 }
+
+// Styling must leave a Chinese input method alone while it composes.
+func TestComposerStylesAroundComposition(t *testing.T) {
+	app := chatTestApp(t)
+	tt, b := composerTester(t, app)
+	tt.Type("- **重点** ")
+	tt.Compose("ni hao", 6)
+	tt.Frame()
+	if app.ai.input != "- **重点** " {
+		t.Fatalf("composition reached the message: %q", app.ai.input)
+	}
+	tt.Compose("", 0)
+	tt.Type("你好")
+	tt.Key(ui.Shift, ui.KeyEnter)
+	tt.Frame()
+	tt.Compose("shi", 3)
+	tt.Frame()
+	tt.Compose("", 0)
+	tt.Type("是")
+	tt.Key(0, ui.KeyEnter)
+	if req := <-b.requests; req.Prompt != "- **重点** 你好\n- 是" {
+		t.Fatalf("sent %q", req.Prompt)
+	}
+	waitForSavedChat(t, app, app.ensureActiveAISession(), 2)
+}
