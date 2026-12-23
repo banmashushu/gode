@@ -64,7 +64,9 @@ jobs:
         run: |
           set -euo pipefail
           go tool mygo vet .
-          # release.yml runs the internal/ui tests in shards next to this build.
+          if [[ -d internal/ui ]]; then
+            CGO_ENABLED=0 go test -count=1 -timeout=20m ./internal/ui/...
+          fi
           PKGS=()
           while IFS= read -r pkg; do
             [[ -n "$pkg" ]] && PKGS+=("$pkg")

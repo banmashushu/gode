@@ -149,42 +149,6 @@ jobs:
           MACOS_RUNNER: ${{ needs.resolve.outputs.macos_runner }}
         run: exec python3 -u scripts/release_macos.py
 
-  # Kept out of release-macos.yml: scripts/release_macos.py requires that
-  # workflow to contain exactly one job.
-  test-ui:
-    name: macOS UI Tests (${{ matrix.shard }})
-    needs: resolve
-    runs-on: ${{ needs.resolve.outputs.macos_runner }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/3", "2/3", "3/3"]
-    env:
-      GOTOOLCHAIN: auto
-      CGO_ENABLED: "0"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.resolve.outputs.commit }}
-          persist-credentials: false
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Run UI tests
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          if [[ -f scripts/ui_test_shard.py ]]; then
-            python3 scripts/ui_test_shard.py "$SHARD"
-          elif [[ "$SHARD" == 1/* ]]; then
-            # Releasing a tag older than the shard script.
-            go test -count=1 ./internal/ui/...
-          fi
-
   build-linux:
     name: Build Linux (amd64)
     needs: resolve
@@ -308,7 +272,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [resolve, test-ui, build-macos, build-linux, build-windows]
+    needs: [resolve, build-macos, build-linux, build-windows]
     runs-on: ubuntu-latest
     permissions:
       actions: read
