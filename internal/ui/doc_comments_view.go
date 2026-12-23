@@ -118,6 +118,7 @@ func (a *App) docCommentOverlay(c *ui.Context, p theme.Palette, dc *docComments,
 		dc.spots[name] = r
 	}
 	clear(dc.drawn)
+	dc.asked = false
 	if dc.settle > 0 {
 		dc.settle--
 		c.AnimationFrame()

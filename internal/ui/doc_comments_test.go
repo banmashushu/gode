@@ -776,3 +776,46 @@ func TestDocCommentKeepsScrollPosition(t *testing.T) {
 	chatClick(t, tt, "隐藏目录")
 	visible("outline closed")
 }
+
+// A pin can only show once its text was drawn, so text scrolled into view has
+// to ask for another frame, other pins in view or not.
+func TestDocCommentPinsAppearWhileScrolling(t *testing.T) {
+	app := chatTestApp(t)
+	text := "# 开头\n\n第一处文字在这里\n\n" + strings.Repeat("一段普通的文字\n\n", 14) + "第二处文字在这里\n"
+	path := openComments(t, app, "long.md", text)
+	for _, quote := range []string{"第一处", "第二处"} {
+		at := strings.Index(text, quote)
+		if _, err := app.addDocComment(path, commentRange{start: at, end: at + len(quote)}, quote, commentMessage{text: "看"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := 0
+	app.testPostUIHook = func(func()) { asked++ }
+	tt := commentTester(app, 900, 470)
+	pins := func() (n int) {
+		for _, s := range tt.Texts() {
+			if s == "查看评论" {
+				n++
+			}
+		}
+		return n
+	}
+	for range 5 {
+		tt.Frame()
+	}
+	if pins() != 1 {
+		t.Fatalf("%d pins with one comment in view: %q", pins(), tt.Texts())
+	}
+	for range 40 {
+		asked = 0
+		tt.Scroll(400, 300, 0, 6)
+		if asked > 0 {
+			tt.Frame()
+			if pins() != 2 {
+				t.Fatalf("%d pins after the frame asked for", pins())
+			}
+			return
+		}
+	}
+	t.Fatalf("the second comment came into view without asking for a frame: %v", findText(t, tt, "第二处文字在这里"))
+}

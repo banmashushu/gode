@@ -59,6 +59,7 @@ type docComments struct {
 	drawn  map[string]ui.Rect // since the last frame, in the window
 	spotOf map[string]int     // thread → the number of its spots
 	settle int                // frames to draw for new spots to be known
+	asked  bool               // for a frame, as a spot came into view
 
 	open         bool // the list of all comments
 	showResolved bool
@@ -287,7 +288,8 @@ func (dc *docComments) spotObject(redraw func()) func(string, float32) (markdown
 			return markdown.InlineObject{}, false
 		}
 		return markdown.InlineObject{Width: .01, Height: size * .8, Depth: size * .2, Draw: func(_ *ui.Painter, r ui.Rect) {
-			if _, known := dc.spots[name]; !known && len(dc.drawn) == 0 {
+			if _, known := dc.spots[name]; !known && !dc.asked {
+				dc.asked = true
 				redraw() // scrolled into view: its pin can only show next
 			}
 			dc.drawn[name] = r
