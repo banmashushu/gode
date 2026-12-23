@@ -80,11 +80,13 @@ jobs:
             ./internal/dap/... \
             ./internal/docfmt/... \
             ./internal/engine/... \
+            ./internal/filereplace/... \
             ./internal/git/... \
             ./internal/gotools/... \
             ./internal/ipc/... \
             ./internal/keymap/... \
             ./internal/lsp/... \
+            ./internal/mcpconfig/... \
             ./internal/mcpserver/... \
             ./internal/plugins/... \
             ./pkg/godeplugin/... \
@@ -104,11 +106,13 @@ jobs:
             ./internal/dap/... \
             ./internal/docfmt/... \
             ./internal/engine/... \
+            ./internal/filereplace/... \
             ./internal/git/... \
             ./internal/gotools/... \
             ./internal/ipc/... \
             ./internal/keymap/... \
             ./internal/lsp/... \
+            ./internal/mcpconfig/... \
             ./internal/mcpserver/... \
             ./internal/plugins/... \
             ./pkg/godeplugin/... \
@@ -151,7 +155,7 @@ jobs:
         run: |
           export GODE_TEST_PROPERTIES_ZIP="$RUNNER_TEMP/properties.zip"
           ./scripts/package-properties-plugin.sh "$GODE_TEST_PROPERTIES_ZIP"
-          go test -race -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/... ./internal/plugins/... ./pkg/godeplugin/... ./examples/plugins/properties/...
+          go test -race -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/engine/... ./internal/filereplace/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpconfig/... ./internal/mcpserver/... ./internal/plugins/... ./pkg/godeplugin/... ./examples/plugins/properties/...
 
       - name: Verify MyGo Linux build
         run: go tool mygo build -platform linux/amd64
@@ -209,7 +213,7 @@ jobs:
         shell: pwsh
         run: |
           $env:CGO_ENABLED = "0"
-          go test -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/keymap/... ./internal/plugins/... ./pkg/godeplugin/... ./examples/plugins/properties/... ./internal/theme/...
+          go test -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/filereplace/... ./internal/keymap/... ./internal/mcpconfig/... ./internal/plugins/... ./pkg/godeplugin/... ./examples/plugins/properties/... ./internal/theme/...
 
       - name: Verify MyGo Windows build
         shell: pwsh

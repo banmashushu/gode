@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gode/internal/filereplace"
 	"gode/internal/lsp"
 	"gode/internal/mcpconfig"
 	"gode/internal/theme"
@@ -912,7 +913,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := filereplace.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}

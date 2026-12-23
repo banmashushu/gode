@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"gode/internal/config"
+	"gode/internal/filereplace"
 	"gode/internal/ipc"
 )
 
@@ -239,7 +240,7 @@ func writeScheduledStateContext(ctx context.Context, dir string, state scheduleS
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return renameReplacing(f.Name(), filepath.Join(dir, "tasks.json"))
+	return filereplace.Rename(f.Name(), filepath.Join(dir, "tasks.json"))
 }
 
 func (s *ScheduledStore) Snapshot() ([]ScheduledTask, []ScheduledRun, error) {

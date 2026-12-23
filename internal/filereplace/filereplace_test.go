@@ -1,4 +1,4 @@
-package ai
+package filereplace
 
 import (
 	"errors"
@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestRetryRename(t *testing.T) {
+func TestRetry(t *testing.T) {
 	other := errors.New("disk full")
 	for _, tc := range []struct {
 		name, goos string
@@ -18,13 +18,13 @@ func TestRetryRename(t *testing.T) {
 	}{
 		{"windows recovers from access denied", "windows", 3, os.ErrPermission, 4, nil},
 		{"windows recovers from sharing violation", "windows", 1, errSharingViolation, 2, nil},
-		{"windows gives up", "windows", 1000, os.ErrPermission, renameRetryLimit, os.ErrPermission},
+		{"windows gives up", "windows", 1000, os.ErrPermission, retryLimit, os.ErrPermission},
 		{"windows reports other errors at once", "windows", 1000, other, 1, other},
 		{"unix never retries", "linux", 1000, os.ErrPermission, 1, os.ErrPermission},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			err := retryRename(tc.goos, func() error {
+			err := retry(tc.goos, func() error {
 				calls++
 				if calls <= tc.failures {
 					return tc.err

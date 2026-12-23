@@ -20,6 +20,8 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/pelletier/go-toml/v2/unstable"
+
+	"gode/internal/filereplace"
 )
 
 var (
@@ -533,17 +535,23 @@ func atomicWriteVerified(
 		}
 	}
 
-	// Final pre-commit version check right before platform atomic replace.
-	preCommit, err := ReadFileVersion(path)
+	// Check the version right before every attempt: whoever holds the file open
+	// on Windows may be saving a change that a retry must not overwrite.
+	err = filereplace.Retry(func() error {
+		preCommit, err := ReadFileVersion(path)
+		if err != nil {
+			return err
+		}
+		if expectedBefore != nil && !preCommit.Equal(*expectedBefore) {
+			return fmt.Errorf("%w: %s", ErrFileModifiedExternally, path)
+		}
+		if err := replaceFileAtomic(tmpPath, path); err != nil {
+			return fmt.Errorf("replace %s: %w", path, err)
+		}
+		return nil
+	})
 	if err != nil {
 		return FileVersion{}, err
-	}
-	if expectedBefore != nil && !preCommit.Equal(*expectedBefore) {
-		return FileVersion{}, fmt.Errorf("%w: %s", ErrFileModifiedExternally, path)
-	}
-
-	if err := replaceFileAtomic(tmpPath, path); err != nil {
-		return FileVersion{}, fmt.Errorf("replace %s: %w", path, err)
 	}
 	cleanupTmp = false
 

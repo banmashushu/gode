@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"gode/internal/filereplace"
 )
 
 // ExecutionState represents the orthogonal execution lifecycle of a TargetSpec.
@@ -1660,7 +1662,7 @@ func writeHubJSONAtomic(path string, v any) error {
 		windowsHubFileMu.Lock()
 		defer windowsHubFileMu.Unlock()
 	}
-	if err := renameReplacing(tmpPath, path); err != nil {
+	if err := filereplace.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}

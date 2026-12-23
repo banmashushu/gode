@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -78,17 +79,19 @@ func TestPatchJSONPreservesInt64RejectsDuplicatesAndZeroDiffNoWrite(t *testing.T
 		t.Fatalf("patched JSON did not remove stale:\n%s", str)
 	}
 
+	// Windows keeps only a read-only bit, so there is no mode to compare there.
+	posixPerms := runtime.GOOS != "windows"
 	// Verify permissions preserved (0640) and backup directory/file secured (0700 / 0600).
 	info, _ := os.Stat(cfgPath)
-	if info.Mode().Perm() != 0o640 {
+	if posixPerms && info.Mode().Perm() != 0o640 {
 		t.Errorf("file perm = %o, want 0640", info.Mode().Perm())
 	}
 	bDirInfo, _ := os.Stat(backupDir)
-	if bDirInfo.Mode().Perm() != 0o700 {
+	if posixPerms && bDirInfo.Mode().Perm() != 0o700 {
 		t.Errorf("backup dir perm = %o, want 0700", bDirInfo.Mode().Perm())
 	}
 	bFileInfo, _ := os.Stat(res.Backup.BackupPath)
-	if bFileInfo.Mode().Perm() != 0o600 {
+	if posixPerms && bFileInfo.Mode().Perm() != 0o600 {
 		t.Errorf("backup file perm = %o, want 0600", bFileInfo.Mode().Perm())
 	}
 

@@ -18,6 +18,7 @@ import (
 	"weak"
 
 	"gode/internal/config"
+	"gode/internal/filereplace"
 	"gode/internal/fsident"
 )
 
@@ -444,7 +445,7 @@ func replaceSessionFile(tmp, path string) error {
 		windowsSessionFiles.Lock()
 		defer windowsSessionFiles.Unlock()
 	}
-	return renameReplacing(tmp, path)
+	return filereplace.Rename(tmp, path)
 }
 
 func removeSessionFile(path string) error {
