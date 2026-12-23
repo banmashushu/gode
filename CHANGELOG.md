@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.9.1 (2026-12-23)
+
+### 中文
+
+> v0.9.0 因自动构建未通过，没有发布安装包。本版本包含 v0.9.0 的全部内容（多 Agent 并行任务工作台、执行目标隔离与草稿恢复等），详见下方 v0.9.0 条目。
+
+- **Windows 修复**：
+  - 修复目录或文件被同名替换后仍被当作原来那个的问题，避免 AI 任务、文件操作或 Git 操作作用到替换后的内容上。
+  - 修复排队中的 Live 任务在轮到执行时，因路径大小写不同被误判为“目录已更换”而中断。
+  - 保存会话、任务和定时计划时，若文件被杀毒软件、索引服务或另一个 Gode 窗口短暂占用，会自动重试，不再直接报错。
+- **Linux 修复**：
+  - 符号链接在删除确认期间被删掉重建时，即使系统复用了同一个 inode 编号也能识别出来，不再误删新的链接。
+- **测试与构建**：
+  - UI 测试更换 `HOME` 后继续使用原有的 Go 编译缓存，本机全量耗时从约 12 分钟降到约 4.5 分钟，测试数量不变。
+  - Linux 与 Windows 的 UI 测试改为分片并行；每个 CI 与发布流程只占用一台 macOS 机器，减少排队。
+
+### English
+
+> v0.9.0 was tagged but never published because its automated build failed. This release includes everything in v0.9.0 (the multi-agent parallel workspace, execution target isolation, draft recovery and more); see the v0.9.0 entry below.
+
+- **Windows fixes**:
+  - Detect a directory or file that was replaced by another of the same name, so AI tasks, file operations and Git operations no longer act on the replacement.
+  - Queued Live tasks are no longer interrupted as "replaced or retargeted" when their turn comes just because the path differs in letter case.
+  - Saving sessions, tasks and schedules now retries when antivirus, an indexer or another Gode window briefly holds the file open, instead of failing straight away.
+- **Linux fixes**:
+  - Recognize a symlink that was deleted and recreated while a delete was being confirmed, even when the system reuses its inode number, so the new link is not deleted by mistake.
+- **Tests & builds**:
+  - UI tests keep the existing Go build cache when they replace `HOME`. A full local run drops from about 12 minutes to about 4.5 with the same tests.
+  - UI tests run in parallel shards on Linux and Windows, and each CI or release workflow uses a single macOS machine to reduce queueing.
+
 ## v0.9.0 (2026-12-22)
 
 ### 中文
@@ -27,7 +57,6 @@
   - **Immutable `GitStagePlan` & Reftable Drift Guards**: Upgraded multi-repo `git_stage` with split command construction, post-`DryRunStage` re-verification, non-blocking pre-launch finalization, typed `index.lock` retry gating across all repos before first mutation, server-side handle ownership/TTL/IPC epoch checks, native Git `files`/`reftable` parsing (`internal/gitidentity`), directory-event drift watches, and process-group cleanup.
 - **Reversible Composer Recovery & Pending Re-Confirmation**:
   - Unified `ComposerDocument` recovery around immutable `ReconfirmOriginKey` identities and render-bound `PendingReconfirmRef` tokens, supporting continuous cross-window refresh migration, true inactive-draft resolution without text duplication, atomic CAS removal rejecting stale clicks, and strict isolation across delete-and-recreate boundaries.
-
 
 ## v0.7.32 (2026-12-22)
 
