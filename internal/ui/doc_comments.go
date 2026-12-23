@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/markdown/parser"
 
+	"gode/internal/ai"
 	"gode/internal/config"
 	"gode/internal/doccomment"
 )
@@ -27,6 +28,8 @@ type docCommentState struct {
 	docs    map[string]*docComments
 	shown   string // the document last previewed
 	options commentMarkdown
+	voice   *commentVoice
+	pick    *attachmentPick
 }
 
 // docComments is what the preview of one document knows of its comments.
@@ -44,19 +47,28 @@ type docComments struct {
 	prose   *markdownProse
 	located []locatedThread
 	ranges  []commentRange
+	merged  []commentRange   // the same, apart
 	marked  string           // the text to show, "" without highlights
 	framed  map[int]bool     // blocks highlighted as a whole
 	covered map[int][]string // block → its threads
-	starts  map[int]string   // block → the first thread that starts there
 	rects   map[int]ui.Rect  // where watched blocks show, in the window
 
-	open         bool // the panel
+	// Where commented text shows, from the document's corner: its start and
+	// end by the spots' names, noted as they are drawn.
+	spots  map[string]ui.Rect
+	drawn  map[string]ui.Rect // since the last frame, in the window
+	spotOf map[string]int     // thread → the number of its spots
+	settle int                // frames to draw for new spots to be known
+
+	open         bool // the list of all comments
 	showResolved bool
-	active       string
-	reveal       string // a card to scroll to
+	unfolded     string // a comment shown in the list, as its text isn't in the document
+	active       string // the comment open at its text
+	popup        commentPopup
 	deleting     string
 	draft        *commentDraft
 	replies      map[string]*commentBox
+	seen         map[string]string // thread → the last entry the user saw
 
 	selecting bool
 	pointer   bool // the selection was made with it
@@ -64,6 +76,16 @@ type docComments struct {
 	selection string
 	pick      *commentPick
 }
+
+// commentPopup is the box open over the document.
+type commentPopup struct {
+	id     string
+	placed bool
+	above  bool // of the text, when there is no room below
+	waited int  // frames without knowing where the text is
+}
+
+const draftThread = "draft" // the comment being written, among threads
 
 type locatedThread struct {
 	doccomment.Thread
@@ -94,18 +116,23 @@ type commentBox struct {
 	focus          bool
 	submit, cancel bool
 
+	files     []ai.ContextAttachment
+	queue     bool   // the message goes to the agents it mentions
+	mentioned string // whom queue was last set for
+
 	offered []string // agents to pick for the @ being typed
 	choice  int
 	chosen  string
 	refused string // the text when Escape closed the list
-	mention string // what the box was filled with, for the agent in the thread
-	since   string // the entry it was filled after
+	since   string // the entry the box was filled after
 	toEnd   bool
 }
 
-// unsent reports text the user would miss.
-func (b *commentBox) unsent() bool {
-	return strings.TrimSpace(b.text) != "" && b.text != b.mention
+// commentMessage is what the user adds to a comment.
+type commentMessage struct {
+	text  string
+	files []ai.ContextAttachment
+	note  bool // for no agent, whomever it mentions
 }
 
 var (
@@ -132,7 +159,10 @@ func (a *App) docCommentsAt(path string) *docComments {
 	st := &a.docComments
 	dc := st.docs[path]
 	if dc == nil {
-		dc = &docComments{path: path, rects: make(map[int]ui.Rect), replies: make(map[string]*commentBox)}
+		dc = &docComments{
+			path: path, rects: make(map[int]ui.Rect), replies: make(map[string]*commentBox), seen: make(map[string]string),
+			spots: make(map[string]ui.Rect), drawn: make(map[string]ui.Rect), spotOf: make(map[string]int),
+		}
 		if st.docs == nil {
 			st.docs = make(map[string]*docComments)
 		}
@@ -221,26 +251,73 @@ func (dc *docComments) sync(text string, ext parser.Extensions, prose *markdownP
 
 func (dc *docComments) highlight() {
 	dc.ranges, dc.marked, dc.framed = nil, "", nil
-	dc.covered, dc.starts = make(map[int][]string), make(map[int]string)
-	for _, th := range dc.located {
-		if th.Resolved || th.match == doccomment.Lost {
-			continue
+	dc.covered = make(map[int][]string)
+	add := func(id string, r commentRange) {
+		if dc.spotOf[id] == 0 {
+			dc.spotOf[id] = len(dc.spotOf) + 1
 		}
-		dc.ranges = append(dc.ranges, commentRange{start: th.start, end: th.end, block: th.Anchor.Block})
-		for i, block := range dc.blocksIn(th.start, th.end) {
-			if i == 0 && dc.starts[block] == "" {
-				dc.starts[block] = th.ID
-			}
-			dc.covered[block] = append(dc.covered[block], th.ID)
+		r.spot = dc.spotOf[id]
+		dc.ranges = append(dc.ranges, r)
+		for _, block := range dc.blocksIn(r.start, r.end) {
+			dc.covered[block] = append(dc.covered[block], id)
+		}
+	}
+	for _, th := range dc.located {
+		if !th.Resolved && th.match != doccomment.Lost {
+			add(th.ID, commentRange{start: th.start, end: th.end, block: th.Anchor.Block})
 		}
 	}
 	if dc.draft != nil && !dc.draft.lost {
-		dc.ranges = append(dc.ranges, dc.draft.at)
+		add(draftThread, dc.draft.at)
 	}
 	if dc.src != nil && len(dc.ranges) > 0 {
 		dc.marked, dc.framed = dc.src.mark(dc.ranges)
 	}
-	dc.ranges = mergeRanges(dc.ranges)
+	dc.merged = mergeRanges(dc.ranges)
+	clear(dc.spots)
+	clear(dc.drawn)
+	dc.settle = 3
+}
+
+// spotObject makes the marks of spots objects that note where they are drawn.
+func (dc *docComments) spotObject(redraw func()) func(string, float32) (markdown.InlineObject, bool) {
+	return func(tex string, size float32) (markdown.InlineObject, bool) {
+		name, ok := strings.CutPrefix(tex, spotMark)
+		if !ok {
+			return markdown.InlineObject{}, false
+		}
+		return markdown.InlineObject{Width: .01, Height: size * .8, Depth: size * .2, Draw: func(_ *ui.Painter, r ui.Rect) {
+			if _, known := dc.spots[name]; !known && len(dc.drawn) == 0 {
+				redraw() // scrolled into view: its pin can only show next
+			}
+			dc.drawn[name] = r
+		}}, true
+	}
+}
+
+// place returns where the text of a thread shows, from the document's corner.
+func (dc *docComments) place(id string, origin ui.Rect) (start, end ui.Rect, ok bool) {
+	n := strconv.Itoa(dc.spotOf[id])
+	start, ok = dc.spots["s"+n]
+	if end, known := dc.spots["e"+n]; ok && known {
+		return start, end, true
+	}
+	i := slices.IndexFunc(dc.ranges, func(r commentRange) bool { return r.spot == dc.spotOf[id] && r.spot > 0 })
+	if i < 0 {
+		return start, end, false
+	}
+	blocks := dc.blocksIn(dc.ranges[i].start, dc.ranges[i].end)
+	if len(blocks) == 0 || !dc.framed[blocks[0]] {
+		return start, end, false
+	}
+	first, known := dc.rects[blocks[0]]
+	last, ok := dc.rects[blocks[len(blocks)-1]]
+	if !known || !ok {
+		return start, end, false
+	}
+	right := first.X - origin.X + first.W - 16
+	start = ui.Rect{X: right, Y: first.Y - origin.Y}
+	return start, ui.Rect{X: right, Y: last.Y - origin.Y, H: min(last.H, 180)}, true
 }
 
 // blocksIn returns the blocks the view shows of a range, in order.
@@ -357,9 +434,10 @@ func (dc *docComments) box(thread string) *commentBox {
 	return b
 }
 
-// show opens the panel at a thread.
+// show opens a thread at its text.
 func (dc *docComments) show(thread string) {
-	dc.open, dc.active, dc.reveal, dc.deleting = true, thread, thread, ""
+	dc.active, dc.popup, dc.deleting = thread, commentPopup{id: thread}, ""
+	dc.settle = max(dc.settle, 1)
 }
 
 // updateDocComments stores a change, together with anchors that followed
@@ -408,11 +486,11 @@ func (a *App) flushDocComments(path string) {
 func (a *App) releaseDocComments(path string) {
 	a.flushDocComments(path)
 	dc := a.docComments.docs[path]
-	if dc == nil || dc.draft != nil && dc.draft.box.unsent() {
+	if dc == nil || dc.draft != nil && a.unsentComment(&dc.draft.box) {
 		return
 	}
 	for _, b := range dc.replies {
-		if b.unsent() {
+		if a.unsentComment(b) {
 			return
 		}
 	}
@@ -421,7 +499,7 @@ func (a *App) releaseDocComments(path string) {
 
 // addDocComment comments on a range of the text the preview shows, which the
 // buffer may be ahead of.
-func (a *App) addDocComment(path string, at commentRange, display, text string) (string, error) {
+func (a *App) addDocComment(path string, at commentRange, display string, m commentMessage) (string, error) {
 	dc := a.docCommentsAt(path)
 	src := dc.text
 	if tab := a.tabs[path]; tab != nil && tab.doc != nil {
@@ -435,17 +513,14 @@ func (a *App) addDocComment(path string, at commentRange, display, text string) 
 	if match == doccomment.Lost {
 		return "", errTextGone
 	}
-	now := time.Now()
-	th := doccomment.Thread{
-		ID: newCommentID(), Anchor: anchor, CreatedAt: now,
-		Entries: []doccomment.Entry{{ID: newCommentID(), Text: strings.TrimSpace(text), CreatedAt: now}},
-	}
+	entry := m.entry()
+	th := doccomment.Thread{ID: newCommentID(), Anchor: anchor, CreatedAt: entry.CreatedAt, Entries: []doccomment.Entry{entry}}
 	err := a.updateDocComments(path, func(f *doccomment.File) error {
 		f.Threads = append(f.Threads, th)
 		return nil
 	})
 	if err == nil {
-		a.askDocCommentAgents(path, th.ID, th.Entries[0].Text)
+		a.askDocCommentAgents(path, th.ID, m)
 	}
 	return th.ID, err
 }
@@ -462,13 +537,18 @@ func (a *App) changeDocComment(path, thread string, fn func(*doccomment.Thread))
 	})
 }
 
-func (a *App) replyDocComment(path, thread, text string) error {
-	text = strings.TrimSpace(text)
-	err := a.changeDocComment(path, thread, func(th *doccomment.Thread) {
-		th.Entries = append(th.Entries, doccomment.Entry{ID: newCommentID(), Text: text, CreatedAt: time.Now()})
-	})
+func (m commentMessage) entry() doccomment.Entry {
+	e := doccomment.Entry{ID: newCommentID(), Text: strings.TrimSpace(m.text), CreatedAt: time.Now()}
+	for _, f := range m.files {
+		e.Files = append(e.Files, doccomment.Attached{Label: f.Label, Path: cmp.Or(f.Path, f.ImagePath)})
+	}
+	return e
+}
+
+func (a *App) replyDocComment(path, thread string, m commentMessage) error {
+	err := a.changeDocComment(path, thread, func(th *doccomment.Thread) { th.Entries = append(th.Entries, m.entry()) })
 	if err == nil {
-		a.askDocCommentAgents(path, thread, text)
+		a.askDocCommentAgents(path, thread, m)
 	}
 	return err
 }
@@ -531,5 +611,8 @@ func (a *App) renameDocComments(oldAbs, newAbs string, dir bool) {
 	}
 	if to, ok := remapMovedAbsPath(st.shown, oldAbs, newAbs, dir); ok {
 		st.shown = to
+	}
+	for _, run := range a.ownCommentRuns() {
+		run.path, _ = remapMovedAbsPath(run.path, oldAbs, newAbs, dir)
 	}
 }

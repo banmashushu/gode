@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/transfer"
@@ -174,7 +175,7 @@ func (p *markdownProse) render(c *ui.Context, root ui.Element, opts *markdown.Op
 			}
 			page.Children(func() {
 				for i := start; i < end; i++ {
-					el := p.paragraph(c, th, i, dc)
+					el := p.paragraph(c, th, i, dc, root.Bounds())
 					p.ids[el.ID()] = i
 					if i == jump {
 						el.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
@@ -192,7 +193,7 @@ func (p *markdownProse) render(c *ui.Context, root ui.Element, opts *markdown.Op
 }
 
 // Match MyGo's spacing between adjacent top-level blocks, also across pages.
-func (p *markdownProse) paragraph(c *ui.Context, th *markdown.Theme, i int, dc *docComments) ui.Element {
+func (p *markdownProse) paragraph(c *ui.Context, th *markdown.Theme, i int, dc *docComments, origin ui.Rect) ui.Element {
 	b := p.blocks[i]
 	gap := th.BlockSpacing
 	if i > 0 && p.blocks[i-1].level > 0 {
@@ -205,12 +206,29 @@ func (p *markdownProse) paragraph(c *ui.Context, th *markdown.Theme, i int, dc *
 		gap = max(gap, h.Top)
 	}
 	spans := []ui.Span{span}
-	if dc != nil && len(dc.ranges) > 0 && overlaps(dc.ranges, b.body, b.end) {
-		spans = p.highlight(span, b, dc.ranges, th.Mark)
+	if dc != nil && overlaps(dc.merged, b.body, b.end) {
+		spans = p.highlight(span, b, dc.merged, th.Mark)
 	}
 	el := ui.RichText(c.Key(i), spans...)
 	if dc != nil && len(dc.covered[i]) > 0 {
-		dc.rects[i] = el.Bounds()
+		r := el.Bounds()
+		dc.rects[i] = r
+		for _, at := range dc.ranges {
+			if r.W <= 0 || at.start >= b.end || at.end <= b.body {
+				continue
+			}
+			before := span
+			before.Text = p.source[b.body:max(at.start, b.body)]
+			x, _ := c.MeasureText(0, before)
+			if x > r.W { // on a later line
+				x = 0
+			}
+			n := strconv.Itoa(at.spot)
+			if at.start >= b.body {
+				dc.spots["s"+n] = ui.Rect{X: r.X - origin.X + x, Y: r.Y - origin.Y}
+			}
+			dc.spots["e"+n] = ui.Rect{X: r.X - origin.X + x, Y: r.Y - origin.Y, H: r.H}
+		}
 	}
 	if b.level > 0 {
 		el.Role(ui.RoleHeading).Level(b.level)

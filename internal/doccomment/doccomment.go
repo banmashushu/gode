@@ -19,15 +19,22 @@ type Thread struct {
 // Entry is one message of a thread: the user's, or an agent's when Backend
 // is set.
 type Entry struct {
-	ID          string    `json:"id"`
-	Text        string    `json:"text"`
-	Backend     string    `json:"backend,omitempty"`
-	BackendName string    `json:"backend_name,omitempty"`
-	SessionID   string    `json:"session_id,omitempty"`
-	MessageID   string    `json:"message_id,omitempty"` // the prompt this entry answers
-	Error       string    `json:"error,omitempty"`
-	Done        bool      `json:"done,omitempty"` // an agent's reply is complete
-	CreatedAt   time.Time `json:"created_at"`
+	ID          string     `json:"id"`
+	Text        string     `json:"text"`
+	Backend     string     `json:"backend,omitempty"`
+	BackendName string     `json:"backend_name,omitempty"`
+	SessionID   string     `json:"session_id,omitempty"`
+	MessageID   string     `json:"message_id,omitempty"` // the prompt this entry answers
+	Error       string     `json:"error,omitempty"`
+	Done        bool       `json:"done,omitempty"` // an agent's reply is complete
+	Files       []Attached `json:"files,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+}
+
+// Attached is a file that goes with a message, where it is on disk.
+type Attached struct {
+	Label string `json:"label"`
+	Path  string `json:"path"`
 }
 
 // File holds the comments of one document.

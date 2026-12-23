@@ -6,15 +6,18 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/ai"
 	"gode/internal/doccomment"
 	"gode/internal/engine"
+	"gode/internal/voice"
 )
 
 // commentBackend answers with run, or with a fixed text.
@@ -51,6 +54,23 @@ func waitFrame(t *testing.T, tt *ui.Tester, what string, ok func() bool) {
 	}
 }
 
+// uiCalls collects what background work posts to the UI, for the test to run
+// between frames.
+func uiCalls(app *App) (run func()) {
+	calls := make(chan func(), 64)
+	app.testPostUIHook = func(f func()) { calls <- f }
+	return func() {
+		for {
+			select {
+			case f := <-calls:
+				f()
+			default:
+				return
+			}
+		}
+	}
+}
+
 func nextRequest(t *testing.T, b *commentBackend) ai.TurnRequest {
 	t.Helper()
 	select {
@@ -63,14 +83,25 @@ func nextRequest(t *testing.T, b *commentBackend) ai.TurnRequest {
 }
 
 func TestDocCommentMentions(t *testing.T) {
-	backends := []ai.Backend{
-		&echoBackend{id: "short", name: "Claude"}, &echoBackend{id: "long", name: "Claude Code"}, &echoBackend{id: "codex", name: "Codex"},
+	agents := nameCommentAgents([]ai.Backend{
+		&echoBackend{id: "claude", name: "Claude Code"}, &echoBackend{id: "codex", name: "Codex"},
+		&echoBackend{id: "one", name: "Gemini CLI"}, &echoBackend{id: "two", name: "Gemini API"}, &echoBackend{id: "helper", name: "本地助手"},
+	})
+	var names []string
+	for _, a := range agents {
+		names = append(names, a.name)
+	}
+	// Short names, unless two agents would share one.
+	if got := strings.Join(names, ","); got != "Claude,Codex,Gemini CLI,Gemini API,本地助手" {
+		t.Fatalf("agents are called %s", got)
 	}
 	for text, want := range map[string]string{
-		"@Claude Code 看下":               "long",
-		"@claude 看下":                    "short",
+		"@Claude Code 看下":               "claude",
+		"@claude 看下":                    "claude",
+		"@Gemini API 看下":                "two",
+		"让@本地助手看下":                      "helper",
 		"请@Codex看下":                     "codex",
-		"@Codex 和 @Claude Code，@Codex？": "codex long",
+		"@Codex 和 @Claude Code，@Codex？": "codex claude",
 		"a@Claude":                      "",
 		"@Claudette":                    "",
 		"发到 x.Codex@Codex.com":          "",
@@ -78,8 +109,8 @@ func TestDocCommentMentions(t *testing.T) {
 		"（@Codex）":                      "codex",
 	} {
 		var got []string
-		for _, b := range docCommentMentions(text, backends) {
-			got = append(got, b.ID())
+		for _, a := range docCommentMentions(text, agents) {
+			got = append(got, a.ID())
 		}
 		if strings.Join(got, " ") != want {
 			t.Errorf("%q mentions %q, want %q", text, got, want)
@@ -161,8 +192,7 @@ func TestDocCommentPicksAgentWithKeys(t *testing.T) {
 	b := agentBackend(app, "two", "ZZ Two")
 	openComments(t, app, "retry.md", retryDoc)
 	tt := commentTester(app, 1100, 700)
-	dragText(t, app, tt, findText(t, tt, retryPara), 5, 9)
-	chatClick(t, tt, "评论")
+	openDraft(t, app, tt, retryPara, 5, 9)
 	tt.Type("请@zz")
 	tt.Frame()
 	if !tt.HasText("ZZ One") || !tt.HasText("ZZ Two") {
@@ -232,7 +262,7 @@ func TestDocCommentReadOnlyFile(t *testing.T) {
 		t.Fatalf("expected an external read-only document: %+v", tab)
 	}
 	at := strings.Index(retryDoc, "三次")
-	if _, err := app.addDocComment(tab.doc.AbsPath, commentRange{start: at, end: at + 6}, "三次", "@Fake 改一下"); err != nil {
+	if _, err := app.addDocComment(tab.doc.AbsPath, commentRange{start: at, end: at + 6}, "三次", commentMessage{text: "@Fake 改一下"}); err != nil {
 		t.Fatal(err)
 	}
 	req := nextRequest(t, b)
@@ -259,6 +289,7 @@ func TestDocCommentInterruptedReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt := commentTester(app, 1100, 700)
+	tt.Frame()
 	chatClick(t, tt, "查看评论")
 	waitFrame(t, tt, "the interruption", func() bool { return tt.HasText("回复中断") })
 	chatClick(t, tt, "重试")
@@ -291,9 +322,6 @@ func TestDocCommentStopAndDelete(t *testing.T) {
 	comment(t, app, tt, retryPara, 5, 9, "@Fake 为什么？")
 	<-started
 	waitFrame(t, tt, "live text", func() bool { return tt.HasText("想一想") && tt.HasText("正在回复") })
-	if _, ok := tt.Find("回复"); ok {
-		t.Fatal("offered to reply while the agent is at it")
-	}
 	chatClick(t, tt, "停止回复")
 	<-cancelled
 	waitFrame(t, tt, "the stop", func() bool { return tt.HasText("已停止") && !tt.HasText("正在回复") })
@@ -380,6 +408,7 @@ func TestDocCommentOtherWindowWaits(t *testing.T) {
 	other.openFileTab(path)
 	other.mdPreviewMode = 1
 	ot := commentTester(other, 1100, 700)
+	ot.Frame()
 	chatClick(t, ot, "查看评论")
 	ot.Frame()
 	if !ot.HasText("正在回复") || ot.HasText("回复中断") {
@@ -390,47 +419,261 @@ func TestDocCommentOtherWindowWaits(t *testing.T) {
 	waitFrame(t, ot, "the reply in the other window", func() bool { return ot.HasText("答完了") })
 }
 
-func TestDocCommentRetryWaitsForRunningReply(t *testing.T) {
-	app := chatTestApp(t)
-	b := agentBackend(app, "fake", "Fake")
-	release := make(chan struct{})
-	b.run = func(_ context.Context, req ai.TurnRequest, emit func(ai.Event)) error {
-		if strings.Contains(req.Prompt, "问题一") && len(req.History) == 0 {
-			return os.ErrDeadlineExceeded
+// gate is a backend that answers one request at a time, when told to.
+type gate struct {
+	*commentBackend
+	active, most atomic.Int32
+	release      chan string
+}
+
+func gatedBackend(app *App, id, name string) *gate {
+	g := &gate{commentBackend: agentBackend(app, id, name), release: make(chan string)}
+	g.run = func(ctx context.Context, _ ai.TurnRequest, emit func(ai.Event)) error {
+		g.most.Store(max(g.most.Load(), g.active.Add(1)))
+		defer g.active.Add(-1)
+		select {
+		case answer := <-g.release:
+			if answer == "" {
+				return os.ErrDeadlineExceeded
+			}
+			emit(ai.Event{Kind: ai.EventTextDelta, Text: answer})
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		<-release
-		answer := "回答二"
-		if strings.HasSuffix(req.Prompt, "问题一") {
-			answer = "回答一"
-		}
-		emit(ai.Event{Kind: ai.EventTextDelta, Text: answer})
-		return nil
 	}
+	return g
+}
+
+func answers(t *testing.T, app *App, path string) string {
+	t.Helper()
+	var out []string
+	for _, th := range storedThreads(t, app, path) {
+		for _, e := range th.Entries {
+			if e.Backend != "" {
+				out = append(out, e.Text+e.Error)
+			}
+		}
+	}
+	return strings.Join(out, "|")
+}
+
+// Requests on one document are answered in turn: two agents editing one file
+// at once would mix their edits.
+func TestDocCommentRequestsQueue(t *testing.T) {
+	app := chatTestApp(t)
+	one, two := gatedBackend(app, "one", "One"), gatedBackend(app, "two", "Two")
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	comment(t, app, tt, retryPara, 5, 9, "@One 第一问")
+	nextRequest(t, one.commentBackend)
+	// The next question in the same comment waits for the answer to this one.
+	tt.Type("第二问")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	comment(t, app, tt, "写入本地文件", 0, 4, "@Two 第三问")
+	waitFrame(t, tt, "the queue", func() bool { return tt.HasText("排队中") })
+	if len(one.requests)+len(two.requests) != 0 {
+		t.Fatal("asked before its turn")
+	}
+	one.release <- "答一"
+	waitFrame(t, tt, "the second question", func() bool { return len(one.requests) == 1 })
+	if req := nextRequest(t, one.commentBackend); !strings.Contains(req.Prompt, "第二问") || !strings.Contains(req.Attachments[0].Content, "答一") {
+		t.Fatalf("second request %q", req.Prompt)
+	}
+	one.release <- "答二"
+	waitFrame(t, tt, "the third question", func() bool { return len(two.requests) == 1 })
+	nextRequest(t, two.commentBackend)
+	two.release <- "答三"
+	waitFrame(t, tt, "all answers", func() bool { return answers(t, app, path) == "答一|答二|答三" })
+	if one.most.Load() > 1 || two.most.Load() > 1 {
+		t.Fatal("requests overlapped")
+	}
+}
+
+func TestDocCommentQueueCancelAndRetry(t *testing.T) {
+	app := chatTestApp(t)
+	g := gatedBackend(app, "fake", "Fake")
 	path := openComments(t, app, "retry.md", retryDoc)
 	tt := commentTester(app, 1100, 700)
 	comment(t, app, tt, retryPara, 5, 9, "@Fake 问题一")
-	nextRequest(t, b)
+	nextRequest(t, g.commentBackend)
+	g.release <- "" // fails
 	waitFrame(t, tt, "the failure", func() bool { return tt.HasText("重试") && !tt.HasText("正在回复") })
 	tt.Type("问题二")
-	tt.Key(ui.Cmd, ui.KeyEnter)
-	nextRequest(t, b)
-	waitFrame(t, tt, "the second question", func() bool { return tt.HasText("正在回复") })
-	if _, ok := tt.Find("重试"); ok {
-		t.Fatal("offers to retry while a reply is on its way")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	nextRequest(t, g.commentBackend)
+	chatClick(t, tt, "重试") // of the first, behind the second
+	waitFrame(t, tt, "the retry in line", func() bool { return tt.HasText("排队中") })
+	g.release <- "回答二"
+	waitFrame(t, tt, "the retry", func() bool { return len(g.requests) == 1 })
+	if req := nextRequest(t, g.commentBackend); !strings.Contains(req.Prompt, "问题一") {
+		t.Fatalf("retried with %q", req.Prompt)
 	}
-	// Another window, or a key pressed before the frame, may still ask.
-	entries := storedThreads(t, app, path)[0].Entries
-	app.retryDocCommentReply(path, storedThreads(t, app, path)[0].ID, entries[1].ID)
-	close(release)
-	waitFrame(t, tt, "the second answer", func() bool { return tt.HasText("回答二") && !tt.HasText("正在回复") })
-	chatClick(t, tt, "重试")
-	waitFrame(t, tt, "the first answer", func() bool { return tt.HasText("回答一") && !tt.HasText("正在回复") })
-	answers := map[string]int{}
-	for _, e := range storedThreads(t, app, path)[0].Entries {
-		answers[e.Text]++
+	box := app.docCommentsAt(path).box(storedThreads(t, app, path)[0].ID)
+	box.focus, box.toEnd = true, true
+	tt.Frame()
+	tt.Frame()
+	tt.Type("问题三")
+	tt.Key(0, ui.KeyEnter)
+	waitFrame(t, tt, "the third in line", func() bool { return tt.HasText("排队中") })
+	chatClick(t, tt, "取消排队")
+	g.release <- "回答一"
+	waitFrame(t, tt, "the answers", func() bool { return !tt.HasText("正在回复") && !tt.HasText("排队中") })
+	for range 3 {
+		tt.Frame()
 	}
-	if answers["回答一"] != 1 || answers["回答二"] != 1 {
-		t.Fatalf("entries %+v", answers)
+	if len(g.requests) != 0 {
+		t.Fatal("a cancelled request was sent")
+	}
+	if got := answers(t, app, path); strings.Count(got, "回答一") != 1 || strings.Count(got, "回答二") != 1 || !strings.Contains(got, replyStopped) {
+		t.Fatalf("answers %q", got)
+	}
+}
+
+// Deleting a comment lets the next one have its turn.
+func TestDocCommentDeleteAdvancesQueue(t *testing.T) {
+	app := chatTestApp(t)
+	g := gatedBackend(app, "fake", "Fake")
+	openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	comment(t, app, tt, "写入本地文件", 0, 4, "@Fake 第一问")
+	nextRequest(t, g.commentBackend)
+	comment(t, app, tt, retryPara, 5, 9, "@Fake 第二问")
+	first := app.docCommentsAt(app.activeAbs).file.Threads[0].ID
+	if err := app.deleteDocComment(app.activeAbs, first); err != nil {
+		t.Fatal(err)
+	}
+	waitFrame(t, tt, "the next request", func() bool { return len(g.requests) == 1 })
+	g.release <- "好"
+	waitFrame(t, tt, "its answer", func() bool { return !tt.HasText("正在回复") })
+}
+
+func TestDocCommentQueueForAgent(t *testing.T) {
+	app := chatTestApp(t)
+	b := agentBackend(app, "fake", "Fake")
+	other := agentBackend(app, "other", "Other")
+	app.cfg.AI.DefaultBackend = "fake"
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	open := func() *commentBox {
+		t.Helper()
+		dragText(t, app, tt, findText(t, tt, retryPara), 5, 9)
+		chatClick(t, tt, "评论")
+		tt.Frame()
+		return &app.docCommentsAt(path).draft.box
+	}
+	box := open()
+	if box.text != "@Fake " || !box.queue || !tt.HasText("交给 Fake 处理") {
+		t.Fatalf("opened with %q, queue %v: %q", box.text, box.queue, tt.Texts())
+	}
+	// A box with nothing but the mention has nothing to send.
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if len(storedThreads(t, app, path)) != 0 {
+		t.Fatal("sent an empty comment")
+	}
+	tt.Type("只是记一下")
+	chatClick(t, tt, "交给 Fake 处理")
+	if box.queue || box.text != "@Fake 只是记一下" {
+		t.Fatalf("unchecking left %q, queue %v", box.text, box.queue)
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	tt.Frame()
+	if n := len(storedThreads(t, app, path)[0].Entries); n != 1 || len(b.requests) != 0 {
+		t.Fatalf("%d entries, %d requests for a note", n, len(b.requests))
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	box = open()
+	box.text = "没有点名"
+	tt.Frame()
+	tt.Frame()
+	if box.queue {
+		t.Fatal("removing the mention left the request on")
+	}
+	chatClick(t, tt, "交给 Fake 处理")
+	tt.Frame()
+	if box.text != "@Fake 没有点名" || !box.queue {
+		t.Fatalf("checking gave %q, queue %v", box.text, box.queue)
+	}
+	box.text = "@Other 换你看"
+	tt.Frame()
+	tt.Frame()
+	if !tt.HasText("交给 Other 处理") || !box.queue {
+		t.Fatalf("other agent: queue %v, %q", box.queue, tt.Texts())
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	nextRequest(t, other)
+	waitFrame(t, tt, "the reply", func() bool { return tt.HasText("好的") && !tt.HasText("正在回复") })
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if box = open(); box.text != "@Other " {
+		t.Fatalf("the next comment starts with %q, not the agent used last", box.text)
+	}
+}
+
+func TestDocCommentAttachments(t *testing.T) {
+	app := chatTestApp(t)
+	b := agentBackend(app, "fake", "Fake")
+	note := filepath.Join(t.TempDir(), "limits.txt")
+	if err := os.WriteFile(note, []byte("网关超时 10 秒"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	posted := uiCalls(app)
+	app.ai.fileDialog = func(mygo.OpenDialogOptions) ([]string, error) { return []string{note}, nil }
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	box := openDraft(t, app, tt, retryPara, 5, 9)
+	tt.Type("@Fake 按附件核对")
+	chatClick(t, tt, "添加附件")
+	waitFrame(t, tt, "the attachment", func() bool {
+		posted()
+		return len(box.files) == 1 && tt.HasText("limits.txt")
+	})
+	if len(app.ai.attachments) != 0 {
+		t.Fatal("the attachment went to the chat")
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	req := nextRequest(t, b)
+	if len(req.Attachments) != 2 || !strings.Contains(req.Attachments[1].Content+req.Attachments[1].Path, "limits.txt") && !strings.Contains(req.Attachments[1].Content, "网关超时") {
+		t.Fatalf("attachments %+v", req.Attachments)
+	}
+	waitFrame(t, tt, "the reply", func() bool { return tt.HasText("好的") && !tt.HasText("正在回复") })
+	if e := storedThreads(t, app, path)[0].Entries[0]; len(e.Files) != 1 || e.Files[0].Path != note {
+		t.Fatalf("stored %+v", e)
+	}
+	if !tt.HasText("limits.txt") {
+		t.Fatalf("attachment not shown: %q", tt.Texts())
+	}
+}
+
+func TestDocCommentVoice(t *testing.T) {
+	app := chatTestApp(t)
+	posted := uiCalls(app)
+	app.ai.voiceRunner = func(_ context.Context, stop <-chan struct{}, report func(voice.Status)) (string, error) {
+		report(voice.Status{Phase: voice.Recording})
+		<-stop
+		return "说出来的评论", nil
+	}
+	openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	box := openDraft(t, app, tt, retryPara, 5, 9)
+	tt.Type("先写一点")
+	chatClick(t, tt, "语音输入")
+	waitFrame(t, tt, "recording", func() bool { posted(); return tt.HasText("停止并转写") })
+	if app.ai.voice != nil {
+		t.Fatal("the chat took the recording")
+	}
+	chatClick(t, tt, "停止并转写")
+	waitFrame(t, tt, "the transcript", func() bool { posted(); return box.text == "先写一点 说出来的评论" })
+	if app.ai.input != "" {
+		t.Fatalf("the chat got %q", app.ai.input)
 	}
 }
 
@@ -467,7 +710,7 @@ func TestDocCommentUnstorableReplyDoesNotFlood(t *testing.T) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := app.replyDocComment(path, app.docCommentsAt(path).file.Threads[0].ID, "谢谢"); err != nil {
+	if err := app.replyDocComment(path, app.docCommentsAt(path).file.Threads[0].ID, commentMessage{text: "谢谢"}); err != nil {
 		t.Fatal(err)
 	}
 	if e := storedThreads(t, app, path)[0].Entries; len(e) != 3 || !e[1].Done || e[1].Text != "答完了" {

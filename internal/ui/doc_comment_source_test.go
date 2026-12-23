@@ -197,6 +197,21 @@ func TestCommentSourceMark(t *testing.T) {
 			t.Errorf("%q in %q → %q framed %v, want %q", tt.sel, tt.src, got, framed, tt.want)
 		}
 	}
+	// Spots tell where each comment starts and ends, within others too.
+	for _, tt := range []struct {
+		src  string
+		at   []commentRange
+		want string
+	}{
+		{"重试三次后放弃", []commentRange{{start: 6, end: 12, spot: 1}}, `重试\(gode:s1\)<mark >三次</mark >\(gode:e1\)后放弃`},
+		{"重试三次后放弃", []commentRange{{start: 0, end: 12, spot: 1}, {start: 6, end: 15, spot: 2}}, `\(gode:s1\)<mark >重试\(gode:s2\)三次\(gode:e1\)后</mark >\(gode:e2\)放弃`},
+		{"是**重要**的", []commentRange{{start: 5, end: 8, spot: 3}}, `是\(gode:s3\)<mark >**重要**</mark >\(gode:e3\)的`},
+		{"甲\n\n乙", []commentRange{{start: 0, end: 8, spot: 4}}, "\\(gode:s4\\)<mark >甲</mark >\n\n<mark >乙</mark >\\(gode:e4\\)"},
+	} {
+		if got, _ := newCommentSource(tt.src, previewExtensions).mark(tt.at); got != tt.want {
+			t.Errorf("%q → %q, want %q", tt.src, got, tt.want)
+		}
+	}
 	s := newCommentSource("重试三次后放弃", previewExtensions)
 	if got, _ := s.mark([]commentRange{markRange(s.src, "重试三次", false), markRange(s.src, "三次后", false)}); got != "<mark >重试三次后</mark >放弃" {
 		t.Errorf("overlapping comments → %q", got)
@@ -219,7 +234,7 @@ func TestCommentSourceMarkKeepsDocuments(t *testing.T) {
 				for mid < b.End && !utf8Start(src.src, mid) {
 					mid++
 				}
-				all = append(all, commentRange{start: mid, end: b.End})
+				all = append(all, commentRange{start: mid, end: b.End, spot: len(all) + 1})
 			}
 		}
 		marked, framed := src.mark(all)

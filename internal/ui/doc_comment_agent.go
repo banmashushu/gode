@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -19,17 +21,27 @@ import (
 	"gode/internal/theme"
 )
 
-// commentRun is an agent at work on a comment. Runs are known to every window
-// of the app, as they share the comments but not their agents.
+// commentRun is a request to an agent, waiting for its turn or at work. Runs
+// are known to every window of the app, as they share the comments but not
+// their agents.
 type commentRun struct {
-	mgr                   *ai.Manager
-	path, thread, session string
-	stopped               bool
+	mgr          *ai.Manager
+	path, thread string
+	backend      string
+	message      commentMessage
+	seq          uint64
+
+	started bool
+	session string
+	prompt  string // the message of the conversation it was sent as
+	stopped bool
+	failure string
 }
 
 var commentRuns struct {
 	sync.Mutex
-	m map[string]*commentRun // by the entry awaited
+	seq uint64
+	m   map[string]*commentRun // by the entry awaited
 }
 
 func commentRunOf(entry string) *commentRun {
@@ -48,6 +60,8 @@ func setCommentRun(entry string, run *commentRun) {
 	if commentRuns.m == nil {
 		commentRuns.m = make(map[string]*commentRun)
 	}
+	commentRuns.seq++
+	run.seq = commentRuns.seq
 	commentRuns.m[entry] = run
 }
 
@@ -72,12 +86,85 @@ const (
 
 func awaited(e doccomment.Entry) bool { return e.Backend != "" && !e.Done }
 
+// commentAgent is an agent under the name comments call it by.
+type commentAgent struct {
+	ai.Backend
+	name string
+}
+
+// nameCommentAgents gives agents the short names the chat shows, as Claude,
+// unless two would share one.
+func nameCommentAgents(backends []ai.Backend) []commentAgent {
+	count := make(map[string]int)
+	short := func(b ai.Backend) string {
+		name := shortBackendName(b.Name())
+		if name == "" || strings.HasSuffix(name, "…") {
+			return b.Name()
+		}
+		return name
+	}
+	for _, b := range backends {
+		count[strings.ToLower(short(b))]++
+	}
+	var out []commentAgent
+	for _, b := range backends {
+		name := short(b)
+		if count[strings.ToLower(name)] > 1 {
+			name = b.Name()
+		}
+		out = append(out, commentAgent{b, name})
+	}
+	return out
+}
+
+func (a *App) commentAgents() []commentAgent {
+	if a.ai.mgr == nil {
+		return nil
+	}
+	return nameCommentAgents(a.ai.mgr.Backends())
+}
+
+// defaultCommentAgent is the one the document's comments spoke with last, or
+// the one new chats use.
+func (a *App) defaultCommentAgent(dc *docComments, agents []commentAgent) *commentAgent {
+	find := func(id string) *commentAgent {
+		if i := slices.IndexFunc(agents, func(g commentAgent) bool { return g.ID() == id }); i >= 0 {
+			return &agents[i]
+		}
+		return nil
+	}
+	var last doccomment.Entry
+	for _, th := range dc.file.Threads {
+		for _, e := range th.Entries {
+			if e.Backend != "" && e.CreatedAt.After(last.CreatedAt) && find(e.Backend) != nil {
+				last = e
+			}
+		}
+	}
+	if last.Backend != "" {
+		return find(last.Backend)
+	}
+	if len(agents) == 0 {
+		return nil
+	}
+	id, _, _ := a.defaultAIBackendAndModel()
+	if g := find(id); g != nil {
+		return g
+	}
+	return &agents[0]
+}
+
 func isMentionStart(prev rune) bool {
 	return prev >= utf8.RuneSelf || !unicode.IsLetter(prev) && !unicode.IsDigit(prev) && !strings.ContainsRune("._%+-", prev)
 }
 
-// docCommentMentions returns the agents text addresses as @name, in order.
-func docCommentMentions(text string, backends []ai.Backend) (out []ai.Backend) {
+// mention is an agent addressed as @name, at bytes of a text.
+type mention struct {
+	agent      commentAgent
+	start, end int
+}
+
+func findMentions(text string, agents []commentAgent) (out []mention) {
 	for i, r := range text {
 		if r != '@' {
 			continue
@@ -85,22 +172,47 @@ func docCommentMentions(text string, backends []ai.Backend) (out []ai.Backend) {
 		if prev, size := utf8.DecodeLastRuneInString(text[:i]); size > 0 && !isMentionStart(prev) {
 			continue
 		}
-		var best ai.Backend
-		for _, b := range backends {
-			name, rest := b.Name(), text[i+1:]
-			if name == "" || len(rest) < len(name) || !strings.EqualFold(rest[:len(name)], name) || best != nil && len(name) <= len(best.Name()) {
-				continue
+		m := mention{start: i}
+		rest := text[i+1:]
+		for _, g := range agents {
+			for _, name := range []string{g.name, g.Name()} {
+				if name == "" || len(rest) < len(name) || !strings.EqualFold(rest[:len(name)], name) || i+1+len(name) <= m.end {
+					continue
+				}
+				if next, size := utf8.DecodeRuneInString(rest[len(name):]); size > 0 && next < utf8.RuneSelf && (unicode.IsLetter(next) || unicode.IsDigit(next)) {
+					continue
+				}
+				m.agent, m.end = g, i+1+len(name)
 			}
-			if next, size := utf8.DecodeRuneInString(rest[len(name):]); size > 0 && next < utf8.RuneSelf && (unicode.IsLetter(next) || unicode.IsDigit(next)) {
-				continue
-			}
-			best = b
 		}
-		if best != nil && !slices.ContainsFunc(out, func(b ai.Backend) bool { return b.ID() == best.ID() }) {
-			out = append(out, best)
+		if m.end > 0 {
+			out = append(out, m)
 		}
 	}
 	return out
+}
+
+// docCommentMentions returns the agents text addresses, in order.
+func docCommentMentions(text string, agents []commentAgent) (out []commentAgent) {
+	for _, m := range findMentions(text, agents) {
+		if !slices.ContainsFunc(out, func(g commentAgent) bool { return g.ID() == m.agent.ID() }) {
+			out = append(out, m.agent)
+		}
+	}
+	return out
+}
+
+// unsentComment reports something in a box that the user would miss.
+func (a *App) unsentComment(box *commentBox) bool {
+	if len(box.files) > 0 {
+		return true
+	}
+	text, at := "", 0
+	for _, m := range findMentions(box.text, a.commentAgents()) {
+		text += box.text[at:m.start]
+		at = m.end
+	}
+	return strings.TrimSpace(text+box.text[at:]) != ""
 }
 
 // mentionQuery returns the @name being typed before caret, in runes.
@@ -117,25 +229,74 @@ func mentionQuery(text string, caret int) (start int, query string, ok bool) {
 	return 0, "", false
 }
 
-func (a *App) askDocCommentAgents(path, thread, text string) {
-	if a.ai.mgr == nil {
+func (a *App) askDocCommentAgents(path, thread string, m commentMessage) {
+	if m.note {
 		return
 	}
-	for _, b := range docCommentMentions(text, a.ai.mgr.Backends()) {
-		a.askDocCommentAgent(path, thread, b, text, "")
+	for _, g := range docCommentMentions(m.text, a.commentAgents()) {
+		a.askDocCommentAgent(path, thread, g, m, "")
 	}
 }
 
-// askDocCommentAgent has b answer text in a conversation of its own, whose
-// reply takes the place of the entry replace, if any.
-func (a *App) askDocCommentAgent(path, thread string, b ai.Backend, text, replace string) {
-	dc := a.docCommentsAt(path)
-	th := dc.file.Thread(thread)
-	if th == nil || a.eng == nil {
+// askDocCommentAgent queues a request, whose reply takes the place of the
+// entry replace, if any.
+func (a *App) askDocCommentAgent(path, thread string, g commentAgent, m commentMessage, replace string) {
+	entry := doccomment.Entry{ID: newCommentID(), Backend: g.ID(), BackendName: g.name, CreatedAt: time.Now()}
+	setCommentRun(entry.ID, &commentRun{mgr: a.ai.mgr, path: path, thread: thread, backend: g.ID(), message: m})
+	err := a.changeDocComment(path, thread, func(th *doccomment.Thread) {
+		th.Entries = append(slices.DeleteFunc(th.Entries, func(e doccomment.Entry) bool { return e.ID == replace }), entry)
+	})
+	if a.docCommentFailed(err) {
+		setCommentRun(entry.ID, nil)
 		return
 	}
+	a.startDocCommentRuns()
+}
+
+// startDocCommentRuns gives the next request of each document its turn. One
+// at a time, as agents editing a file together would mix up their edits.
+func (a *App) startDocCommentRuns() {
+	for {
+		busy, next := make(map[string]bool), make(map[string]string)
+		runs := a.ownCommentRuns()
+		for entry, run := range runs {
+			if run.started {
+				busy[run.path] = true
+			} else if first := next[run.path]; first == "" || run.seq < runs[first].seq {
+				next[run.path] = entry
+			}
+		}
+		failed := false
+		for path, entry := range next {
+			if !busy[path] {
+				failed = !a.startDocCommentRun(entry, runs[entry]) || failed
+			}
+		}
+		if !failed {
+			return
+		}
+	}
+}
+
+// startDocCommentRun sends a request in the conversation its comment has with
+// the agent. It reports false when the request failed and the next may start.
+func (a *App) startDocCommentRun(id string, run *commentRun) bool {
+	fail := func(reason string) bool {
+		run.failure = reason
+		a.finishDocCommentReply(id, run)
+		return false
+	}
+	dc := a.docCommentsAt(run.path)
+	th := dc.file.Thread(run.thread)
+	b := run.mgr.Backend(run.backend)
+	if th == nil || a.eng == nil {
+		return fail(replyInterrupted)
+	}
+	if b == nil {
+		return fail(a.tr("这个 agent 已不可用。", "This agent is no longer available."))
+	}
 	src, readOnly := dc.text, false
-	if tab := a.tabs[path]; tab != nil && tab.doc != nil {
+	if tab := a.tabs[run.path]; tab != nil && tab.doc != nil {
 		src, readOnly = tab.doc.Buffer.String(), tab.doc.ExternalReadOnly
 	}
 	mode := ai.ModeAgent
@@ -145,55 +306,46 @@ func (a *App) askDocCommentAgent(path, thread string, b ai.Backend, text, replac
 
 	root := a.eng.RootDir()
 	var sess *ai.Session
-	if rt := a.ai.mgr.GetRuntime(root, th.Sessions[b.ID()]); rt != nil {
+	if rt := run.mgr.GetRuntime(root, th.Sessions[b.ID()]); rt != nil {
 		sess = rt.Session
 	}
 	if sess == nil {
 		sess = ai.NewDraftSession(root, b.ID(), b.Kind(), a.defaultModelForBackend(b.ID()), mode, ai.ApprovalReview)
 		sess.Origin = ai.OriginDocComment
 		sess.Title = a.tr("评论：", "Comment: ") + ai.DeriveTitleFromPrompt(th.Anchor.Display)
-		a.ai.mgr.PutSession(sess)
+		run.mgr.PutSession(sess)
 	}
-	if a.ai.mgr.IsRunning(sess.ID) {
-		// It is answered in the sidebar just now. A second prompt would be
-		// queued there and its answer lost to the comment.
-		busy := doccomment.Entry{ID: newCommentID(), Backend: b.ID(), BackendName: b.Name(), SessionID: sess.ID, CreatedAt: time.Now(), Done: true,
-			Error: a.tr("正在这条评论的对话里回答别的问题，请稍后重试。", "Busy with another question in this comment's conversation. Retry in a moment.")}
-		a.docCommentFailed(a.changeDocComment(path, thread, func(th *doccomment.Thread) {
-			th.Entries = append(slices.DeleteFunc(th.Entries, func(e doccomment.Entry) bool { return e.ID == replace }), busy)
-		}))
-		return
+	if run.mgr.IsRunning(sess.ID) {
+		return true // it answers the user in the sidebar first
 	}
 	// Edits always wait for a review, whatever new chats default to.
-	a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) {
-		s.Mode, s.Approval, s.ScopeRoot = mode, ai.ApprovalReview, a.rootNameOf(path)
+	run.mgr.UpdateSession(sess.ID, func(s *ai.Session) {
+		s.Mode, s.Approval, s.ScopeRoot = mode, ai.ApprovalReview, a.rootNameOf(run.path)
 	})
-
-	prompt, attachment := a.docCommentPrompt(path, src, *th, text, readOnly)
-	entry := doccomment.Entry{ID: newCommentID(), Backend: b.ID(), BackendName: b.Name(), SessionID: sess.ID, CreatedAt: time.Now()}
-	if err := a.ai.mgr.SendPrompt(sess, b.ID(), prompt, []ai.ContextAttachment{attachment}, false); err != nil {
-		entry.Error, entry.Done = err.Error(), true
-	} else if snap, ok := a.ai.mgr.SessionSnapshot(sess.ID); ok {
+	prompt, attachment := a.docCommentPrompt(run.path, src, *th, strings.TrimSpace(run.message.text), readOnly)
+	if err := run.mgr.SendPrompt(sess, b.ID(), prompt, append([]ai.ContextAttachment{attachment}, run.message.files...), false); err != nil {
+		return fail(err.Error())
+	}
+	run.started, run.session = true, sess.ID
+	if snap, ok := run.mgr.SessionSnapshot(sess.ID); ok {
 		for _, m := range snap.Messages {
 			if m.Role == "user" {
-				entry.MessageID = m.ID
+				run.prompt = m.ID
 			}
 		}
 	}
-	if !entry.Done {
-		setCommentRun(entry.ID, &commentRun{mgr: a.ai.mgr, path: path, thread: thread, session: sess.ID})
-	}
-	err := a.changeDocComment(path, thread, func(th *doccomment.Thread) {
+	a.docCommentFailed(a.changeDocComment(run.path, run.thread, func(th *doccomment.Thread) {
 		if th.Sessions == nil {
 			th.Sessions = make(map[string]string)
 		}
 		th.Sessions[b.ID()] = sess.ID
-		th.Entries = append(slices.DeleteFunc(th.Entries, func(e doccomment.Entry) bool { return e.ID == replace }), entry)
-	})
-	if a.docCommentFailed(err) {
-		setCommentRun(entry.ID, nil)
-		a.ai.mgr.Cancel(sess.ID)
-	}
+		for i := range th.Entries {
+			if th.Entries[i].ID == id {
+				th.Entries[i].SessionID, th.Entries[i].MessageID = run.session, run.prompt
+			}
+		}
+	}))
+	return true
 }
 
 // rootNameOf returns the attached project that holds path, when there are
@@ -327,15 +479,20 @@ func commentReply(s ai.Session, message string) (text, failure string, complete 
 // syncDocCommentReplies stores the replies of agents that are done.
 func (a *App) syncDocCommentReplies() {
 	for entry, run := range a.ownCommentRuns() {
-		if !run.mgr.IsRunning(run.session) {
+		if run.started && !run.mgr.IsRunning(run.session) {
 			a.finishDocCommentReply(entry, run)
 		}
 	}
+	a.startDocCommentRuns()
 }
 
 func (a *App) finishDocCommentReply(entry string, run *commentRun) {
 	setCommentRun(entry, nil)
-	snap, found := run.mgr.SessionSnapshot(run.session)
+	var snap ai.Session
+	found := false
+	if run.mgr != nil && run.session != "" {
+		snap, found = run.mgr.SessionSnapshot(run.session)
+	}
 	finish := func(th *doccomment.Thread) {
 		for i := range th.Entries {
 			e := &th.Entries[i]
@@ -346,9 +503,11 @@ func (a *App) finishDocCommentReply(entry string, run *commentRun) {
 			complete := false
 			e.Text, e.Error = "", ""
 			if found {
-				e.Text, e.Error, complete = commentReply(snap, e.MessageID)
+				e.Text, e.Error, complete = commentReply(snap, cmp.Or(run.prompt, e.MessageID))
 			}
 			switch {
+			case run.failure != "":
+				e.Error = run.failure
 			case run.stopped:
 				e.Error = replyStopped
 			case !complete && e.Error == "":
@@ -403,39 +562,71 @@ func (a *App) settleDocComments(dc *docComments) {
 }
 
 func (a *App) stopDocCommentReply(entry string) {
-	if run := commentRunOf(entry); run != nil && run.mgr == a.ai.mgr {
-		run.stopped = true
+	run := commentRunOf(entry)
+	if run == nil || run.mgr != a.ai.mgr {
+		return
+	}
+	run.stopped = true
+	if run.started {
 		run.mgr.Cancel(run.session)
+	} else {
+		a.finishDocCommentReply(entry, run)
 	}
 }
 
-// cancelDocCommentReplies ends this window's agents as it closes or opens
+// cancelDocCommentReplies ends this window's requests as it closes or opens
 // another workspace.
 func (a *App) cancelDocCommentReplies() {
-	for entry, run := range a.ownCommentRuns() {
-		run.mgr.Cancel(run.session)
+	runs := a.ownCommentRuns()
+	for entry := range runs {
+		setCommentRun(entry, nil)
+	}
+	for entry, run := range runs {
+		if run.started {
+			run.mgr.Cancel(run.session)
+		}
 		a.finishDocCommentReply(entry, run)
 	}
 }
 
 func (a *App) retryDocCommentReply(path, thread, entry string) {
 	th := a.docCommentsAt(path).file.Thread(thread)
-	if th == nil || a.ai.mgr == nil || slices.ContainsFunc(th.Entries, awaited) {
+	if th == nil {
 		return
 	}
-	question := ""
+	var question doccomment.Entry
 	for _, e := range th.Entries {
 		if e.Backend == "" {
-			question = e.Text
+			question = e
 		}
 		if e.ID != entry {
 			continue
 		}
-		if b := a.ai.mgr.Backend(e.Backend); b != nil {
-			a.askDocCommentAgent(path, thread, b, question, entry)
-		} else {
+		agents := a.commentAgents()
+		i := slices.IndexFunc(agents, func(g commentAgent) bool { return g.ID() == e.Backend })
+		if i < 0 {
 			a.notifyToast(a.tr("无法重试", "Can't retry"), fmt.Sprintf(a.tr("%s 已不可用。", "%s is no longer available."), e.BackendName), "warning")
+			return
 		}
+		m := commentMessage{text: question.Text}
+		if len(question.Files) == 0 {
+			a.askDocCommentAgent(path, thread, agents[i], m, entry)
+			return
+		}
+		var paths []string
+		for _, f := range question.Files {
+			paths = append(paths, f.Path)
+		}
+		go func() { // documents take a while to read
+			files, failures := readAttachments(context.Background(), paths)
+			a.postUI(func() {
+				if len(failures) > 0 {
+					a.notifyToast(a.tr("部分附件无法添加", "Could not attach files"), strings.Join(failures, "\n"), "error")
+				}
+				m.files = files
+				a.askDocCommentAgent(path, thread, agents[i], m, entry)
+			})
+		}()
 		return
 	}
 }
@@ -456,6 +647,7 @@ func (a *App) dropDocCommentAgents(th doccomment.Thread) {
 		}
 		_ = a.ai.mgr.DeleteSession(a.eng.RootDir(), session)
 	}
+	a.startDocCommentRuns()
 }
 
 // savedChatID is the chat to open again after a restart. A comment's
@@ -487,9 +679,9 @@ func (a *App) docCommentReply(e doccomment.Entry) string {
 		}
 		return e.Text
 	}
-	if run := commentRunOf(e.ID); run != nil && run.mgr == a.ai.mgr {
+	if run := commentRunOf(e.ID); run != nil && run.mgr == a.ai.mgr && run.started {
 		if snap, ok := run.mgr.SessionSnapshot(run.session); ok {
-			text, _, _ := commentReply(snap, e.MessageID)
+			text, _, _ := commentReply(snap, run.prompt)
 			return text
 		}
 	}
@@ -511,13 +703,24 @@ func (a *App) docCommentReplyStatus(c *ui.Context, p theme.Palette, dc *docComme
 				label, color = a.tr("回复中断", "Reply interrupted"), p.Warning
 			}
 			ui.Text(c, label).FontSize(11).TextColor(color).Grow(1).MinWidth(0).Wrap()
-			if !th.Resolved && !slices.ContainsFunc(th.Entries, awaited) && wincPillBtn(c, p, "retry", a.tr("重试", "Retry"), false) {
+			if !th.Resolved && wincPillBtn(c, p, "retry", a.tr("重试", "Retry"), false) {
 				a.retryDocCommentReply(dc.path, th.ID, e.ID)
 			}
 			return
 		}
 		run := commentRunOf(e.ID)
 		own := run != nil && run.mgr == a.ai.mgr
+		if run != nil && !run.started {
+			label := a.tr("排队中", "In line")
+			if n := waitingBefore(run); n > 0 {
+				label = fmt.Sprintf(a.tr("排队中，前面还有 %d 条", "In line behind %d"), n)
+			}
+			ui.Text(c, label).FontSize(11).TextColor(p.TextMuted).Grow(1).SingleLine()
+			if own && wincIconBtn(c, p, "unqueue", theme.IconClose, 20, false, false, a.tr("取消排队", "Leave the line")) {
+				a.stopDocCommentReply(e.ID)
+			}
+			return
+		}
 		if own && (run.mgr.PendingApproval(run.session) != nil || run.mgr.PendingQuestion(run.session) != nil) {
 			ui.Text(c, a.tr("等待你确认", "Waiting for you")).FontSize(11).TextColor(p.Warning).Grow(1).SingleLine()
 			if wincPillBtn(c, p, "request", a.tr("查看请求", "Review request"), true) {
@@ -531,6 +734,18 @@ func (a *App) docCommentReplyStatus(c *ui.Context, p theme.Palette, dc *docComme
 			a.stopDocCommentReply(e.ID)
 		}
 	})
+}
+
+// waitingBefore counts the requests on the same document due before run.
+func waitingBefore(run *commentRun) (n int) {
+	commentRuns.Lock()
+	defer commentRuns.Unlock()
+	for _, other := range commentRuns.m {
+		if other.mgr == run.mgr && other.path == run.path && other.seq < run.seq {
+			n++
+		}
+	}
+	return n
 }
 
 // docCommentReviews offers the edits a comment's agents made for review.

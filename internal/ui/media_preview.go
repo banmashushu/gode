@@ -1037,7 +1037,10 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 	}
 	ms.mdDoc.index(opts.Extensions)
 	comments := a.previewComments(absPath, text, opts.Extensions, ms.mdDoc.prose)
-	opts.Block, opts.AnchorBlock = a.docCommentBlock(p, comments), comments.anchorBlock
+	opts.Block, opts.AnchorBlock, opts.InlineMath = a.docCommentBlock(p, comments), comments.anchorBlock, nil
+	if comments != nil && len(comments.ranges) > 0 {
+		opts.InlineMath = comments.spotObject(func() { a.postUI(func() {}) })
+	}
 	scrollKey := "md-preview-scroll"
 	viewKey := "md-view"
 	if absPath != "" {
@@ -1048,10 +1051,11 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 	renderDoc := func() {
 		sc := ui.Scroll(c.Key(scrollKey)).Grow(1).MinWidth(0).MinHeight(0).Clip().FillHeight()
 		body := func() {
-			ui.Column(c).FillWidth().Children(func() { // the origin of what floats over the document
+			over := ui.Column(c).FillWidth() // the origin of what floats over the document
+			over.Children(func() {
 				root := ms.mdDoc.view(c, viewKey, opts, sc.Bounds(), comments)
 				if comments != nil {
-					a.docCommentSelection(c, p, comments, root, sc.Bounds())
+					a.docCommentOverlay(c, p, comments, root, over, sc.Bounds(), opts)
 				}
 			})
 		}
@@ -1073,12 +1077,12 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 	row.Children(func() {
 		renderDoc()
 		if comments != nil && comments.open {
-			panel := ui.Column(c.Key("comment-panel")).Width(commentPanelW).Shrink(0).FillHeight().MinHeight(0).Clip().
+			panel := ui.Column(c.Key("comment-list")).Width(commentListW).Shrink(0).FillHeight().MinHeight(0).Clip().
 				Background(p.GroupBg).BorderWidth(0, 0, 0, 1).BorderColor(p.Border)
 			if width > 0 && width < commentBesideW {
-				panel.Absolute().Top(0).Bottom(0).Right(0).ZIndex(8).Width(min(commentPanelW, width-24)).Shadow(-6, 0, 18, 0, ui.RGBA(0, 0, 0, .28))
+				panel.Absolute().Top(0).Bottom(0).Right(0).ZIndex(8).Width(min(commentListW, width-24)).Shadow(-6, 0, 18, 0, ui.RGBA(0, 0, 0, .28))
 			}
-			panel.Children(func() { a.docCommentPanel(c, p, comments, opts) })
+			panel.Children(func() { a.docCommentList(c, p, comments, opts) })
 			return
 		}
 		if ms.mdTOCOpen && isMarkdownFile(absPath) {

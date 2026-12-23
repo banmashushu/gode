@@ -49,11 +49,33 @@ func (a *App) pickAIAttachments() {
 	if a.ai.filePick != nil || a.ai.activeID == "" {
 		return
 	}
+	eng := a.eng
+	pick := &attachmentPick{session: a.ai.activeID}
+	a.ai.filePick = pick
+	if !a.pickAttachments(pick, func() bool { return a.ai.filePick == pick }, func(selected []ai.ContextAttachment) {
+		a.ai.filePick = nil
+		if a.eng != eng || a.ai.activeID != pick.session || !a.ai.show {
+			return
+		}
+		for _, att := range selected {
+			a.addAIAttachment(att)
+		}
+	}) {
+		a.ai.filePick = nil
+		return
+	}
+	a.ai.popover = ""
+}
+
+// pickAttachments asks for files and reads them, and calls done with them
+// while pick is wanted. Both the native sheet and document extraction stay
+// off the render path.
+func (a *App) pickAttachments(pick *attachmentPick, wanted func() bool, done func([]ai.ContextAttachment)) bool {
 	open := a.ai.fileDialog
 	win := a.windowSnapshot()
 	if open == nil {
 		if win == nil {
-			return
+			return false
 		}
 		open = mygo.Dialog.Open
 	}
@@ -62,55 +84,55 @@ func (a *App) pickAIAttachments() {
 		Title:       a.tr("选择图片或文件", "Attach images or files"),
 		ButtonLabel: a.tr("添加", "Attach"),
 	}
-	eng := a.eng
 	ctx, cancel := context.WithCancel(context.Background())
-	pick := &attachmentPick{session: a.ai.activeID, cancel: cancel}
-	a.ai.filePick = pick
-	a.ai.popover = ""
-	// Keep both the native sheet and document extraction off the render path.
+	pick.cancel = cancel
 	go func() {
 		defer cancel()
 		paths, err := open(opts)
-		var selected []ai.ContextAttachment
 		var failures []string
 		if err != nil {
 			failures = append(failures, err.Error())
 		}
-		for _, path := range paths {
-			if ctx.Err() != nil {
-				return
-			}
-			if strings.TrimSpace(path) == "" {
-				continue
-			}
-			att, err := ai.NewPickedAttachment(path)
-			if err != nil {
-				failures = append(failures, filepath.Base(path)+" · "+err.Error())
-				continue
-			}
-			selected = append(selected, att)
+		selected, failed := readAttachments(ctx, paths)
+		if ctx.Err() != nil {
+			return
 		}
 		a.postUI(func() {
-			if a.ai.filePick != pick {
+			if !wanted() {
 				return
 			}
-			a.ai.filePick = nil
-			if a.eng != eng || a.ai.activeID != pick.session || !a.ai.show {
-				return
-			}
-			for _, att := range selected {
-				if att.Kind == "file" && eng != nil {
-					if _, _, ok := eng.RootForAbsPath(att.Path); ok {
-						att.Label = eng.VirtualRelPath(att.Path)
+			for i, att := range selected {
+				if att.Kind == "file" && a.eng != nil {
+					if _, _, ok := a.eng.RootForAbsPath(att.Path); ok {
+						selected[i].Label = a.eng.VirtualRelPath(att.Path)
 					}
 				}
-				a.addAIAttachment(att)
 			}
-			if len(failures) > 0 {
+			done(selected)
+			if failures = append(failures, failed...); len(failures) > 0 {
 				a.notifyToast(a.tr("部分附件无法添加", "Could not attach files"), strings.Join(failures, "\n"), "error")
 			}
 		})
 	}()
+	return true
+}
+
+func readAttachments(ctx context.Context, paths []string) (read []ai.ContextAttachment, failures []string) {
+	for _, path := range paths {
+		if ctx.Err() != nil {
+			return read, failures
+		}
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		att, err := ai.NewPickedAttachment(path)
+		if err != nil {
+			failures = append(failures, filepath.Base(path)+" · "+err.Error())
+			continue
+		}
+		read = append(read, att)
+	}
+	return read, failures
 }
 
 func (a *App) fileAttachmentLabel(att ai.ContextAttachment) string {

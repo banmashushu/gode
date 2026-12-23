@@ -65,9 +65,13 @@ Gode requests on-device Apple speech recognition. If it is unavailable, Gode can
 
 ## Comments in Markdown previews
 
-Open a `.md` file in **Preview** or **Split**, select some text and choose **Comment**. Commented text is highlighted, and code blocks, tables and diagrams are framed as a whole. Click a highlight or the comment button in the toolbar to open the list beside the document.
+Open a `.md` file in **Preview** or **Split**, select some text and choose **Comment**. The box opens right at the text. Press **Enter** to send and **Shift+Enter** for a new line, attach files with **+**, or dictate with the microphone. Diagrams have a comment button beside them.
 
-Type `@` in a comment to ask an agent, such as `@Claude Code why three retries?`. The reply appears in the comment. Each comment has a conversation of its own, apart from the chat sidebar. The agent sees the document with unsaved changes, the commented text and the discussion in the comment. A comment without `@` stays a note.
+A new comment is addressed to your agent, such as `@Claude`. Type `@` to choose another. **Queue for Claude** decides whether the comment goes to the agent. Unchecked, it stays a note. Requests on one document are answered in turn, so you can keep commenting while an agent works, or take a request out of the line.
+
+Commented text is highlighted and pinned. The pin turns while an agent works and shows its sign when there is a new answer. Click a pin or a highlight to read the discussion, reply, resolve or delete it. The comment button in the toolbar lists all comments, including resolved ones and those whose text is gone.
+
+Each comment has a conversation of its own, apart from the chat sidebar. The agent sees the document with unsaved changes, the commented text, attachments and the discussion in the comment.
 
 If you ask for a change, the agent can edit the document. Comments always use review mode, whatever new chats default to, so accept or revert each edit in the comment. In files outside the workspace, which are read-only, agents only answer.
 

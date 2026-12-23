@@ -11614,7 +11614,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 			})
 
 			if a.ai.voice != nil {
-				a.voiceControls(c, p, a.ai.voice)
+				a.voiceControls(c, p, a.ai.voice, a.ai.width >= 360, a.cancelVoice)
 				return
 			}
 			// Bottom toolbar inside composer card (agent-desk / Codex / Cursor style):

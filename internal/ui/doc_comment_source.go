@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 type commentRange struct {
 	start, end int
 	block      bool
+	spot       int // names the spots that tell where it shows, 0 for none
 }
 
 // commentSource maps between a Markdown document and what its preview shows.
@@ -218,9 +220,14 @@ func shownAsFormat(tag string) bool {
 	return false
 }
 
+// objectMark stands in shown text for the objects within it.
+const objectMark = '\uFFFC'
+
+func withoutMarks(s string) string { return strings.ReplaceAll(s, string(objectMark), "") }
+
 func withoutSpaces(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
+		if unicode.IsSpace(r) || r == objectMark {
 			return -1
 		}
 		return r
@@ -376,13 +383,20 @@ func (s *commentSource) blockAt(offset int) int {
 
 const markOpen, markClose = "<mark >", "</mark >" // told apart from a document's own by the space
 
-// mark returns the source with ranges highlighted, for the view alone, and
-// the blocks to frame instead, where marks have no place.
+// spotMark starts the math that stands for a spot: s or e, for the start or
+// the end, and the number of its range. The view makes it an object of no
+// width, which knows where it is drawn.
+const spotMark = "gode:"
+
+func spotText(name string) string { return `\(` + spotMark + name + `\)` }
+
+// mark returns the source with ranges highlighted and their spots, for the
+// view alone, and the blocks to frame instead, where marks have no place.
 func (s *commentSource) mark(ranges []commentRange) (marked string, framed map[int]bool) {
 	framed = make(map[int]bool)
 	merged := mergeRanges(ranges)
 	for range 2 {
-		marked = s.insertMarks(merged, framed)
+		marked = s.insertMarks(merged, ranges, framed)
 		if marked == s.src {
 			return marked, framed
 		}
@@ -428,12 +442,19 @@ func overlaps(ranges []commentRange, start, end int) bool {
 	return slices.ContainsFunc(ranges, func(r commentRange) bool { return r.start < end && start < r.end })
 }
 
-func (s *commentSource) insertMarks(ranges []commentRange, framed map[int]bool) string {
-	var out strings.Builder
-	last := 0
+// insertion is text to add at an offset. Where several meet, marks close
+// before spots, and spots come before marks open.
+type insertion struct {
+	at, order int
+	text      string
+}
+
+func (s *commentSource) insertMarks(merged, ranges []commentRange, framed map[int]bool) string {
+	var add []insertion
+	first, last := make(map[int]int), make(map[int]int) // spot → where it starts and ends
 	for i := 1; i < s.doc.Len(); i++ {
 		b := s.doc.Block(i)
-		if !overlaps(ranges, b.Start, b.End) {
+		if !overlaps(merged, b.Start, b.End) {
 			continue
 		}
 		if s.framedKind(i) {
@@ -443,22 +464,42 @@ func (s *commentSource) insertMarks(ranges []commentRange, framed map[int]bool) 
 		if b.Kind != parser.Paragraph && b.Kind != parser.Heading || framed[i] {
 			continue
 		}
-		runs := s.markRuns(s.doc.Inlines(i), ranges)
+		in := s.doc.Inlines(i)
+		runs := s.markRuns(in, merged)
 		if len(runs) == 0 {
 			framed[i] = true
+			continue
 		}
 		for _, r := range runs {
-			if r.start < last {
+			add = append(add, insertion{r.start, 3, markOpen}, insertion{r.end, 0, markClose})
+		}
+		for _, r := range ranges {
+			if r.spot == 0 || r.start >= b.End || b.Start >= r.end {
 				continue
 			}
-			out.WriteString(s.src[last:r.start])
-			out.WriteString(markOpen)
-			out.WriteString(s.src[r.start:r.end])
-			out.WriteString(markClose)
-			last = r.end
+			if own := s.markRuns(in, []commentRange{r}); len(own) > 0 {
+				if _, ok := first[r.spot]; !ok {
+					first[r.spot] = own[0].start
+				}
+				last[r.spot] = own[len(own)-1].end
+			}
 		}
 	}
-	return out.String() + s.src[last:]
+	for spot, at := range first {
+		n := strconv.Itoa(spot)
+		add = append(add, insertion{at, 2, spotText("s" + n)}, insertion{last[spot], 1, spotText("e" + n)})
+	}
+	slices.SortFunc(add, func(a, b insertion) int {
+		return cmp.Or(a.at-b.at, a.order-b.order, strings.Compare(a.text, b.text))
+	})
+	var out strings.Builder
+	at := 0
+	for _, i := range add {
+		out.WriteString(s.src[at:i.at])
+		out.WriteString(i.text)
+		at = i.at
+	}
+	return out.String() + s.src[at:]
 }
 
 // markRuns returns the parts of a paragraph to mark. Emphasis, code and links
@@ -511,7 +552,7 @@ func inlineShape(in []parser.Inline) string {
 	text := false
 	for i := range in {
 		n := &in[i]
-		if n.Kind == parser.HTML && (n.Text == markOpen || n.Text == markClose) {
+		if n.Kind == parser.HTML && (n.Text == markOpen || n.Text == markClose) || n.Kind == parser.Math && strings.HasPrefix(n.Text, spotMark) {
 			continue
 		}
 		if n.Kind != parser.Text || !text {
@@ -533,7 +574,7 @@ func (s *commentSource) copy(parts []ui.SelectedText) (text, md string) {
 	if len(places) == 0 {
 		var lines []string
 		for _, p := range parts {
-			lines = append(lines, string([]rune(p.Text)[p.Start:p.End]))
+			lines = append(lines, withoutMarks(string([]rune(p.Text)[p.Start:p.End])))
 		}
 		text = strings.Join(lines, "\n")
 		return text, text
@@ -542,7 +583,7 @@ func (s *commentSource) copy(parts []ui.SelectedText) (text, md string) {
 	var out strings.Builder
 	at, prev := p.from, -1
 	for _, part := range parts {
-		piece := string([]rune(part.Text)[part.Start:part.End])
+		piece := withoutMarks(string([]rune(part.Text)[part.Start:part.End]))
 		if piece == "" {
 			continue
 		}
