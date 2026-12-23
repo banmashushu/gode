@@ -619,7 +619,15 @@ func decodeSettings(data []byte) Settings {
 	// that only stored `theme` or `auto_save: true` migrate cleanly.
 	cfg.ThemeMode = ""
 	cfg.AutoSaveMode = ""
+	// Decoding into the default lists would reuse their records: a preset
+	// without an API key would get the one of the default preset in its place.
+	// Missing registries are filled in below.
+	presets := cfg.AI.Presets
+	cfg.AI.Presets, cfg.Plugins.Registries = nil, nil
 	_ = json.Unmarshal(data, &cfg)
+	if cfg.AI.Presets == nil {
+		cfg.AI.Presets = presets
+	}
 
 	if cfg.AutoSaveMode == "" {
 		if cfg.AutoSave {

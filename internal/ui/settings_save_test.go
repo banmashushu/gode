@@ -286,3 +286,26 @@ func TestPresetsFromOneTemplateKeepTheirOwnKeys(t *testing.T) {
 	check(a, "https://company.example", "")
 	check(reopened, "https://new.example", "new-key")
 }
+
+// The editor shows a $VARIABLE, so emptying the field removes it. A key in the
+// keychain is not shown, and an empty field keeps it.
+func TestClearingPresetKeyInEditor(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	a := newSettingsTestWindow(t, cfgPath)
+	a.cfg.AI.Presets = []config.AIProviderPreset{
+		{ID: "env", Name: "Env", BaseURL: "https://env.example", KeyRef: "$OPENAI_API_KEY"},
+		{ID: "stored", Name: "Stored", BaseURL: "https://stored.example", KeyRef: "keychain:stored"},
+	}
+	for i := range a.cfg.AI.Presets {
+		a.editAIPreset(i)
+		if shown := a.ai.presetKeyInput; (shown != "") != (i == 0) {
+			t.Fatalf("editor shows key %q for preset %d", shown, i)
+		}
+		a.ai.presetKeyInput = ""
+		a.saveAIPresetDraft()
+	}
+	got := config.Load(cfgPath).AI.Presets
+	if len(got) != 2 || got[0].KeyRef != "" || got[1].KeyRef != "keychain:stored" {
+		t.Errorf("got %+v", got)
+	}
+}

@@ -3114,15 +3114,7 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 						}
 					}
 					if wincPillBtn(c, p, fmt.Sprintf("ai-pr-edit-%d", i), a.tr("编辑", "Edit"), false) {
-						a.ai.editingPresetIdx = i
-						a.ai.presetDraft = preset
-						a.ai.presetKeyInput = ""
-						if strings.HasPrefix(preset.KeyRef, "$") {
-							a.ai.presetKeyInput = preset.KeyRef
-						}
-						a.ai.presetTestMsg = ""
-						a.ai.presetTestErr = ""
-						a.ai.ollamaModels = nil
+						a.editAIPreset(i)
 					}
 					if wincDangerBtn(c, p, fmt.Sprintf("ai-pr-del-%d", i), a.tr("删除", "Delete")) {
 						if strings.HasPrefix(preset.KeyRef, "keychain:") {
@@ -3357,18 +3349,26 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 // ID, so a window still holding an older preset with the same one would send
 // the new key to the old address.
 func (a *App) startNewAIPresetDraft(baseID, name, baseURL, model, keyRef string) {
-	a.ai.editingPresetIdx = len(a.cfg.AI.Presets)
-	a.ai.presetDraft = config.AIProviderPreset{
+	a.openAIPresetEditor(len(a.cfg.AI.Presets), config.AIProviderPreset{
 		ID:       baseID + "-" + strings.ToLower(rand.Text()),
 		Name:     name,
 		Protocol: "openai",
 		BaseURL:  baseURL,
 		Model:    model,
 		KeyRef:   keyRef,
-	}
+	})
+}
+
+func (a *App) editAIPreset(idx int) {
+	a.openAIPresetEditor(idx, a.cfg.AI.Presets[idx])
+}
+
+func (a *App) openAIPresetEditor(idx int, draft config.AIProviderPreset) {
+	a.ai.editingPresetIdx = idx
+	a.ai.presetDraft = draft
 	a.ai.presetKeyInput = ""
-	if strings.HasPrefix(keyRef, "$") {
-		a.ai.presetKeyInput = keyRef
+	if strings.HasPrefix(draft.KeyRef, "$") {
+		a.ai.presetKeyInput = draft.KeyRef
 	}
 	a.ai.presetTestMsg = ""
 	a.ai.presetTestErr = ""
@@ -3508,6 +3508,8 @@ func (a *App) buildEffectiveDraftPreset() (config.AIProviderPreset, error) {
 			}
 			draft.KeyRef = ref
 		}
+	} else if strings.HasPrefix(draft.KeyRef, "$") {
+		draft.KeyRef = "" // the field showed it, so the user removed it
 	}
 	return draft, nil
 }

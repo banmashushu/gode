@@ -302,7 +302,6 @@ func TestSaveChangesKeepsRecordsWhole(t *testing.T) {
   {"id":"one","name":"One","base_url":"https://one.example","model":"m1","key_ref":"$ONE"},
   {"id":"two","name":"Two","base_url":"https://two.example","model":"m2"}]}}`)
 	first, base := LoadWithBaseline(path)
-	first.AI.Presets[1].KeyRef = "" // Load fills it in from the default preset
 	saveChanges(t, path, base, first)
 	a, baseA := LoadWithBaseline(path)
 	b, baseB := LoadWithBaseline(path)
@@ -403,5 +402,33 @@ func TestBaselineMarkSaved(t *testing.T) {
 	got := Load(path)
 	if got.MCPMode != "Deny" || got.TabSize != 2 || !reflect.DeepEqual(got.AI.ClaudeAutoCompact, map[string]string{"old": "100000"}) {
 		t.Errorf("mode=%q tab=%d compact=%v", got.MCPMode, got.TabSize, got.AI.ClaudeAutoCompact)
+	}
+}
+
+// Presets replace the default ones. One without an API key must not end up with
+// the key of the default preset in its place, which would be sent to its URL.
+func TestLoadDoesNotMixPresetsWithDefaults(t *testing.T) {
+	path := writeSettingsFile(t, `{"theme":"dark",
+"ai":{"presets":[{"id":"proxy","name":"Proxy","base_url":"https://proxy.example"},{"id":"bare"}]},
+"plugins":{"registries":[{"id":"private","url":"https://plugins.example"}]}}`)
+	presets := []AIProviderPreset{{ID: "proxy", Name: "Proxy", BaseURL: "https://proxy.example"}, {ID: "bare"}}
+	registries := []PluginRegistryConfig{{ID: "private", URL: "https://plugins.example"}}
+	for _, step := range []string{"first load", "after saving"} {
+		cfg, base := LoadWithBaseline(path)
+		if !reflect.DeepEqual(cfg.AI.Presets, presets) || !reflect.DeepEqual(cfg.Plugins.Registries, registries) {
+			t.Errorf("%s: presets %+v, registries %+v", step, cfg.AI.Presets, cfg.Plugins.Registries)
+		}
+		saveChanges(t, path, base, cfg)
+	}
+
+	defaults := Default()
+	for _, body := range []string{`{"theme":"dark"}`, `{"theme":"dark","ai":{},"plugins":{}}`, `not json`} {
+		cfg := Load(writeSettingsFile(t, body))
+		if !reflect.DeepEqual(cfg.AI.Presets, defaults.AI.Presets) || !reflect.DeepEqual(cfg.Plugins.Registries, defaults.Plugins.Registries) {
+			t.Errorf("%s: defaults missing: %+v, %+v", body, cfg.AI.Presets, cfg.Plugins.Registries)
+		}
+	}
+	if cfg := Load(writeSettingsFile(t, `{"ai":{"presets":[]}}`)); len(cfg.AI.Presets) != 0 {
+		t.Errorf("empty list was filled: %+v", cfg.AI.Presets)
 	}
 }
