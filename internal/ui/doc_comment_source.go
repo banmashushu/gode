@@ -29,7 +29,8 @@ type commentSource struct {
 	at    []int32 // the char at each byte of shown, and len(chars) at its end
 	// repeats are the blocks that hold a paragraph shown elsewhere too.
 	// Only their place on screen tells which one was selected.
-	repeats map[int]bool
+	repeats  map[int]bool
+	diagrams map[int]bool // drawn, with no text to select
 }
 
 type shownChar struct {
@@ -73,8 +74,14 @@ func newCommentSource(src string, ext parser.Extensions) *commentSource {
 	return s
 }
 
+// findRepeats notes the blocks that Options.Block has to look after.
 func (s *commentSource) findRepeats() {
-	s.repeats = make(map[int]bool)
+	s.repeats, s.diagrams = make(map[int]bool), make(map[int]bool)
+	for i := range s.doc.Len() {
+		if b := s.doc.Block(i); b.Kind == parser.CodeBlock && b.Language() == "mermaid" {
+			s.diagrams[i] = true
+		}
+	}
 	seen := make(map[string]int) // paragraph → its block
 	byteAt, start := 0, 0
 	for i := range s.chars {

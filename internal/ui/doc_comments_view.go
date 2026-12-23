@@ -46,10 +46,10 @@ func (a *App) commentMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.O
 }
 
 // docCommentBlock notes where blocks show that a click or a selection may
-// have to be told from, frames those that highlight as a whole, and marks
-// where threads start.
+// have to be told from, frames those that highlight as a whole, and puts a
+// button beside threads and diagrams.
 func (a *App) docCommentBlock(p theme.Palette, dc *docComments) func(*ui.Context, *parser.Document, int) bool {
-	if dc == nil || dc.src == nil || len(dc.ranges) == 0 && len(dc.src.repeats) == 0 {
+	if dc == nil || dc.src == nil || len(dc.ranges) == 0 && len(dc.src.repeats) == 0 && len(dc.src.diagrams) == 0 {
 		return nil
 	}
 	em := a.mediaState().mdFontSize
@@ -63,7 +63,8 @@ func (a *App) docCommentBlock(p theme.Palette, dc *docComments) func(*ui.Context
 			return true
 		}
 		threads, framed := dc.covered[i], dc.framed[i]
-		if len(threads) == 0 && !framed && !dc.src.repeats[i] {
+		diagram := dc.src.diagrams[i] && dc.err == nil
+		if len(threads) == 0 && !framed && !dc.src.repeats[i] && !diagram {
 			return false
 		}
 		area := ui.Box(c.Key("comment-area")).Absolute().PassThrough()
@@ -74,16 +75,25 @@ func (a *App) docCommentBlock(p theme.Palette, dc *docComments) func(*ui.Context
 			area.Fill()
 		}
 		dc.rects[i] = area.Bounds()
-		if thread := dc.starts[i]; thread != "" {
-			open := ui.ButtonBase(c.Key("comment-open")).Absolute().Top(0).Right(-25).Width(20).Height(20).Center().
-				Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Unselectable().
-				Label(a.tr("查看评论", "Show comment")).Tooltip(a.tr("查看评论", "Show comment"))
-			if open.Hovered() {
-				open.Background(p.Hover)
+		thread, label, tint := dc.starts[i], a.tr("查看评论", "Show comment"), p.Warning
+		if thread == "" {
+			if !diagram {
+				return false
 			}
-			open.Children(func() { theme.DrawIcon(c, theme.IconComment, 12, p.Warning) })
-			if open.Clicked() {
+			label, tint = a.tr("评论图表", "Comment on diagram"), p.TextDim
+		}
+		open := ui.ButtonBase(c.Key("comment-open")).Absolute().Top(0).Right(-25).Width(20).Height(20).Center().
+			Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Unselectable().Label(label).Tooltip(label)
+		if open.Hovered() {
+			open.Background(p.Hover)
+		}
+		open.Children(func() { theme.DrawIcon(c, theme.IconComment, 12, tint) })
+		if open.Clicked() {
+			if thread != "" {
 				a.showDocComment(dc, thread)
+			} else {
+				b := dc.src.doc.Block(i) // d holds the marks too
+				a.draftDocComment(dc, commentRange{start: b.Start, end: b.End, block: true}, a.tr("图表", "Diagram"))
 			}
 		}
 		return false

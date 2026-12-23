@@ -17,6 +17,8 @@ Pure-Go AI-Native Go IDE built on [MyGo](https://github.com/egoist/mygo), unitin
 
 Use the pencil on the conversation header or **Rename** in history to edit the title. The paperclip opens a multi-file picker. You can also paste a screenshot and click its thumbnail to preview it. Files marked **Path only** require a backend that can access that local path.
 
+The composer styles Markdown as you type: headings, bold text, code, links and list markers. **Shift+Enter** continues a list or a quote, and an empty item ends it. The agent receives the text exactly as typed, and sent messages show it rendered.
+
 After an answer, click a suggested question to edit it in the composer or press **Tab** to insert the first suggestion. Existing action shortcuts such as running tests can still run immediately. **Settings → AI & MCP → Generate follow-up suggestions** optionally sends excerpts of the latest question and answer to the same model for up to three suggestions. This is off by default and may incur additional usage. Local suggestions work without an extra request.
 
 The context ring shows the model's capacity separately from the auto-compaction window. In a Claude Code chat, click the ring to keep your CLI settings, choose **Auto**, or pick a fixed window up to the model's capacity. Gode remembers the choice per model and applies it to the next interactive turn without editing Claude's settings.
@@ -60,6 +62,16 @@ In Agent mode, if a subagent is interrupted or the final report never arrives, G
 In the packaged app, click the microphone, then **Stop & transcribe** or **Cancel**. Recording stops automatically after 60 seconds. The transcript is editable and sending is manual. Gode removes the temporary recording after transcription or cancellation.
 
 Gode requests on-device Apple speech recognition. If it is unavailable, Gode can use [whisper.cpp](https://github.com/ggml-org/whisper.cpp) locally. To enable the optional fallback, install `whisper-cpp` with Homebrew and place the multilingual [ggml-small.bin](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-small.bin) or [ggml-base.bin](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.bin) in `~/.config/gode/voice/`. Gode looks for `whisper-cli` in `/opt/homebrew/bin` and `/usr/local/bin`. It does not download a model or change system dictation settings.
+
+## Comments in Markdown previews
+
+Open a `.md` file in **Preview** or **Split**, select some text and choose **Comment**. Commented text is highlighted, and code blocks, tables and diagrams are framed as a whole. Click a highlight or the comment button in the toolbar to open the list beside the document.
+
+Type `@` in a comment to ask an agent, such as `@Claude Code why three retries?`. The reply appears in the comment. Each comment has a conversation of its own, apart from the chat sidebar. The agent sees the document with unsaved changes, the commented text and the discussion in the comment. A comment without `@` stays a note.
+
+If you ask for a change, the agent can edit the document. Comments always use review mode, whatever new chats default to, so accept or revert each edit in the comment. In files outside the workspace, which are read-only, agents only answer.
+
+Comments follow their text as the document is edited, and are marked **Text changed** once it is rewritten or removed. They follow files renamed in Gode. They are stored on this computer in `~/.config/gode/doc_comments/`. They are not written to the document, so teammates don't see them.
 
 ## Mermaid previews
 

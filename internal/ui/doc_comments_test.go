@@ -477,3 +477,30 @@ func TestDocCommentErrorsAreReturned(t *testing.T) {
 		t.Fatalf("resolve a deleted comment: %v", err)
 	}
 }
+
+// A diagram shows no text to select, so it has a button of its own.
+func TestDocCommentDiagram(t *testing.T) {
+	app := chatTestApp(t)
+	text := "# 流程\n\n```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```\n\n一段文字\n"
+	path := openComments(t, app, "flow.md", text)
+	tt := commentTester(app, 1100, 700)
+	// The view renders a marked copy, whose offsets differ.
+	if _, err := app.addDocComment(path, commentRange{start: len("# "), end: len("# 流程")}, "流程", "标题"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	chatClick(t, tt, "评论图表")
+	tt.Type("少了失败分支")
+	tt.Frame()
+	chatClick(t, tt, "发表")
+	threads := storedThreads(t, app, path)
+	if len(threads) != 2 || !threads[1].Anchor.Block || threads[1].Anchor.Quote != "```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```" || threads[1].Anchor.Display != "图表" {
+		t.Fatalf("stored %+v", threads)
+	}
+	if dc := app.docCommentsAt(path); len(dc.framed) != 1 {
+		t.Fatalf("framed %v", dc.framed)
+	}
+	if _, ok := tt.Find("查看评论"); !ok {
+		t.Fatalf("no way back to the comment: %q", tt.Texts())
+	}
+}
