@@ -2,10 +2,12 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -252,7 +254,11 @@ func TestPhase3GitBezierDiffBranchTreeAndIdeaMergeUI(t *testing.T) {
 	runGit("commit", "-m", "main: retry")
 
 	// Trigger real conflict by merging feat/stream into main
-	_ = exec.Command("git", "-C", ws, "merge", "feat/stream").Run()
+	mergeOut, mergeErr := exec.Command("git", "-C", ws, "merge", "feat/stream").CombinedOutput()
+	unmerged, err := exec.Command("git", "-C", ws, "ls-files", "-u").CombinedOutput()
+	if err != nil || !strings.Contains(string(unmerged), "stream.go") {
+		t.Fatalf("merge left no conflict in stream.go: merge: %v\n%s\nls-files -u: %v\n%s", mergeErr, mergeOut, err, unmerged)
+	}
 
 	eng, err := engine.New(ws, "test")
 	if err != nil {
@@ -283,8 +289,16 @@ func TestPhase3GitBezierDiffBranchTreeAndIdeaMergeUI(t *testing.T) {
 	tester.Frame()
 
 	// 3. IDEA Conflicts Dialog + 3-Way Merge Revisions Modal (Magic Wand + Sequential Combine + Undo/Reset!)
-	if len(app.gitStatus.Conflicts) != 1 {
-		t.Fatalf("expected 1 conflict in gitStatus, got %+v", app.gitStatus.Conflicts)
+	// Status drops the error of a git command that fails, as one may on a busy
+	// machine, and the next refresh recovers. Record it, and what git says.
+	for attempt := 1; len(app.gitStatus.Conflicts) != 1; attempt++ {
+		out, statusErr := exec.Command("git", "-C", ws, "status", "--porcelain=v2", "--branch").CombinedOutput()
+		msg := fmt.Sprintf("attempt %d: expected 1 conflict in gitStatus, got %+v; git status: %v\n%s", attempt, app.gitStatus, statusErr, out)
+		if attempt == 3 {
+			t.Fatal(msg)
+		}
+		t.Log(msg)
+		app.refreshGit()
 	}
 	app.openConflictsDialog()
 	tester.Frame()

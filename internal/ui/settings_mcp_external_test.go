@@ -74,22 +74,9 @@ func newExternalMCPTestApp(t *testing.T) (*App, string, string, string) {
 // callback need it: writing a config file also wakes the workspace file watcher,
 // whose refresh can arrive first and be mistaken for the awaited callback.
 func externalMCPCallbackQueue(ch chan<- func()) func(func()) {
-	return func(fn func()) {
-		pcs := make([]uintptr, 8)
-		frames := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs)])
-		for {
-			frame, more := frames.Next()
-			if strings.HasSuffix(frame.Function, ".(*App).postUI") {
-				if poster, _ := frames.Next(); filepath.Base(poster.File) == "settings_mcp_external.go" {
-					ch <- fn
-				}
-				return
-			}
-			if !more {
-				return
-			}
-		}
-	}
+	return postUICallbackQueue(ch, func(poster runtime.Frame) bool {
+		return filepath.Base(poster.File) == "settings_mcp_external.go"
+	})
 }
 
 func drainPostUICallbacks(t *testing.T, ch <-chan func(), cond func() bool) {

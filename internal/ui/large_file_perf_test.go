@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -179,15 +180,16 @@ func TestEnsureTabOutlineAsyncAndCollapsedLazy(t *testing.T) {
 
 	events := make(chan func(), 8)
 	app.hasLiveWindow.Store(true)
-	app.winMu.Lock()
-	app.testPostUIHook = func(fn func()) { events <- fn }
-	app.winMu.Unlock()
+	app.setTestPostUIHook(postUICallbackQueue(events, func(poster runtime.Frame) bool {
+		return strings.Contains(poster.Function, ".ensureTabOutline.")
+	}))
 	t.Cleanup(func() {
 		app.hasLiveWindow.Store(false)
-		app.winMu.Lock()
-		app.testPostUIHook = nil
-		app.winMu.Unlock()
+		app.setTestPostUIHook(nil)
 	})
+
+	// Other parts of the app post callbacks at any time; they must not count.
+	app.postUI(func() {})
 
 	// 1. Collapsed Outline sidebar must NOT trigger ensureTabOutline.
 	app.outlineOpen = false
