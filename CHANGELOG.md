@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.9.2 (2026-12-23)
+
+### 中文
+
+- **Windows 修复**：
+  - 保存 Gode 设置，或把 MCP 配置写入 Claude、Codex、Cursor 等客户端时，若文件被杀毒软件、索引服务或另一个程序短暂占用，会自动重试，不再直接报错。
+  - 重试前会重新检查 MCP 配置文件：如果占用它的程序刚好改了内容，Gode 会提示文件已被外部修改，不会覆盖对方的改动。
+- **发布与测试**：
+  - 发布流程新增 Intel 机器作为第三备选：两种 Apple 芯片机器都排不到时自动切换，并在打包前确认产出的仍是 Apple 芯片应用。
+  - 修复几个在繁忙机器上偶发失败的测试，减少发布被误拦的情况。
+
+### English
+
+- **Windows fixes**:
+  - Saving Gode settings, or writing MCP configs for clients such as Claude, Codex and Cursor, now retries when antivirus, an indexer or another program briefly holds the file open, instead of failing straight away.
+  - The MCP config file is checked again before every retry. If the program holding it has just changed it, Gode reports that the file was modified externally and does not overwrite that change.
+- **Releases & tests**:
+  - Release builds now fall back to an Intel machine when neither Apple silicon pool has one free, and check that the packaged app is still built for Apple silicon.
+  - Fixed several tests that occasionally failed on busy machines and could hold up a release.
+
 ## v0.9.1 (2026-12-23)
 
 ### 中文
