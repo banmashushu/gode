@@ -62,12 +62,6 @@ jobs:
             -run '^Test(GodeScrollLink|DeferredFrames|DrawSoon|GodeMetalResume|TrimDrawables|PrefetchedFrames|PendingFrames)$' \
             github.com/egoist/mygo/internal/darwin github.com/egoist/mygo/internal/gpu/metal
 
-      - name: Run UI tests with a packaged editor
-        run: |
-          export GODE_TEST_PROPERTIES_ZIP="$RUNNER_TEMP/properties.zip"
-          ./scripts/package-properties-plugin.sh "$GODE_TEST_PROPERTIES_ZIP"
-          GODE_TEST_LARGE_SURFACE=1 CGO_ENABLED=0 python3 scripts/go-macos.py test -count=1 ./internal/ui/...
-
       - name: Run core tests with race detector
         run: |
           go test -race -count=1 \
@@ -114,6 +108,35 @@ jobs:
             ./internal/theme/... \
             .
 
+  macos-ui:
+    name: macOS (arm64) UI Tests (${{ matrix.shard }})
+    # As above: release.yml runs these shards for release pushes.
+    if: >-
+      github.event_name != 'push' ||
+      !startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: macos-15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    env:
+      GOTOOLCHAIN: auto
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run UI tests
+        run: |
+          export GODE_TEST_PROPERTIES_ZIP="$RUNNER_TEMP/properties.zip"
+          ./scripts/package-properties-plugin.sh "$GODE_TEST_PROPERTIES_ZIP"
+          GODE_TEST_LARGE_SURFACE=1 python3 scripts/ui_test_shard.py "${{ matrix.shard }}" --go "python3 scripts/go-macos.py"
+
   linux:
     name: Linux (amd64) Build & Tests
     runs-on: ubuntu-latest
@@ -124,6 +147,9 @@ jobs:
 
       - name: Test macOS queue failover and release idempotency
         run: python3 -B scripts/test_release_macos.py
+
+      - name: Test UI test sharding
+        run: python3 -B scripts/test_ui_test_shard.py
 
       - uses: actions/setup-go@v5
         with:
@@ -142,15 +168,39 @@ jobs:
       - name: Build all packages
         run: CGO_ENABLED=0 go build ./...
 
-      - name: Run UI & core tests
+      - name: Run core tests
         run: |
           export GODE_TEST_PROPERTIES_ZIP="$RUNNER_TEMP/properties.zip"
           ./scripts/package-properties-plugin.sh "$GODE_TEST_PROPERTIES_ZIP"
-          CGO_ENABLED=0 go test -count=1 ./internal/ui/...
           go test -race -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/... ./internal/plugins/... ./pkg/godeplugin/... ./examples/plugins/properties/...
 
       - name: Verify MyGo Linux build
         run: go tool mygo build -platform linux/amd64
+
+  linux-ui:
+    name: Linux (amd64) UI Tests (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/2", "2/2"]
+    env:
+      GOTOOLCHAIN: auto
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run UI tests
+        run: |
+          export GODE_TEST_PROPERTIES_ZIP="$RUNNER_TEMP/properties.zip"
+          ./scripts/package-properties-plugin.sh "$GODE_TEST_PROPERTIES_ZIP"
+          python3 scripts/ui_test_shard.py "${{ matrix.shard }}"
 
   windows:
     name: Windows (amd64) Build & Tests
@@ -158,6 +208,11 @@ jobs:
     env:
       GOTOOLCHAIN: auto
     steps:
+      # Git for Windows checks files out with CRLF by default. The tests compare
+      # the exact bytes of files in the repositories they create.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
@@ -175,8 +230,36 @@ jobs:
         shell: pwsh
         run: |
           $env:CGO_ENABLED = "0"
-          go test -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/keymap/... ./internal/plugins/... ./pkg/godeplugin/... ./examples/plugins/properties/... ./internal/theme/... ./internal/ui/...
+          go test -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/keymap/... ./internal/plugins/... ./pkg/godeplugin/... ./examples/plugins/properties/... ./internal/theme/...
 
       - name: Verify MyGo Windows build
         shell: pwsh
         run: go tool mygo build -platform windows/amd64 -skip-installer
+
+  windows-ui:
+    name: Windows (amd64) UI Tests (${{ matrix.shard }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    env:
+      GOTOOLCHAIN: auto
+      CGO_ENABLED: "0"
+    steps:
+      # Git for Windows checks files out with CRLF by default. The tests compare
+      # the exact bytes of files in the repositories they create.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run UI tests
+        run: |
+          python scripts/ui_test_shard.py "${{ matrix.shard }}"
