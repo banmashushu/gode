@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/markdown/parser"
 
 	"gode/internal/theme"
@@ -198,4 +199,34 @@ func markdownLines(s string) func(func(string, int) bool) {
 			start += len(line)
 		}
 	}
+}
+
+// hardenSoftBreaks keeps the lines of a message as they were typed. Markdown
+// would otherwise join them into one paragraph.
+func hardenSoftBreaks(src string) string {
+	var out strings.Builder
+	d, last := parser.Parse(src), 0
+	for i := range d.Len() {
+		for _, in := range d.Inlines(i) {
+			if in.Kind == parser.SoftBreak && in.Start >= last {
+				out.WriteString(src[last:in.Start])
+				out.WriteString("  ")
+				last = in.Start
+			}
+		}
+	}
+	return out.String() + src[last:]
+}
+
+type sentMarkdown struct{ text, shown string }
+
+// messageMarkdown shows what the user wrote in a chat or a comment.
+func messageMarkdown(c *ui.Context, key, text string, opts *markdown.Options) ui.Element {
+	box := ui.Column(c.Key(key)).MinWidth(0)
+	m := ui.Local(box, "source", func() sentMarkdown { return sentMarkdown{} })
+	if m.text != text {
+		m.text, m.shown = text, hardenSoftBreaks(text)
+	}
+	box.Children(func() { markdown.View(c, m.shown, opts) })
+	return box
 }

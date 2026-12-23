@@ -165,3 +165,47 @@ func TestComposerContinuesLists(t *testing.T) {
 		t.Fatalf("plain newline became %q", app.ai.input)
 	}
 }
+
+func TestHardenSoftBreaks(t *testing.T) {
+	for in, want := range map[string]string{
+		"一\n二\n\n三":       "一  \n二\n\n三",
+		"https://a.b\n二":  "https://a.b  \n二",
+		"**一\n二**":        "**一  \n二**",
+		"- 一\n  续\n- 二":   "- 一  \n  续\n- 二",
+		"```\na\nb\n```":  "```\na\nb\n```",
+		"- 一\n- 二":        "- 一\n- 二",
+		"|a|\n|-|\n|b|\n": "|a|\n|-|\n|b|\n",
+		"一  \n二":          "一  \n二",
+		"单行":              "单行",
+	} {
+		if got := hardenSoftBreaks(in); got != want {
+			t.Errorf("%q → %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSentMessageRendersMarkdown(t *testing.T) {
+	app := chatTestApp(t)
+	tt, _ := composerTester(t, app)
+	const text = "# 标题\n**粗**体 `foo_bar`\n第二行"
+	sess := app.ensureActiveAISession()
+	sess.Messages = []ai.Message{{ID: "u-1", Role: "user", Text: text, Done: true}}
+	tt.Frame()
+	if _, ok := tt.Find("标题"); !ok || tt.HasText("# 标题") || tt.HasText("**") {
+		t.Fatalf("message shows its source: %q", tt.Texts())
+	}
+	if _, ok := tt.Find("粗体 foo_bar\n第二行"); !ok {
+		t.Fatalf("line break lost: %q", tt.Texts())
+	}
+	chatClick(t, tt, "复制消息")
+	if got := tt.Clipboard(); got != text {
+		t.Fatalf("copied %q", got)
+	}
+
+	// A short message keeps a short bubble at the right.
+	sess.Messages[0].Text = "好"
+	tt.Frame()
+	if r, ok := tt.Find("好"); !ok || r.X < 470*.6 || r.W > 470*.4 {
+		t.Fatalf("short message at %v", r)
+	}
+}

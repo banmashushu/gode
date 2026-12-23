@@ -6466,7 +6466,7 @@ func (a *App) aiConversationStreamOpts(c *ui.Context, p theme.Palette, sess ai.S
 				}
 				for i, msg := range sess.Messages {
 					if msg.Role == "user" {
-						a.aiUserMessageCard(c, p, msg, i)
+						a.aiUserMessageCard(c, p, msg, i, mdOpts)
 					} else {
 						if i == len(sess.Messages)-1 && len(msg.PlanSteps) == 0 {
 							msg.PlanSteps = sess.PlanSteps
@@ -6592,8 +6592,7 @@ func (a *App) aiEmptyLaunchpad(c *ui.Context, p theme.Palette, sess ai.Session) 
 	})
 }
 
-func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, idx int) {
-	chatFS := a.aiChatFontSize()
+func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, idx int, mdOpts *markdown.Options) {
 	ui.Column(c.Key(fmt.Sprintf("ai-user-%s-%d", msg.ID, idx))).FillWidth().AlignItems(ui.End).Gap(2).Children(func() {
 		ui.Column(c.Key("bubble")).MaxWidthPercent(88).MinWidth(0).Padding(10, 14).Gap(6).
 			Radius(13).Background(p.GroupBg.Mix(p.Text, .035)).Children(func() {
@@ -6616,7 +6615,7 @@ func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 				})
 			}
 			if msg.Text != "" {
-				ui.Text(c, msg.Text).FontSize(chatFS).LineHeight(1.5).TextColor(p.Text).Wrap()
+				messageMarkdown(c, "text", msg.Text, mdOpts)
 			}
 		})
 
