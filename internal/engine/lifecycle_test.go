@@ -356,12 +356,17 @@ func TestWatcherDetectsLinkedGitWorktreeChanges(t *testing.T) {
 	})
 	eng.StartWatcher(50 * time.Millisecond)
 
-	// Give native watcher a brief moment to settle, then update linked HEAD.
-	time.Sleep(120 * time.Millisecond)
-	_ = os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	// The watcher takes its baseline in the background, so a change made too
+	// early on a busy machine is part of it. Keep switching the linked HEAD.
+	branches := []string{"main", "feat"}
+	deadline := time.Now().Add(10 * time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
+		if i%10 == 0 {
+			head := "ref: refs/heads/" + branches[i/10%2] + "\n"
+			if err := os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte(head), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
 		mu.Lock()
 		n := gitChanges
 		mu.Unlock()

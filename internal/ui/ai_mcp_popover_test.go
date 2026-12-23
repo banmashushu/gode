@@ -180,10 +180,14 @@ func TestMCPRecoveryStaysInPopoverNotChatAndSupportsNarrowWidth(t *testing.T) {
 func TestMCPSlashCommandRouting(t *testing.T) {
 	bk := &mcpTestBackend{id: "claude_mock", name: "Claude Mock", kind: ai.BackendClaudeCLI}
 	app, sess := setupMCPTestSession(t, bk)
+	q := r15TestUIQueue(t, app)
 
-	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "devops", ai.MCPErrorOAuthExpired, "OAuth token expired", nil)
-	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "billing-api", ai.MCPErrorStaticHeader401, "401 X-API-Key rejected", nil)
-	app.ai.mgr.RecordMCPAuthIncident(sess.ID, "sec-audit", ai.MCPErrorForbidden403, "403 insufficient_scope", []string{"read:ci"})
+	recordIncidents := func() {
+		app.ai.mgr.RecordMCPAuthIncident(sess.ID, "devops", ai.MCPErrorOAuthExpired, "OAuth token expired", nil)
+		app.ai.mgr.RecordMCPAuthIncident(sess.ID, "billing-api", ai.MCPErrorStaticHeader401, "401 X-API-Key rejected", nil)
+		app.ai.mgr.RecordMCPAuthIncident(sess.ID, "sec-audit", ai.MCPErrorForbidden403, "403 insufficient_scope", []string{"read:ci"})
+	}
+	recordIncidents()
 
 	// 1. `/mcp` opens floating popover
 	app.ai.input = "/mcp"
@@ -194,6 +198,11 @@ func TestMCPSlashCommandRouting(t *testing.T) {
 	if bk.turns.Load() != 0 {
 		t.Fatalf("/mcp must never send a turn to the LLM")
 	}
+
+	// The refresh started by `/mcp` replaces the server list, and this backend
+	// reports none. Let it finish so it cannot land in the middle of the checks.
+	r15TestPumpUI(t, q, func() bool { return app.ai.mcp.refreshingSession == "" })
+	recordIncidents()
 
 	// 2. `/mcp auth billing-api` (static-header-401) rejected cleanly
 	app.ai.popover = ""
