@@ -5935,6 +5935,9 @@ func TestR9SessionReplacementOnInitialNotifyRollsBackDiskAndPreservesReconfirm(t
 }
 
 func TestR9AsyncDequeueInitialSaveErrorBlocksAndPreservesAttachments(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 0500 does not make a directory read-only on Windows")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("chmod 0500 does not block root writes")
 	}
@@ -6118,6 +6121,9 @@ func newR10MockEditOpenAIBackend(id string, svc engine.Service, broker *Approval
 }
 
 func TestR10RawWorktreeDispatchTrailingSpaceAndSymlinkDotDot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+	}
 	setupRepoAndWorktrees := func(t *testing.T) (baseDir, hostDir, trailingWT, symlinkWTActual, symlinkDotDotPath string) {
 		t.Helper()
 		baseDir = t.TempDir()
@@ -9202,6 +9208,9 @@ func TestR13ConcurrentSendAndBackendSwitchNoDataRace(t *testing.T) {
 }
 
 func TestR13PersistedSessionInitialSavePermissionDeniedFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 0500 does not make a directory read-only on Windows")
+	}
 	// P0-2 (Core): When SessionStore initial save fails with ANY error (including
 	// EACCES permission denied, not only version conflict / replaced), both
 	// SendPrompt and SendPromptWait MUST fail closed BEFORE backend.RunTurn,

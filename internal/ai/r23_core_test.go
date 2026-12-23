@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -688,6 +689,9 @@ func TestR23DelegationIrreversibleDeliveredTerminalState(t *testing.T) {
 	})
 
 	t.Run("confirm-persist-failure-keeps-in-memory-seal", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("chmod 0500 does not make a directory read-only on Windows")
+		}
 		if os.Geteuid() == 0 {
 			t.Skip("running as root bypasses chmod 0500")
 		}

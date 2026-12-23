@@ -940,7 +940,9 @@ func TestR22DeliveryOutcomeAndCompensation(t *testing.T) {
 					t.Fatalf("expected admission nil, got %v", aErr)
 				}
 				// Mirror UI: ACK immediately upon admission!
-				if ackErr := dlgSvc.AckDeliveryWithToken(parent.ID, claimed.DeliveryID, claimed.ClaimToken); ackErr != nil {
+				// The turn may already have failed and compensated the claim.
+				ackErr := dlgSvc.AckDeliveryWithToken(parent.ID, claimed.DeliveryID, claimed.ClaimToken)
+				if ackErr != nil && !errors.Is(ackErr, ErrDeliveryNotClaimed) {
 					t.Fatalf("AckDeliveryWithToken: %v", ackErr)
 				}
 				r21WaitTurnIdle(t, m, parent.ID)
@@ -948,6 +950,9 @@ func TestR22DeliveryOutcomeAndCompensation(t *testing.T) {
 				case attempt = <-outcomeCh:
 				case <-time.After(3 * time.Second):
 					t.Fatal("timed out waiting for DeliveryAttempt outcome")
+				}
+				if ackErr != nil && attempt.Outcome != DeliveryOutcomeGuaranteedUnsent {
+					t.Fatalf("AckDeliveryWithToken: %v with outcome %s", ackErr, attempt.Outcome)
 				}
 				return true, attempt
 			}

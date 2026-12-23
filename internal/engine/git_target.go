@@ -17,6 +17,7 @@ import (
 	"time"
 	"weak"
 
+	"gode/internal/fsident"
 	"gode/internal/git"
 	"gode/internal/gitidentity"
 	"gode/internal/gotools"
@@ -546,7 +547,7 @@ func (e *Engine) walkGitPath(
 			return gitWalkResult{}, fmt.Errorf("workspace root %q cannot be resolved physically", roots[startRootIdx].Name)
 		}
 		cur = canonRoots[startRootIdx]
-		info, err := os.Stat(cur)
+		info, err := fsident.Stat(cur)
 		if err != nil || !info.IsDir() {
 			return gitWalkResult{}, fmt.Errorf("workspace root %q is not an accessible directory", roots[startRootIdx].Name)
 		}
@@ -557,7 +558,7 @@ func (e *Engine) walkGitPath(
 			return gitWalkResult{}, fmt.Errorf("path %q is outside registered workspace roots", origArg)
 		}
 		cur = volRoot
-		info, err := os.Stat(cur)
+		info, err := fsident.Stat(cur)
 		if err != nil || !info.IsDir() {
 			return gitWalkResult{}, fmt.Errorf("root volume %q is not an accessible directory", volRoot)
 		}
@@ -657,7 +658,7 @@ func (e *Engine) walkGitPath(
 				usedDotDotInRoot = true
 			}
 			cur = popRawGitParent(cur)
-			info, statErr := os.Stat(cur)
+			info, statErr := fsident.Stat(cur)
 			if statErr != nil || !info.IsDir() {
 				return gitWalkResult{}, fmt.Errorf("path %q parent directory is inaccessible", origArg)
 			}
@@ -669,7 +670,7 @@ func (e *Engine) walkGitPath(
 		}
 
 		next := joinRawDirRel(cur, comp)
-		fi, err := os.Lstat(next)
+		fi, err := fsident.Lstat(next)
 		if err != nil {
 			if os.IsNotExist(err) {
 				if anchoredIdx < 0 || awaitingReentry {
@@ -1070,7 +1071,7 @@ func (e *Engine) PrepareGitStage(ctx context.Context, rootSelector string, paths
 		if ok {
 			canonRoots[i] = c
 		}
-		info, _ := os.Stat(r.Dir)
+		info, _ := fsident.Stat(r.Dir)
 		rootsSnap[i] = workspaceRootSnap{
 			name:     r.Name,
 			dir:      r.Dir,
@@ -1517,7 +1518,7 @@ type stageFileStateSnap struct {
 }
 
 func captureStageFileStateSnap(p string) (stageFileStateSnap, error) {
-	fi, err := os.Lstat(p)
+	fi, err := fsident.Lstat(p)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return stageFileStateSnap{path: p, exists: false}, nil
@@ -1792,7 +1793,7 @@ func captureRepoPreflightBaseline(rp repoStagePlan) (repoPreflightBaseline, erro
 		}
 		switch t.leafKind {
 		case GitTargetKindRegular:
-			fi, err := os.Lstat(t.leafAbs)
+			fi, err := fsident.Lstat(t.leafAbs)
 			if err != nil {
 				return repoPreflightBaseline{}, fmt.Errorf("stat target file %q in %q: %w", t.localRel, rp.root.Name, err)
 			}

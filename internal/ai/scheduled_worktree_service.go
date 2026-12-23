@@ -19,6 +19,7 @@ import (
 	"gode/internal/dap"
 	"gode/internal/deps"
 	"gode/internal/engine"
+	"gode/internal/fsident"
 	"gode/internal/git"
 	"gode/internal/gotools"
 	"gode/internal/lsp"
@@ -345,7 +346,7 @@ func (s *scheduledToolService) bindPhysicalWorkdirPin(rawDir, canonDir string, i
 		return
 	}
 	if info == nil {
-		st, err := os.Stat(raw)
+		st, err := fsident.Stat(raw)
 		if err != nil || !st.IsDir() {
 			if explicit {
 				s.pinnedRawWorkdir = safeCleanFSPath(raw)

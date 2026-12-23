@@ -18,6 +18,7 @@ import (
 	"weak"
 
 	"gode/internal/config"
+	"gode/internal/fsident"
 )
 
 // Session represents one persisted AI conversation scoped to a workspace root
@@ -443,7 +444,7 @@ func replaceSessionFile(tmp, path string) error {
 		windowsSessionFiles.Lock()
 		defer windowsSessionFiles.Unlock()
 	}
-	return os.Rename(tmp, path)
+	return renameReplacing(tmp, path)
 }
 
 func removeSessionFile(path string) error {
@@ -942,7 +943,7 @@ func statSessionFile(path string) (os.FileInfo, error) {
 		windowsSessionFiles.RLock()
 		defer windowsSessionFiles.RUnlock()
 	}
-	return os.Stat(path)
+	return fsident.Stat(path)
 }
 
 func sameSessionFileStat(a, b os.FileInfo) bool {

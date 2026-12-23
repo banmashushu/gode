@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"gode/internal/fsident"
 	gp "gode/pkg/godeplugin"
 )
 
@@ -74,7 +75,7 @@ func (s *EditorSession) bindWorkspace() {
 		if err != nil {
 			continue
 		}
-		st, err := os.Stat(real)
+		st, err := fsident.Stat(real)
 		if err != nil || !st.IsDir() {
 			continue
 		}

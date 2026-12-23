@@ -1864,6 +1864,9 @@ func TestPlanAR2DeleteBlocksNewIgnoredFileAndOtherWindowWorktreeAndPostCASTakeov
 	if err := os.WriteFile(newIgnored, []byte("precious-v2-changed"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The new error text grows the dialog. Let its transition settle first:
+	// until then the clip still hides the buttons.
+	tt.Advance(theme.DurDialogIn + 50*time.Millisecond)
 	if err := tt.Click("确认删除工作树"); err != nil {
 		t.Fatalf("click confirm delete after ignored content change: %v", err)
 	}
@@ -9166,6 +9169,9 @@ func TestR10PluginWorkflowOnHealthyCompletedLiveTaskUsesIsolatedSession(t *testi
 	})
 
 	t.Run("raw_fs_path_helpers_preserve_trailing_space_and_symlink_dotdot", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+		}
 		base := t.TempDir()
 		hostDir := filepath.Join(base, "host")
 		trailingDir := filepath.Join(base, "host ")
@@ -9530,6 +9536,9 @@ func TestR10RebindRollbackPerFieldAndDiskConvergence(t *testing.T) {
 	})
 
 	t.Run("raw-path-trailing-space-and-symlink-dotdot", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+		}
 		base := t.TempDir()
 		hostDir := filepath.Join(base, "host")
 		trailingDir := filepath.Join(base, "host ")
@@ -9687,6 +9696,9 @@ func TestR10RebindRollbackPerFieldAndDiskConvergence(t *testing.T) {
 //     "project "'s real HEAD/BaseCommitSHA, fail closed on physical directory
 //     identity mismatch, and never publish a green snapshot for a failing target.
 func TestR13LivePathTrailingSpaceAndSymlinkSchedulerAndVerify(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+	}
 	setupSiblingFixture := func(t *testing.T) (parent, sibling, actual, alias, siblingSHA, trueSHA string) {
 		t.Helper()
 		parent = t.TempDir()
@@ -10230,6 +10242,9 @@ func TestR13LivePathTrailingSpaceAndSymlinkSchedulerAndVerify(t *testing.T) {
 //     retargeted, dispatchWokenLiveWriteEntry / startWokenLiveWriteEntry fails
 //     closed (ExecInterrupted, zero backend calls) and releases slot X cleanly.
 func TestR14LiveWriteSchedulerExactSlotReleaseWithBusyPeer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+	}
 	t.Run("retarget-with-busy-peer-and-exact-key", func(t *testing.T) {
 		base := t.TempDir()
 		x := filepath.Join(base, "work ")
@@ -10459,6 +10474,9 @@ func TestR14LiveWriteSchedulerExactSlotReleaseWithBusyPeer(t *testing.T) {
 //     ExecCompleted or writes replacement repo metadata, and always releases
 //     the exact acquired slot key.
 func TestR14LivePhysicalDirIdentityCaptureVerifyAndInterrupt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+	}
 	t.Run("in-place-swap-and-alias-retarget-helpers", func(t *testing.T) {
 		base := t.TempDir()
 		x := filepath.Join(base, "live ")
@@ -10735,6 +10753,9 @@ func TestR14LivePhysicalDirIdentityCaptureVerifyAndInterrupt(t *testing.T) {
 // physical directory identity AFTER tests complete and fail closed when the
 // entry symlink is repointed or the directory is replaced in-place mid-test.
 func TestR14EngineAndWorkflowPostTestPhysicalDirVerification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+	}
 	setupGateRepos := func(t *testing.T) (x, y, alias, ready, finish string) {
 		t.Helper()
 		base := t.TempDir()
@@ -12156,6 +12177,9 @@ func TestR17PluginOrphanBranchPinAndTrailingSpace(t *testing.T) {
 		"trailing-space-raw-alias",
 	} {
 		t.Run(kind, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+			}
 			base := t.TempDir()
 			x := filepath.Join(base, "app ")
 			y := filepath.Join(base, "app")

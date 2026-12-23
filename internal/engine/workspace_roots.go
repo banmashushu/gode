@@ -11,6 +11,7 @@ import (
 	"sync"
 	"weak"
 
+	"gode/internal/fsident"
 	"gode/internal/gitidentity"
 )
 
@@ -365,13 +366,13 @@ func (e *Engine) AddWorkspaceRoot(dir string) (WorkspaceRoot, bool, error) {
 		}
 		absDir = filepath.Clean(absDir)
 	}
-	info, err := os.Stat(absDir)
+	info, err := fsident.Stat(absDir)
 	if err != nil {
 		return WorkspaceRoot{}, false, fmt.Errorf("无法打开目录: %w", err)
 	}
 	if !info.IsDir() {
 		absDir = filepath.Dir(absDir)
-		info, err = os.Stat(absDir)
+		info, err = fsident.Stat(absDir)
 		if err != nil {
 			return WorkspaceRoot{}, false, err
 		}
@@ -1160,7 +1161,7 @@ func resolveRootCommonDir(gitDir string) (string, os.FileInfo) {
 			}
 		}
 	}
-	info, _ := os.Stat(commonDir)
+	info, _ := fsident.Stat(commonDir)
 	return commonDir, info
 }
 
@@ -1259,7 +1260,7 @@ func (e *Engine) captureRootIdentityPhysical(rootID, rawDir string, rootsVer, at
 		return RootIdentity{}, fmt.Errorf("capture git identity for root %q: %w", rawDir, gitErr)
 	}
 	if found {
-		dotGitInfo, lErr := os.Lstat(dotGitPath)
+		dotGitInfo, lErr := fsident.Lstat(dotGitPath)
 		if lErr != nil {
 			return RootIdentity{}, fmt.Errorf("stat .git metadata for root %q: %w", rawDir, lErr)
 		}

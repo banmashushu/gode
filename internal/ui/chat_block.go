@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"gode/internal/engine"
+	"gode/internal/fsident"
 	"gode/internal/git"
 	"gode/internal/theme"
 )
@@ -368,7 +369,7 @@ func (a *App) chatPatchTarget(path string) (os.FileInfo, error) {
 	if err != nil || real != filepath.Join(dir, filepath.FromSlash(rel)) {
 		return nil, errChatPatch
 	}
-	info, err := os.Lstat(path)
+	info, err := fsident.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, errChatPatch
 	}

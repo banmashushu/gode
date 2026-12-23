@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"gode/internal/engine"
+	"gode/internal/fsident"
 	"gode/internal/git"
 )
 
@@ -315,7 +316,7 @@ func verifiedCommandGrant(ctx context.Context, p PendingApproval) *CommandGrant 
 	if err != nil || launch != c.launchPath {
 		return nil
 	}
-	launchInfo, err := os.Stat(launch)
+	launchInfo, err := fsident.Stat(launch)
 	if err != nil || !launchInfo.IsDir() {
 		return nil
 	}
@@ -323,11 +324,11 @@ func verifiedCommandGrant(ctx context.Context, p PendingApproval) *CommandGrant 
 	if err != nil || !localTo(c.workspaceRoot, dir) {
 		return nil
 	}
-	dirInfo, err := os.Stat(dir)
+	dirInfo, err := fsident.Stat(dir)
 	if err != nil || !dirInfo.IsDir() {
 		return nil
 	}
-	rootInfo, err := os.Stat(c.workspaceRoot)
+	rootInfo, err := fsident.Stat(c.workspaceRoot)
 	if err != nil || !rootInfo.IsDir() {
 		return nil
 	}
@@ -363,7 +364,7 @@ func verifiedCommandGrant(ctx context.Context, p PendingApproval) *CommandGrant 
 	if err != nil || !localTo(c.workspaceRoot, repo.Root) || !localTo(repo.Root, dir) {
 		return nil
 	}
-	g.gitIdentity, err = os.Stat(repo.GitDir)
+	g.gitIdentity, err = fsident.Stat(repo.GitDir)
 	if err != nil || !g.gitIdentity.IsDir() {
 		return nil
 	}
@@ -460,7 +461,7 @@ func bindCommandTargetRootsWithGuard(e *engine.Engine, guard *TurnGuard, p *Pend
 			seenChecks[d] = true
 			if resolved, rErr := filepath.EvalSymlinks(d); rErr == nil {
 				resolved = filepath.Clean(resolved)
-				if info, sErr := os.Stat(resolved); sErr == nil && info.IsDir() {
+				if info, sErr := fsident.Stat(resolved); sErr == nil && info.IsDir() {
 					dirChecks = append(dirChecks, cmdDirCheck{
 						rawDir:   d,
 						canonDir: resolved,

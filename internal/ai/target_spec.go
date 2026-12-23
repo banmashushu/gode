@@ -1660,7 +1660,7 @@ func writeHubJSONAtomic(path string, v any) error {
 		windowsHubFileMu.Lock()
 		defer windowsHubFileMu.Unlock()
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameReplacing(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}

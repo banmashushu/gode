@@ -15,6 +15,7 @@ import (
 
 	"gode/internal/dap"
 	"gode/internal/engine"
+	"gode/internal/fsident"
 	"gode/internal/gotools"
 )
 
@@ -293,7 +294,7 @@ func walkTargetInRoot(eng *engine.Engine, root engine.RootIdentity, rawPath, raw
 				continue
 			}
 			cand := filepath.Join(cur, comp)
-			linfo, lErr := os.Lstat(cand)
+			linfo, lErr := fsident.Lstat(cand)
 			if errors.Is(lErr, os.ErrNotExist) {
 				parentMissing = true
 				cur = cand
@@ -312,7 +313,7 @@ func walkTargetInRoot(eng *engine.Engine, root engine.RootIdentity, rawPath, raw
 					return fmt.Errorf("resolve parent symlink for %q: %w", rawPath, eErr)
 				}
 				resolved = filepath.Clean(resolved)
-				tInfo, sErr := os.Stat(resolved)
+				tInfo, sErr := fsident.Stat(resolved)
 				if sErr != nil || !tInfo.IsDir() {
 					return fmt.Errorf("parent symlink %q does not resolve to a directory", cand)
 				}
@@ -362,7 +363,7 @@ func walkTargetInRoot(eng *engine.Engine, root engine.RootIdentity, rawPath, raw
 		}
 		var leafDirInfo os.FileInfo
 		if !parentMissing {
-			if st, sErr := os.Lstat(cur); sErr == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
+			if st, sErr := fsident.Lstat(cur); sErr == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 {
 				leafDirInfo = st
 			}
 		}
@@ -399,7 +400,7 @@ func walkTargetInRoot(eng *engine.Engine, root engine.RootIdentity, rawPath, raw
 		leafResolved  string
 	)
 	if !parentMissing {
-		linfo, lErr := os.Lstat(leafCand)
+		linfo, lErr := fsident.Lstat(leafCand)
 		if lErr == nil {
 			leafExisted = true
 			leafInfo = linfo

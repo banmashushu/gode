@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
+
+	"gode/internal/fsident"
 )
 
 // MaxEditorFileBytes bounds a complete input, serialized output or recovery copy.
@@ -528,7 +530,7 @@ func (f *EditorFile) Close() {
 		}
 		return
 	}
-	info, err := os.Stat(f.path)
+	info, err := fsident.Stat(f.path)
 	if err == nil && !f.conflicted && os.SameFile(f.info, info) && sameEditorStamp(f.info, info) {
 		return
 	}

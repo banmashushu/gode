@@ -946,6 +946,9 @@ func TestCanonicalSchedulePathAndSameWorkspaceDirTrailingSpace(t *testing.T) {
 }
 
 func TestCanonicalSchedulePathSymlinkDotDotAndCaseSpelling(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+	}
 	base := t.TempDir()
 	holder := filepath.Join(base, "HolderDir")
 	targetParent := filepath.Join(base, "TargetParent")

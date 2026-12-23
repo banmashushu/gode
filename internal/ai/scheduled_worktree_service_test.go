@@ -328,6 +328,9 @@ func TestR10RawWorktreeGitCanonicalPathAndSamePath(t *testing.T) {
 	}
 
 	// 2. "<symlink>/.." traversal ("alias/../host") must resolve alias before "..".
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+	}
 	baseDir := filepath.Join(tmp, "base")
 	baseHost := filepath.Join(baseDir, "host")
 	otherDir := filepath.Join(tmp, "other")

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gode/internal/fsident"
 )
 
 // HeadState classifies a repository's HEAD status explicitly so corrupted
@@ -137,7 +139,7 @@ func ResolveGitDir(canonDir string, requireRootDotGit bool) (dotGitPath, gitDir 
 				return "", "", nil, "", true, fmt.Errorf("resolve canonical git dir %q: %w", cand, evalErr)
 			}
 			cleanGitDir := filepath.Clean(eval)
-			gdInfo, gdErr := os.Stat(cleanGitDir)
+			gdInfo, gdErr := fsident.Stat(cleanGitDir)
 			if gdErr != nil || !gdInfo.IsDir() || !os.SameFile(st, gdInfo) {
 				return "", "", nil, "", true, fmt.Errorf("git dir %q physical identity mismatch", cleanGitDir)
 			}
@@ -165,7 +167,7 @@ func ResolveGitDir(canonDir string, requireRootDotGit bool) (dotGitPath, gitDir 
 			return "", "", nil, "", true, fmt.Errorf("resolve canonical gitdir %q: %w", target, evalErr)
 		}
 		cleanGitDir := filepath.Clean(eval)
-		gdInfo, gdErr := os.Stat(cleanGitDir)
+		gdInfo, gdErr := fsident.Stat(cleanGitDir)
 		if gdErr != nil || !gdInfo.IsDir() {
 			return "", "", nil, "", true, fmt.Errorf("gitdir %q is not an accessible directory", cleanGitDir)
 		}
@@ -518,8 +520,8 @@ func Probe(canonDir string, requireRootDotGit bool) (Identity, error) {
 		return Identity{State: HeadNoRepo}, nil
 	}
 	commonDir := resolveCommonDirFast(gitDir)
-	dotGitInfo, _ := os.Lstat(dotGitPath)
-	commonDirInfo, _ := os.Stat(commonDir)
+	dotGitInfo, _ := fsident.Lstat(dotGitPath)
+	commonDirInfo, _ := fsident.Stat(commonDir)
 	base := Identity{
 		DotGitPath:    dotGitPath,
 		DotGitInfo:    dotGitInfo,
@@ -2719,7 +2721,7 @@ func CaptureReftableStackSnapshot(tablesListPath string, protectedRefs []string)
 	}
 	dir := filepath.Dir(tablesListPath)
 	for attempt := 0; attempt < 4; attempt++ {
-		info, err := os.Stat(tablesListPath)
+		info, err := fsident.Stat(tablesListPath)
 		if err != nil {
 			return nil, fmt.Errorf("stat %q: %w", tablesListPath, err)
 		}
@@ -2809,7 +2811,7 @@ func VerifySharedReftableTransition(prev *ReftableStackSnapshot, protectedRefs [
 	dir := filepath.Dir(prev.TablesListPath)
 
 	for attempt := 0; attempt < 4; attempt++ {
-		curInfo, err := os.Stat(prev.TablesListPath)
+		curInfo, err := fsident.Stat(prev.TablesListPath)
 		if err != nil {
 			return nil, fmt.Errorf("%w: shared reftable %q unavailable: %w", ErrIdentityDrifted, prev.TablesListPath, err)
 		}

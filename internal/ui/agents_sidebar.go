@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -2589,6 +2590,15 @@ func clearLiveSessionPhysicalDir(sessionID string) {
 	livePhysicalDirMu.Unlock()
 }
 
+// samePathSpelling compares two resolved paths. Live write slot keys are
+// lowercased on Windows, while canonicalAgentDir keeps the on-disk case.
+func samePathSpelling(goos, a, b string) bool {
+	if goos == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 func verifyQueuedLivePhysicalDir(targetID, runID, slotKey, workdir string) error {
 	if queuedID, ok := lookupQueuedLivePhysicalDir(targetID, runID); ok {
 		return queuedID.verify()
@@ -2600,7 +2610,7 @@ func verifyQueuedLivePhysicalDir(targetID, runID, slotKey, workdir string) error
 		if err != nil || !info.IsDir() {
 			return fmt.Errorf("queued live slot %q is unavailable", sk)
 		}
-		if resolved := canonicalAgentDir(sk); resolved == "" || resolved != sk {
+		if resolved := canonicalAgentDir(sk); resolved == "" || !samePathSpelling(runtime.GOOS, resolved, sk) {
 			return fmt.Errorf("queued live slot %q was replaced or retargeted (%q)", sk, resolved)
 		}
 		if wd != "" && wd != sk && !samePhysicalDir(wd, sk) {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/fsident"
 	"gode/internal/lsp"
 )
 
@@ -199,7 +200,7 @@ func (e *Engine) CaptureFileSourcePrecondition(path string) (FileSourcePrecondit
 	if err := e.VerifyLeafPathInRootIdentity(abs, rootID); err != nil {
 		return FileSourcePrecondition{}, err
 	}
-	linfo, err := os.Lstat(abs)
+	linfo, err := fsident.Lstat(abs)
 	if err != nil {
 		return FileSourcePrecondition{}, fmt.Errorf("%w: source path %s: %w", ErrFilePreconditionFailed, path, err)
 	}

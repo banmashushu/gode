@@ -239,7 +239,7 @@ func writeScheduledStateContext(ctx context.Context, dir string, state scheduleS
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(dir, "tasks.json"))
+	return renameReplacing(f.Name(), filepath.Join(dir, "tasks.json"))
 }
 
 func (s *ScheduledStore) Snapshot() ([]ScheduledTask, []ScheduledRun, error) {

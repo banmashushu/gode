@@ -2888,10 +2888,10 @@ func TestR2PublishWindowAttentionPreservesSnoozedQuestionKindAndRepo(t *testing.
 	if att.BlockedSessions[sessC.ID] != "approval_snoozed" {
 		t.Fatalf("expected sessC kind=approval_snoozed, got %q", att.BlockedSessions[sessC.ID])
 	}
-	if att.BlockedSessionRepos[sessA.ID] != canonicalWorkspaceKey(wsA) {
+	if !samePathSpelling(runtime.GOOS, att.BlockedSessionRepos[sessA.ID], canonicalWorkspaceKey(wsA)) {
 		t.Fatalf("expected sessA repo=%q, got %q", canonicalWorkspaceKey(wsA), att.BlockedSessionRepos[sessA.ID])
 	}
-	if att.BlockedSessionRepos[sessB.ID] != canonicalWorkspaceKey(wsB) {
+	if !samePathSpelling(runtime.GOOS, att.BlockedSessionRepos[sessB.ID], canonicalWorkspaceKey(wsB)) {
 		t.Fatalf("expected sessB repo=%q, got %q", canonicalWorkspaceKey(wsB), att.BlockedSessionRepos[sessB.ID])
 	}
 
@@ -11094,6 +11094,9 @@ func TestR10ManagedLiveTaskBlockedFromForeignSecondaryScopeAndToolWrite(t *testi
 	})
 
 	t.Run("raw_workspace_path_trailing_space_and_symlink_dotdot", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+		}
 		base := t.TempDir()
 		hostDir := filepath.Join(base, "host")
 		spaceDir := filepath.Join(base, "host ")
@@ -12420,6 +12423,9 @@ func TestR13SlashAskPlanPersistFailureAbortsSendAndPreservesDraft(t *testing.T) 
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.makeReadOnly && runtime.GOOS == "windows" {
+				t.Skip("chmod 0500 does not make a directory read-only on Windows")
+			}
 			repoDir := r2InitGitRepo(t)
 			app := r7FastGitTestApp(t, repoDir)
 			hub := ai.NewHub(t.TempDir())
@@ -12547,6 +12553,9 @@ func TestR13SlashAskPlanPersistFailureAbortsSendAndPreservesDraft(t *testing.T) 
 
 	// Verify applyAIPermissionPolicy also surfaces persistence failure without claiming success.
 	t.Run("applyAIPermissionPolicy_store_0500", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("chmod 0500 does not make a directory read-only on Windows")
+		}
 		repoDir := r2InitGitRepo(t)
 		app := r7FastGitTestApp(t, repoDir)
 		sess := ai.NewDraftSession(repoDir, "openai", ai.BackendOpenAICompat, "test", ai.ModeAgent, ai.ApprovalAuto)
@@ -13723,6 +13732,9 @@ func TestR14ScheduledFollowUpCrossWindowDeleteFailsClosed(t *testing.T) {
 // writes to the replacement repository, interrupt the Live task, and release the
 // exact original Live write slot without disturbing busy peer slots.
 func TestR14LiveTargetPhysicalDirSwapAndSymlinkDriftBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows strips trailing spaces and folds <symlink>\\.. before the filesystem sees them")
+	}
 	initRepo := func(t *testing.T, dir string) {
 		t.Helper()
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -15683,12 +15695,13 @@ type r17WireEvent struct {
 }
 
 type r17RouteRecorder struct {
-	mu      sync.Mutex
-	events  []r17WireEvent
-	calls   atomic.Int32
-	entered chan struct{}
-	release chan struct{}
-	stop    chan struct{}
+	ignoreCancel bool // hold a canceled first turn until release
+	mu           sync.Mutex
+	events       []r17WireEvent
+	calls        atomic.Int32
+	entered      chan struct{}
+	release      chan struct{}
+	stop         chan struct{}
 }
 
 func newR17RouteRecorder(t *testing.T) *r17RouteRecorder {
@@ -15700,6 +15713,14 @@ func newR17RouteRecorder(t *testing.T) *r17RouteRecorder {
 	}
 	t.Cleanup(func() { close(r.stop) })
 	return r
+}
+
+// canceled is ctx.Done unless the test holds the first turn in "stopping".
+func (r *r17RouteRecorder) canceled(ctx context.Context) <-chan struct{} {
+	if r.ignoreCancel {
+		return nil
+	}
+	return ctx.Done()
 }
 
 func (r *r17RouteRecorder) register(a *App, id, host string) *ai.OpenAICompatBackend {
@@ -15724,7 +15745,7 @@ func (r *r17RouteRecorder) register(a *App, id, host string) *ai.OpenAICompatBac
 			case <-r.release:
 			case <-r.stop:
 				return nil, os.ErrClosed
-			case <-req.Context().Done():
+			case <-r.canceled(req.Context()):
 				return nil, req.Context().Err()
 			}
 		}
@@ -16827,6 +16848,7 @@ func TestR18CrossWindowSwitchQuarantinesRecoveredAndQueuedPrompts(t *testing.T) 
 		m, ws := a.ai.mgr, a.eng.RootDir()
 		q := r15TestUIQueue(t, a)
 		r := newR17RouteRecorder(t)
+		r.ignoreCancel = true
 		beA := r.register(a, "r18-stop-A", "a")
 		beB := r.register(a, "r18-stop-B", "b")
 		a.cfg.AI.Presets = []config.AIProviderPreset{beA.Preset, beB.Preset}
@@ -16864,16 +16886,17 @@ func TestR18CrossWindowSwitchQuarantinesRecoveredAndQueuedPrompts(t *testing.T) 
 		}
 
 		// Submitting while stopping (before old turn exits) MUST preserve composer draft and NOT strand in queue!
-		if m.IsStopping(sid) {
-			a.ai.input = "during-stop-draft"
-			a.ai.lastObservedInput = a.ai.input
-			a.submitAIComposer()
-			if a.ai.input != "during-stop-draft" {
-				t.Fatalf("submit while stopping cleared composer: got %q", a.ai.input)
-			}
-			if qp := m.QueuedPrompts(sid); len(qp) != 0 {
-				t.Fatalf("submit while stopping stranded item in queue: %+v", qp)
-			}
+		if !m.IsStopping(sid) {
+			t.Fatal("first turn is no longer stopping")
+		}
+		a.ai.input = "during-stop-draft"
+		a.ai.lastObservedInput = a.ai.input
+		a.submitAIComposer()
+		if a.ai.input != "during-stop-draft" {
+			t.Fatalf("submit while stopping cleared composer: got %q", a.ai.input)
+		}
+		if qp := m.QueuedPrompts(sid); len(qp) != 0 {
+			t.Fatalf("submit while stopping stranded item in queue: %+v", qp)
 		}
 
 		close(r.release)
