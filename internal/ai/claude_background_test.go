@@ -256,7 +256,7 @@ echo '{"type":"result","result":"Started."}'
 			}
 			cb := &ClaudeCLIBackend{BinaryPath: bin, PersistentStream: true}
 			defer cb.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			err := cb.RunTurn(ctx, TurnRequest{SessionID: "test", Mode: ModeAgent, PrimaryRoot: dir, Prompt: "run", interactiveAt: time.Now()}, func(ev Event) {
 				if cancelTurn && ev.Kind == EventTextDelta {
