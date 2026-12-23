@@ -16,7 +16,6 @@ import (
 
 	"gode/internal/ai"
 	"gode/internal/buildinfo"
-	"gode/internal/config"
 	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/plugins"
@@ -853,7 +852,9 @@ func (a *App) savePluginConfigForm(pluginID string) error {
 				a.cfg.Plugins.SecretRefs[pluginID][f.Key] = ref
 				a.plugins.market.SecretDraft[f.Key] = ""
 			}
+			a.saveEvenIfSame("plugins", "secret_refs", pluginID, f.Key)
 		} else {
+			a.saveEvenIfSame("plugins", "configs", pluginID, f.Key)
 			a.cfg.Plugins.Configs[pluginID][f.Key] = strings.TrimSpace(a.plugins.market.ConfigDraft[f.Key])
 		}
 	}
@@ -897,14 +898,12 @@ func (a *App) applyPluginPersistedState(pluginID string, st godeplugin.HostPersi
 	for k, v := range st.Config {
 		v = strings.TrimSpace(v)
 		if v == "" {
-			if _, ok := a.cfg.Plugins.Configs[pluginID][k]; ok {
-				delete(a.cfg.Plugins.Configs[pluginID], k)
-				dirty = true
-			}
+			delete(a.cfg.Plugins.Configs[pluginID], k)
 		} else {
 			a.cfg.Plugins.Configs[pluginID][k] = v
-			dirty = true
 		}
+		a.saveEvenIfSame("plugins", "configs", pluginID, k)
+		dirty = true
 		if a.plugins.market.ConfigPluginID == pluginID && a.plugins.market.ConfigDraft != nil {
 			a.plugins.market.ConfigDraft[k] = v
 		}
@@ -915,25 +914,23 @@ func (a *App) applyPluginPersistedState(pluginID string, st godeplugin.HostPersi
 		}
 		ref, err := secrets.Save(secrets.ServicePlugins, secrets.PluginAccount(pluginID, k), val)
 		if err == nil && ref != "" {
+			a.saveEvenIfSame("plugins", "secret_refs", pluginID, k)
 			a.cfg.Plugins.SecretRefs[pluginID][k] = ref
 			dirty = true
 		}
 	}
 	for _, k := range st.DeleteSecrets {
 		_ = secrets.Delete(secrets.ServicePlugins, secrets.PluginAccount(pluginID, k))
-		if _, ok := a.cfg.Plugins.SecretRefs[pluginID][k]; ok {
-			delete(a.cfg.Plugins.SecretRefs[pluginID], k)
-			dirty = true
-		}
+		delete(a.cfg.Plugins.SecretRefs[pluginID], k)
+		a.saveEvenIfSame("plugins", "secret_refs", pluginID, k)
+		dirty = true
 	}
 	if dirty {
 		// Changes to a plugin's own state (e.g. recent documents) must
 		// not reconfigure language servers or toolchains.
 		a.syncPluginConfigSnapshot()
-		if a.cfgPath != "" {
-			if err := config.SavePreservingManagedMCP(a.cfgPath, a.cfg); err != nil {
-				a.notifyToast(pluginID, err.Error(), "error")
-			}
+		if err := a.saveSettings(); err != nil {
+			a.notifyToast(pluginID, err.Error(), "error")
 		}
 	}
 	if st.RefreshViews {

@@ -548,7 +548,8 @@ func TestAIGodeEntriesSelectionTestsQuickFixAndSettings(t *testing.T) {
 		t.Fatalf("save DeepSeek preset: %v", err)
 	}
 	tt.Frame()
-	if app.ai.mgr.Backend("deepseek") == nil {
+	added := app.cfg.AI.Presets[len(app.cfg.AI.Presets)-1]
+	if !strings.HasPrefix(added.ID, "deepseek-") || app.ai.mgr.Backend(added.ID) == nil {
 		t.Fatal("expected newly saved DeepSeek preset to register live backend immediately")
 	}
 }

@@ -138,6 +138,8 @@ func syncGoplsPolicyToOtherWindows(src *App, profile string, bgHibernateSec int)
 		other.postUI(func() {
 			other.cfg.GoplsMemoryProfile = profile
 			other.cfg.GoplsBgHibernateSec = bgHibernateSec
+			other.alreadySaved("gopls_memory_profile")
+			other.alreadySaved("gopls_bg_hibernate_sec")
 			other.reconfigureLSPs()
 		})
 	}

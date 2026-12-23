@@ -27,15 +27,21 @@ func (a *App) forgetRecentProject(path string) bool {
 		a.notifyToast(a.tr("无法更新最近项目", "Could not update recent projects"), err.Error(), "error")
 		return false
 	}
-	a.cfg.RecentWorkspaces = recent
+	a.adoptRecentWorkspaces(recent)
 	// Another window saving its preferences must not put old entries back.
 	for _, other := range snapshotWindowApps() {
 		if other != nil && other != a && other.cfgPath == a.cfgPath {
 			entries := slices.Clone(recent)
-			other.postUI(func() { other.cfg.RecentWorkspaces = entries })
+			other.postUI(func() { other.adoptRecentWorkspaces(entries) })
 		}
 	}
 	return true
+}
+
+// adoptRecentWorkspaces takes over a list that is already in the file.
+func (a *App) adoptRecentWorkspaces(recent []string) {
+	a.cfg.RecentWorkspaces = recent
+	a.alreadySaved("recent_workspaces")
 }
 
 func (a *App) clearRecentsDialog(c *ui.Context, p theme.Palette) {

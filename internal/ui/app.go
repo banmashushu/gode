@@ -185,6 +185,7 @@ type App struct {
 
 	cfgPath                 string
 	cfg                     config.Settings
+	cfgBase                 config.Baseline // cfg as last loaded or saved; see saveSettings
 	bindings                []keymap.Binding
 	editorBindingsGen       uint64
 	editorBindingsCachedGen uint64
@@ -876,7 +877,7 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 }
 
 func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, restoredBg bool) *App {
-	cfg := config.Load(cfgPath)
+	cfg, cfgBase := config.LoadWithBaseline(cfgPath)
 	diffLayout := 0
 	if cfg.DiffStyle == "unified" || cfg.DiffStyle == "inline" {
 		diffLayout = 1
@@ -887,6 +888,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 		mcpLabel:              mcpLabel,
 		cfgPath:               cfgPath,
 		cfg:                   cfg,
+		cfgBase:               cfgBase,
 		initialWindowSize:     mygo.Size{Width: 1420, Height: 900},
 		lastSyncedTheme:       cfg.Theme,
 		bindings:              keymap.Resolve(cfg.KeymapPreset, cfg.KeymapOverrides),
@@ -973,7 +975,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 	a.agents.hubUnsub = unsub
 	a.initPlugins()
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
-	_ = config.SavePreservingManagedMCP(cfgPath, a.cfg)
+	_ = a.saveSettings()
 	if cfgPath == config.DefaultPath() {
 		a.runConfigs = config.LoadRunConfigs(eng.RootDir())
 	}
@@ -3683,16 +3685,30 @@ func (a *App) setThemeMode(mode string) {
 		syncNativeThemeSource(a.cfg)
 		_ = a.win.SetBackgroundColor(windowBackgroundColorForConfig(a.cfg))
 	}
+	a.saveEvenIfSame("theme")
+	a.saveEvenIfSame("theme_mode")
 	a.persistSettings()
 }
 
+func (a *App) resetThemes() {
+	a.saveEvenIfSame("light_theme")
+	a.saveEvenIfSame("dark_theme")
+	a.cfg.LightTheme = string(theme.Light)
+	a.cfg.DarkTheme = string(theme.Dark)
+	a.setThemeMode("system")
+}
+
 func (a *App) selectTheme(id theme.ID, dark bool) {
+	a.saveEvenIfSame("theme")
+	a.saveEvenIfSame("theme_mode")
 	if dark {
+		a.saveEvenIfSame("dark_theme")
 		a.cfg.DarkTheme = string(id)
 		if a.cfg.ThemeMode == "light" {
 			a.cfg.ThemeMode = "dark"
 		}
 	} else {
+		a.saveEvenIfSame("light_theme")
 		a.cfg.LightTheme = string(id)
 		if a.cfg.ThemeMode == "dark" {
 			a.cfg.ThemeMode = "light"

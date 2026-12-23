@@ -603,15 +603,18 @@ func DefaultPath() string {
 // Load reads settings from path, filling missing fields from Default() and
 // seamlessly migrating legacy theme settings into ThemeMode/LightTheme/DarkTheme.
 func Load(path string) Settings {
-	cfg := Default()
 	if path == "" {
 		path = DefaultPath()
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return cfg
+		return Default()
 	}
+	return decodeSettings(data)
+}
 
+func decodeSettings(data []byte) Settings {
+	cfg := Default()
 	// Clear ThemeMode & AutoSaveMode temporarily before unmarshal so legacy configs
 	// that only stored `theme` or `auto_save: true` migrate cleanly.
 	cfg.ThemeMode = ""
@@ -941,19 +944,6 @@ type ManagedMCPPullUpdate struct {
 	ExpectedRev int64
 	Spec        mcpconfig.ServerSpec
 	Provenance  *mcpconfig.Provenance
-}
-
-var (
-	knownSettingsKeysOnce sync.Once
-	knownSettingsJSONKeys map[string]bool
-	knownAISettingsKeys   map[string]bool
-)
-
-func initKnownSettingsJSONKeys() {
-	knownSettingsKeysOnce.Do(func() {
-		knownSettingsJSONKeys = collectStructJSONKeys(reflect.TypeOf(Settings{}))
-		knownAISettingsKeys = collectStructJSONKeys(reflect.TypeOf(AIAgentSettings{}))
-	})
 }
 
 func collectStructJSONKeys(t reflect.Type) map[string]bool {
@@ -1372,96 +1362,6 @@ func SaveManagedMCPServers(cfgPath string, servers []mcpconfig.ManagedServer) er
 	return nil
 }
 
-// SavePreservingManagedMCP writes ordinary Settings preferences atomically under
-// settingsSaveMu while splicing the latest on-disk ai.managed_mcp_servers and
-// preserving all unknown top-level and ai.* JSON fields. Ordinary preference saves
-// can never clobber concurrent managed MCP catalog edits.
-func SavePreservingManagedMCP(path string, cfg Settings) error {
-	initKnownSettingsJSONKeys()
-	path = normalizeSettingsPath(path)
-
-	settingsSaveMu.Lock()
-	defer settingsSaveMu.Unlock()
-
-	doc, err := readSettingsRawDocumentLocked(path)
-	if err != nil {
-		return err
-	}
-	if !doc.existed && len(cfg.AI.ManagedMCPServers) > 0 {
-		if err := ValidateManagedMCPServersForPersistence(cfg.AI.ManagedMCPServers); err != nil {
-			return err
-		}
-	}
-
-	if cfg.AutoSaveMode == "" {
-		if cfg.AutoSave {
-			cfg.AutoSaveMode = "afterDelay"
-		} else {
-			cfg.AutoSaveMode = "off"
-		}
-	} else {
-		cfg.AutoSave = cfg.EffectiveAutoSaveMode() != "off"
-	}
-
-	cfgBytes, err := json.Marshal(cfg)
-	if err != nil {
-		return err
-	}
-	var cfgRoot map[string]json.RawMessage
-	if err := json.Unmarshal(cfgBytes, &cfgRoot); err != nil {
-		return err
-	}
-	if cfgRoot == nil {
-		cfgRoot = map[string]json.RawMessage{}
-	}
-
-	// Preserve any unknown/unmodeled top-level fields from disk.
-	for k, v := range doc.root {
-		if !knownSettingsJSONKeys[k] {
-			cfgRoot[k] = v
-		}
-	}
-
-	// Merge "ai": preserve unknown ai.* fields and splice latest on-disk managed_mcp_servers.
-	cfgAIMap := map[string]json.RawMessage{}
-	if rawAI, ok := cfgRoot["ai"]; ok && len(bytes.TrimSpace(rawAI)) > 0 && !bytes.Equal(bytes.TrimSpace(rawAI), []byte("null")) {
-		if err := json.Unmarshal(rawAI, &cfgAIMap); err != nil {
-			return err
-		}
-	}
-	for k, v := range doc.aiMap {
-		if !knownAISettingsKeys[k] {
-			cfgAIMap[k] = v
-		}
-	}
-	if doc.existed {
-		if rawDiskManaged, hasDiskManaged := doc.aiMap["managed_mcp_servers"]; hasDiskManaged && len(doc.managed) > 0 {
-			cfgAIMap["managed_mcp_servers"] = rawDiskManaged
-		} else {
-			delete(cfgAIMap, "managed_mcp_servers")
-		}
-	}
-	if len(cfgAIMap) == 0 {
-		delete(cfgRoot, "ai")
-	} else {
-		rawAI, err := json.Marshal(cfgAIMap)
-		if err != nil {
-			return err
-		}
-		cfgRoot["ai"] = rawAI
-	}
-
-	out, err := json.MarshalIndent(cfgRoot, "", "  ")
-	if err != nil {
-		return err
-	}
-	perm := doc.perm
-	if perm == 0 {
-		perm = 0o644
-	}
-	return writeFileAtomic(path, append(out, '\n'), perm)
-}
-
 // Save writes settings atomically to path using temp-file + fsync + rename.
 func Save(path string, cfg Settings) error {
 	if len(cfg.AI.ManagedMCPServers) > 0 {
@@ -1478,16 +1378,7 @@ func saveUnlocked(path string, cfg Settings) error {
 	if path == "" {
 		path = DefaultPath()
 	}
-	if cfg.AutoSaveMode == "" {
-		if cfg.AutoSave {
-			cfg.AutoSaveMode = "afterDelay"
-		} else {
-			cfg.AutoSaveMode = "off"
-		}
-	} else {
-		cfg.AutoSave = cfg.EffectiveAutoSaveMode() != "off"
-	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := json.MarshalIndent(cfg.withAutoSaveSynced(), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -1501,6 +1392,8 @@ func ForgetRecentWorkspace(path, dir string) ([]string, error) {
 	if path == "" {
 		path = DefaultPath()
 	}
+	settingsSaveMu.Lock()
+	defer settingsSaveMu.Unlock()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -1509,7 +1402,7 @@ func ForgetRecentWorkspace(path, dir string) ([]string, error) {
 	if err := json.Unmarshal(data, &settings); err != nil {
 		return nil, err
 	}
-	const key = "recent_workspaces"
+	const key = recentWorkspacesKey
 	if settings[key] == nil {
 		return nil, nil
 	}
@@ -1539,7 +1432,9 @@ func ForgetRecentWorkspace(path, dir string) ([]string, error) {
 	return recent, writeFileAtomic(path, append(data, '\n'), info.Mode().Perm())
 }
 
-// RecordRecentWorkspace moves dir to the front of cfg.RecentWorkspaces (max 10).
+const maxRecentWorkspaces = 10
+
+// RecordRecentWorkspace moves dir to the front of cfg.RecentWorkspaces.
 func RecordRecentWorkspace(cfg *Settings, dir string) {
 	if cfg == nil || dir == "" {
 		return
@@ -1559,7 +1454,7 @@ func RecordRecentWorkspace(cfg *Settings, dir string) {
 		if clean != "" && clean != dir {
 			out = append(out, clean)
 		}
-		if len(out) >= 10 {
+		if len(out) >= maxRecentWorkspaces {
 			break
 		}
 	}

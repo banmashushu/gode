@@ -7,7 +7,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/ai"
-	"gode/internal/config"
 	"gode/internal/theme"
 )
 
@@ -68,28 +67,35 @@ func (a *App) claudeCompactPicker(c *ui.Context, p theme.Palette, s ai.Session, 
 	})
 }
 
-func (a *App) setClaudeAutoCompact(model, value string) {
-	changes := maps.Clone(a.cfg.AI.ClaudeAutoCompact)
-	if changes == nil {
-		changes = map[string]string{}
+// withClaudeAutoCompact returns a copy of the overrides with the model's value
+// set, or removed if it is empty.
+func withClaudeAutoCompact(overrides map[string]string, model, value string) map[string]string {
+	out := maps.Clone(overrides)
+	if out == nil {
+		out = map[string]string{}
 	}
 	if value == "" {
-		delete(changes, model)
+		delete(out, model)
 	} else {
-		changes[model] = value
+		out[model] = value
 	}
-	cfg := a.cfg
-	cfg.AI.ClaudeAutoCompact = changes
-	if err := config.SavePreservingManagedMCP(a.cfgPath, cfg); err != nil {
+	return out
+}
+
+func (a *App) setClaudeAutoCompact(model, value string) {
+	previous := a.cfg.AI.ClaudeAutoCompact
+	a.cfg.AI.ClaudeAutoCompact = withClaudeAutoCompact(previous, model, value)
+	if err := a.saveSettings(); err != nil {
+		a.cfg.AI.ClaudeAutoCompact = previous
 		a.notifyToast(a.tr("无法保存压缩设置", "Could not save compaction settings"), err.Error(), "error")
 		return
 	}
-	a.cfg.AI.ClaudeAutoCompact = changes
 	a.syncAIBackends()
 	for _, other := range snapshotWindowApps() {
 		if other != nil && other != a && other.cfgPath == a.cfgPath {
 			other.postUI(func() {
-				other.cfg.AI.ClaudeAutoCompact = maps.Clone(changes)
+				other.cfg.AI.ClaudeAutoCompact = withClaudeAutoCompact(other.cfg.AI.ClaudeAutoCompact, model, value)
+				other.alreadySaved("ai", "claude_auto_compact", model)
 				other.syncAIBackends()
 			})
 		}

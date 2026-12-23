@@ -2167,7 +2167,7 @@ func TestSettingsExternalMCPR3ConcurrentWindowsNoClobberOutOfOrderBroadcastAndUn
 	}
 	rawDiskAfterPrefs, _ := os.ReadFile(cfgPath)
 	if !strings.Contains(string(rawDiskAfterPrefs), `"custom_unknown_top_level"`) || !strings.Contains(string(rawDiskAfterPrefs), `"custom_unknown_ai_field"`) {
-		t.Fatalf("R3 violation: SavePreservingManagedMCP dropped unknown JSON fields:\n%s", string(rawDiskAfterPrefs))
+		t.Fatalf("R3 violation: saving preferences dropped unknown JSON fields:\n%s", string(rawDiskAfterPrefs))
 	}
 
 	// 5. P2-3 Off-UI triggerSaveExternalMCPForm / triggerCopyDiscoveredNodeToManaged / triggerDeleteManagedMCPServer

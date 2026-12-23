@@ -90,25 +90,69 @@ func (a *App) persistSettings() {
 		a.applyFormatterConfig(a.eng)
 		a.syncDepsToolchainEnv()
 	}
-	// Sync external MCP permission policy across all open workspace windows.
-	for _, other := range snapshotWindowApps() {
-		if other == nil || other == a {
-			continue
-		}
-		target := other
-		mode := a.cfg.MCPMode
-		target.postUI(func() {
-			target.cfg.MCPMode = mode
-			if target.eng != nil {
-				target.eng.SetMCPPolicy(mode, target.eng.MCPSessionAllowed())
+	// Sync a changed MCP permission policy across all open workspace windows.
+	// Saving anything else must not push it: a window that could not read the
+	// settings holds the default, which may allow more than the user chose.
+	if mode := a.cfg.MCPMode; a.cfgBase["mcp_mode"] != any(mode) {
+		for _, other := range snapshotWindowApps() {
+			if other == nil || other == a {
+				continue
 			}
-		})
+			target := other
+			target.postUI(func() {
+				target.cfg.MCPMode = mode
+				target.alreadySaved("mcp_mode")
+				if target.eng != nil {
+					target.eng.SetMCPPolicy(mode, target.eng.MCPSessionAllowed())
+				}
+			})
+		}
 	}
 	a.syncPluginConfigSnapshot()
-	// ManagedMCPServers are persisted exclusively through transactional config
-	// helpers; SavePreservingManagedMCP splices the latest on-disk catalog and
-	// preserves unknown JSON fields atomically under settingsSaveMu (R3).
-	_ = config.SavePreservingManagedMCP(a.cfgPath, a.cfg)
+	_ = a.saveSettings()
+}
+
+// saveSettings writes the preferences changed in this window and keeps what
+// other windows saved. An App without a settings path, which only tests
+// create, has nowhere to save: an empty path would mean the user's real file.
+func (a *App) saveSettings() error {
+	if a.cfgPath == "" {
+		return nil
+	}
+	base, err := config.SaveChanges(a.cfgPath, a.cfgBase, a.cfg)
+	if err != nil {
+		return err
+	}
+	a.cfgBase = base
+	return nil
+}
+
+// saveEvenIfSame makes the next save write the value at this JSON path, or
+// remove it if the window has none. Call it for a value the user just set or
+// cleared: the file may hold a different one from another window.
+func (a *App) saveEvenIfSame(path ...string) {
+	a.cfgBase = a.cfgBase.MarkEdited(path...)
+}
+
+// alreadySaved keeps the value at this JSON path from being saved as this
+// window's own edit. Call it after taking over a value another window saved.
+func (a *App) alreadySaved(path ...string) {
+	a.cfgBase = a.cfgBase.MarkSaved(a.cfg, path...)
+}
+
+func (a *App) setGenerateFollowUps(enabled bool) {
+	a.cfg.AI.GenerateFollowUps = enabled
+	a.persistSettings()
+	a.syncAIBackends()
+	for _, other := range snapshotWindowApps() {
+		if other != nil && other != a && other.cfgPath == a.cfgPath {
+			other.postUI(func() {
+				other.cfg.AI.GenerateFollowUps = enabled
+				other.alreadySaved("ai", "generate_follow_ups")
+				other.syncAIBackends()
+			})
+		}
+	}
 }
 
 func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
@@ -441,9 +485,7 @@ func (a *App) settingsAppearancePage(c *ui.Context, p theme.Palette) {
 					ui.Text(c, a.tr("恢复默认", "Reset")).FontSize(11).TextColor(p.TextDim)
 				})
 				if resetLink.Clicked() {
-					a.cfg.LightTheme = string(theme.Light)
-					a.cfg.DarkTheme = string(theme.Dark)
-					a.setThemeMode("system")
+					a.resetThemes()
 					a.themeImportErr = ""
 					a.themeImportNote = a.tr("已恢复默认配色方案", "Reset to default themes")
 				}
@@ -3162,17 +3204,7 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 			a.tr("每次回答结束后，将本轮问题和回答的节选交给当前模型生成建议。可能产生额外用量。",
 				"Send excerpts of this turn to the current model after each reply. This can incur additional usage."),
 			&a.cfg.AI.GenerateFollowUps, false, func() {
-				a.persistSettings()
-				a.syncAIBackends()
-				enabled := a.cfg.AI.GenerateFollowUps
-				for _, other := range snapshotWindowApps() {
-					if other != nil && other != a && other.cfgPath == a.cfgPath {
-						other.postUI(func() {
-							other.cfg.AI.GenerateFollowUps = enabled
-							other.syncAIBackends()
-						})
-					}
-				}
+				a.setGenerateFollowUps(a.cfg.AI.GenerateFollowUps)
 			})
 
 		a.settingsSwitchRow(c, p, "ai-fim-enabled",
@@ -3319,24 +3351,14 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 	})
 }
 
+// startNewAIPresetDraft opens the editor for a new preset. Its ID is never used
+// again, not even after the preset is deleted: the API key is stored under the
+// ID, so a window still holding an older preset with the same one would send
+// the new key to the old address.
 func (a *App) startNewAIPresetDraft(baseID, name, baseURL, model, keyRef string) {
-	id := baseID
-	for suffix := 2; ; suffix++ {
-		dup := false
-		for _, pr := range a.cfg.AI.Presets {
-			if pr.ID == id {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			break
-		}
-		id = fmt.Sprintf("%s-%d", baseID, suffix)
-	}
 	a.ai.editingPresetIdx = len(a.cfg.AI.Presets)
 	a.ai.presetDraft = config.AIProviderPreset{
-		ID:       id,
+		ID:       fmt.Sprintf("%s-%d", baseID, time.Now().UnixNano()),
 		Name:     name,
 		Protocol: "openai",
 		BaseURL:  baseURL,

@@ -16209,6 +16209,7 @@ func TestR17ReinstalledBackendNeverHijacksMissingQueue(t *testing.T) {
 			var leakedText, leakedAtt atomic.Bool
 			if kind != "no-reinstall" {
 				a.startNewAIPresetDraft(first.ID(), "Replacement", "https://replacement.example.invalid", "new-model", "")
+				a.ai.presetDraft.ID = first.ID() // as in presets from older versions
 				a.saveAIPresetDraft()
 				reinst, ok := m.Backend(first.ID()).(*ai.OpenAICompatBackend)
 				if !ok || reinst == first {

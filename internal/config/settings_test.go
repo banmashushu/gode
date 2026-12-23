@@ -1567,7 +1567,7 @@ func TestR3TransactionalManagedMCPConcurrentMergeConflictUnknownFieldsAndMalform
 		}
 	})
 
-	t.Run("SavePreservingManagedMCP preserves concurrent catalog edits and unknown JSON fields", func(t *testing.T) {
+	t.Run("SaveChanges preserves concurrent catalog edits and unknown JSON fields", func(t *testing.T) {
 		cfgPath := filepath.Join(t.TempDir(), "settings.json")
 		diskInit := `{
   "theme": "dark",
@@ -1587,15 +1587,16 @@ func TestR3TransactionalManagedMCPConcurrentMergeConflictUnknownFieldsAndMalform
 		}
 
 		// Window A has stale empty ManagedMCPServers in memory, changes FontSize & clears GoProxy.
-		winA := Default()
+		winA, base := LoadWithBaseline(cfgPath)
 		winA.Theme = theme.Light
 		winA.ThemeMode = "light"
 		winA.FontSize = 18
 		winA.GoProxy = ""
 		winA.AI.ManagedMCPServers = nil
 
-		if err := SavePreservingManagedMCP(cfgPath, winA); err != nil {
-			t.Fatalf("SavePreservingManagedMCP failed: %v", err)
+		base, err := SaveChanges(cfgPath, base, winA)
+		if err != nil {
+			t.Fatalf("SaveChanges failed: %v", err)
 		}
 
 		reloaded := Load(cfgPath)
@@ -1603,7 +1604,7 @@ func TestR3TransactionalManagedMCPConcurrentMergeConflictUnknownFieldsAndMalform
 			t.Fatalf("ordinary preferences not saved cleanly: theme=%s font=%v goproxy=%q", reloaded.Theme, reloaded.FontSize, reloaded.GoProxy)
 		}
 		if len(reloaded.AI.ManagedMCPServers) != 1 || reloaded.AI.ManagedMCPServers[0].ID != "m-concurrent" {
-			t.Fatalf("SavePreservingManagedMCP clobbered concurrent ManagedMCPServers: %+v", reloaded.AI.ManagedMCPServers)
+			t.Fatalf("SaveChanges clobbered concurrent ManagedMCPServers: %+v", reloaded.AI.ManagedMCPServers)
 		}
 
 		rawBytes, _ := os.ReadFile(cfgPath)
@@ -1612,14 +1613,14 @@ func TestR3TransactionalManagedMCPConcurrentMergeConflictUnknownFieldsAndMalform
 			t.Fatal(err)
 		}
 		if _, ok := rawDoc["custom_top_unknown"].(map[string]any); !ok {
-			t.Fatalf("SavePreservingManagedMCP dropped custom_top_unknown:\n%s", string(rawBytes))
+			t.Fatalf("SaveChanges dropped custom_top_unknown:\n%s", string(rawBytes))
 		}
 		aiObj := rawDoc["ai"].(map[string]any)
 		if _, ok := aiObj["custom_ai_unknown"].([]any); !ok {
-			t.Fatalf("SavePreservingManagedMCP dropped ai.custom_ai_unknown:\n%s", string(rawBytes))
+			t.Fatalf("SaveChanges dropped ai.custom_ai_unknown:\n%s", string(rawBytes))
 		}
 
-		// Also verify deleting the last server on disk is NOT resurrected by stale SavePreservingManagedMCP!
+		// Also verify deleting the last server on disk is NOT resurrected by stale SaveChanges!
 		if _, _, err := DeleteManagedMCPServer(cfgPath, "m-concurrent", 1); err != nil {
 			t.Fatal(err)
 		}
@@ -1629,11 +1630,11 @@ func TestR3TransactionalManagedMCPConcurrentMergeConflictUnknownFieldsAndMalform
 			ServerSpec: mcpconfig.ServerSpec{Name: "concurrent", Transport: mcpconfig.TransportHTTP, URL: "https://concurrent.example/mcp"},
 		}}
 		winA.FontSize = 19
-		if err := SavePreservingManagedMCP(cfgPath, winA); err != nil {
-			t.Fatalf("SavePreservingManagedMCP after delete failed: %v", err)
+		if _, err := SaveChanges(cfgPath, base, winA); err != nil {
+			t.Fatalf("SaveChanges after delete failed: %v", err)
 		}
 		if after := Load(cfgPath); len(after.AI.ManagedMCPServers) != 0 || after.FontSize != 19 {
-			t.Fatalf("SavePreservingManagedMCP resurrected deleted server or missed font update: %+v", after.AI.ManagedMCPServers)
+			t.Fatalf("SaveChanges resurrected deleted server or missed font update: %+v", after.AI.ManagedMCPServers)
 		}
 	})
 
@@ -1676,8 +1677,8 @@ func TestR3TransactionalManagedMCPConcurrentMergeConflictUnknownFieldsAndMalform
 				if err := SaveManagedMCPServers(cfgPath, []mcpconfig.ManagedServer{safeSrv}); err == nil {
 					t.Fatalf("SaveManagedMCPServers succeeded on %s", tc.name)
 				}
-				if err := SavePreservingManagedMCP(cfgPath, Default()); err == nil {
-					t.Fatalf("SavePreservingManagedMCP succeeded on %s", tc.name)
+				if _, err := SaveChanges(cfgPath, nil, Default()); err == nil {
+					t.Fatalf("SaveChanges succeeded on %s", tc.name)
 				}
 
 				gotBytes, err := os.ReadFile(cfgPath)

@@ -5872,6 +5872,7 @@ func (a *App) setAIChatFontSize(size float32) {
 		if other != nil && other != a && other.cfgPath == a.cfgPath {
 			other.postUI(func() {
 				other.cfg.AI.ChatFontSize = clamped
+				other.alreadySaved("ai", "chat_font_size")
 			})
 		}
 	}
