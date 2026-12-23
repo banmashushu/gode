@@ -69,6 +69,29 @@ func newExternalMCPTestApp(t *testing.T) (*App, string, string, string) {
 	return app, homeDir, projRoot, cfgPath
 }
 
+// externalMCPCallbackQueue returns a testPostUIHook that queues only callbacks
+// posted by the external MCP settings page. Tests that hold back one particular
+// callback need it: writing a config file also wakes the workspace file watcher,
+// whose refresh can arrive first and be mistaken for the awaited callback.
+func externalMCPCallbackQueue(ch chan<- func()) func(func()) {
+	return func(fn func()) {
+		pcs := make([]uintptr, 8)
+		frames := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs)])
+		for {
+			frame, more := frames.Next()
+			if strings.HasSuffix(frame.Function, ".(*App).postUI") {
+				if poster, _ := frames.Next(); filepath.Base(poster.File) == "settings_mcp_external.go" {
+					ch <- fn
+				}
+				return
+			}
+			if !more {
+				return
+			}
+		}
+	}
+}
+
 func drainPostUICallbacks(t *testing.T, ch <-chan func(), cond func() bool) {
 	t.Helper()
 	deadline := time.After(5 * time.Second)
@@ -1361,7 +1384,7 @@ func TestSettingsExternalMCPWorkspaceSwitchInvalidationAndServerJump(t *testing.
 
 	// Start an async discovery before workspace switch to verify stale callback is discarded!
 	uiCallbacks := make(chan func(), 16)
-	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
+	app.setTestPostUIHook(externalMCPCallbackQueue(uiCallbacks))
 	app.refreshExternalMCPDiscoveryAsync()
 
 	genBefore := app.extMCP.workspaceGen
@@ -2653,7 +2676,7 @@ func TestSettingsExternalMCPG2OutOfOrderApplyAndRollbackDoNotClobberNewerDiscove
 	rootB := t.TempDir()
 
 	uiCallbacks := make(chan func(), 64)
-	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
+	app.setTestPostUIHook(externalMCPCallbackQueue(uiCallbacks))
 	t.Cleanup(func() {
 		// Drain any in-flight async MCP apply/discovery callbacks before
 		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
@@ -3006,7 +3029,7 @@ func TestSettingsExternalMCPH1FastBounceRollbackAndRetryNeverMixBatchIDs(t *test
 		rootB := t.TempDir()
 
 		uiCallbacks := make(chan func(), 64)
-		app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
+		app.setTestPostUIHook(externalMCPCallbackQueue(uiCallbacks))
 		t.Cleanup(func() {
 			app.winClosed.Store(true)
 			app.testPostUIHook = nil
@@ -3113,7 +3136,7 @@ func TestSettingsExternalMCPH1FastBounceRollbackAndRetryNeverMixBatchIDs(t *test
 		rootB := t.TempDir()
 
 		uiCallbacks := make(chan func(), 64)
-		app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
+		app.setTestPostUIHook(externalMCPCallbackQueue(uiCallbacks))
 		t.Cleanup(func() {
 			app.winClosed.Store(true)
 			app.testPostUIHook = nil
@@ -3209,7 +3232,7 @@ func TestSettingsExternalMCPH1FastBounceRollbackAndRetryNeverMixBatchIDs(t *test
 		rootB := t.TempDir()
 
 		uiCallbacks := make(chan func(), 64)
-		app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
+		app.setTestPostUIHook(externalMCPCallbackQueue(uiCallbacks))
 		t.Cleanup(func() {
 			app.winClosed.Store(true)
 			app.testPostUIHook = nil
@@ -3311,7 +3334,7 @@ func TestSettingsExternalMCPH1FastBounceRollbackAndRetryNeverMixBatchIDs(t *test
 		rootB := t.TempDir()
 
 		uiCallbacks := make(chan func(), 64)
-		app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
+		app.setTestPostUIHook(externalMCPCallbackQueue(uiCallbacks))
 		t.Cleanup(func() {
 			app.winClosed.Store(true)
 			app.testPostUIHook = nil
@@ -3896,7 +3919,7 @@ func TestSettingsExternalMCPH3UnrelatedWindowBroadcastStillAllowsDraftResave(t *
 	cleanupTestApp(t, appB)
 
 	cbA := make(chan func(), 64)
-	appA.testPostUIHook = func(fn func()) { cbA <- fn }
+	appA.setTestPostUIHook(externalMCPCallbackQueue(cbA))
 	t.Cleanup(func() {
 		appA.winClosed.Store(true)
 		appB.winClosed.Store(true)
@@ -4174,7 +4197,7 @@ func TestSettingsExternalMCPD1StandaloneDiscoveringSettlesAfterPullOnlyApply(t *
 		t.Run(name, func(t *testing.T) {
 			app, homeDir, projRoot, _ := newExternalMCPTestApp(t)
 			uiCallbacks := make(chan func(), 32)
-			app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
+			app.setTestPostUIHook(externalMCPCallbackQueue(uiCallbacks))
 			t.Cleanup(func() {
 				app.winClosed.Store(true)
 				app.testPostUIHook = nil
@@ -4270,7 +4293,7 @@ func TestSettingsExternalMCPJ1ConcurrentRetryOnSameBatchSerializedAcrossWorkspac
 	writeTestFile(t, cursorPath, origCursor)
 
 	uiCallbacks := make(chan func(), 64)
-	app.testPostUIHook = func(fn func()) { uiCallbacks <- fn }
+	app.setTestPostUIHook(externalMCPCallbackQueue(uiCallbacks))
 	t.Cleanup(func() {
 		// Drain any in-flight async MCP apply/discovery callbacks before
 		// TempDir RemoveAll runs (t.Cleanup executes LIFO).
