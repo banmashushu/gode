@@ -7,7 +7,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -386,6 +385,7 @@ type aiUIState struct {
 	// Shared Markdown renderer options (single instance per MyGo guideline)
 	mdOpts         *markdown.Options
 	mdThemeSig     string
+	codeLinks      aiCodeLinkCache
 	copiedMsgKey   string
 	copiedMsgUntil time.Time
 
@@ -5806,53 +5806,6 @@ func (a *App) restoreAICheckpoint(checkpointID string) {
 		fmt.Sprintf(a.tr("已还原 %d 个文件（保留你未保存的编辑）", "Restored %d file(s), preserving your unsaved edits"), len(restored)),
 		"success",
 	)
-}
-
-var aiCodeLinkRe = regexp.MustCompile(`^([A-Za-z0-9_./@-]+\.[A-Za-z0-9]+)(?::(\d+)(?::(\d+))?)?$`)
-
-func (a *App) resolveAICodeLink(code string) (string, bool) {
-	if a.foreignSchedulePreview() {
-		return "", false
-	}
-	code = strings.TrimSpace(code)
-	if code == "" || strings.ContainsAny(code, " \t\n\r") || len(code) > 220 {
-		return "", false
-	}
-	m := aiCodeLinkRe.FindStringSubmatch(code)
-	if len(m) == 0 {
-		return "", false
-	}
-	filePart := m[1]
-	if a.eng == nil {
-		return "", false
-	}
-	cleanPart := filepath.ToSlash(strings.TrimPrefix(filePart, "./"))
-	// Match against indexed workspace files (exact relative path or "/suffix" path)
-	// so dotted Go identifiers like `fmt.Println`, `ctx.Err`, or `a.ai.show` are never
-	// mistakenly turned into clickable file links.
-	for _, f := range a.files {
-		relSlash := filepath.ToSlash(f.RelPath)
-		if relSlash == cleanPart || strings.HasSuffix(relSlash, "/"+cleanPart) {
-			target := relSlash
-			if m[2] != "" {
-				target += ":" + m[2]
-				if m[3] != "" {
-					target += ":" + m[3]
-				}
-			}
-			return "gode-file://" + target, true
-		}
-	}
-	// Fall back to explicit path check only when filePart contains a path separator
-	// and actually exists on disk (e.g. files outside a.files walk cap).
-	if strings.Contains(cleanPart, "/") {
-		if abs, _, err := a.eng.ResolvePath(filePart); err == nil {
-			if info, sErr := os.Stat(abs); sErr == nil && !info.IsDir() {
-				return "gode-file://" + code, true
-			}
-		}
-	}
-	return "", false
 }
 
 func (a *App) openAIFileLink(raw string) {
