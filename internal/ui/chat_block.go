@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -44,6 +45,43 @@ func chatBlockType(language string) chatBlockKind {
 		return chatSource
 	}
 	return chatCopyOnly
+}
+
+// chatBlockCopyPrefix marks a copied code block in copiedMsgKey. The code itself
+// follows: blocks have no ID that is unique across messages.
+const chatBlockCopyPrefix = "code:"
+
+func (a *App) chatBlockCopyButton(c *ui.Context, p theme.Palette, b *markdown.CodeBlockView) {
+	// Read the code only while some block shows the feedback, not every frame.
+	copied := false
+	if code, ok := strings.CutPrefix(a.ai.copiedMsgKey, chatBlockCopyPrefix); ok && c.Now().Before(a.ai.copiedMsgUntil) {
+		copied = code == b.Code()
+	}
+	icon, label, fg := theme.IconCopy, a.tr("复制", "Copy"), p.TextMuted
+	if copied {
+		c.After(a.ai.copiedMsgUntil.Sub(c.Now()))
+		icon, label, fg = theme.IconCheck, a.tr("已复制", "Copied"), p.Success
+	}
+	btn := ui.Row(c.Key("cb-copy")).Height(20).Padding(0, 6).Gap(3).AlignItems(ui.Center).
+		Radius(4).Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(a.tr("复制代码", "Copy code"))
+	if btn.Hovered() {
+		btn.Background(p.Hover)
+		if !copied {
+			fg = p.Text
+		}
+	}
+	btn.Children(func() {
+		theme.DrawIcon(c, icon, 10, fg)
+		ui.Text(c, label).FontSize(10.5).TextColor(fg).SingleLine()
+	})
+	if btn.Clicked() {
+		code := b.Code()
+		c.WriteClipboard(code)
+		a.ai.copiedMsgKey = chatBlockCopyPrefix + code
+		a.ai.copiedMsgUntil = c.Now().Add(1500 * time.Millisecond)
+		a.statusMsg = a.tr("已复制代码块", "Copied code block")
+		c.Invalidate()
+	}
 }
 
 func (a *App) chatBlockAction(c *ui.Context, p theme.Palette, b *markdown.CodeBlockView) {

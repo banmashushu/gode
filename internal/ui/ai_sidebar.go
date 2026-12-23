@@ -5975,20 +5975,7 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 						}
 						ui.Text(bc, lang).FontSize(10.5).Bold().TextColor(pal.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 
-						copyBtn := ui.Row(bc.Key("cb-copy")).Height(20).Padding(0, 6).Gap(3).AlignItems(ui.Center).
-							Radius(4).Cursor(ui.CursorPointer)
-						if copyBtn.Hovered() {
-							copyBtn.Background(pal.Hover)
-						}
-						copyBtn.Children(func() {
-							theme.DrawIcon(bc, theme.IconCopy, 10, pal.TextMuted)
-							ui.Text(bc, a.tr("复制", "Copy")).FontSize(10.5).TextColor(pal.TextMuted).SingleLine()
-						})
-						if copyBtn.Clicked() {
-							bc.WriteClipboard(b.Code())
-							a.statusMsg = a.tr("已复制代码块", "Copied code block")
-						}
-
+						a.chatBlockCopyButton(bc, pal, b)
 						if !b.Open && a.ai.popover != "schedules" {
 							a.chatBlockAction(bc, pal, b)
 						}
