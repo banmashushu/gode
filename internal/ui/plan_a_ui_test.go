@@ -22,6 +22,7 @@ import (
 	"gode/internal/ai"
 	"gode/internal/config"
 	"gode/internal/engine"
+	"gode/internal/fsident"
 	"gode/internal/git"
 	"gode/internal/gotools"
 	"gode/internal/theme"
@@ -11050,6 +11051,9 @@ func TestR15PluginLiveWorkflowPhysicalDirIdentityEnforced(t *testing.T) {
 func TestR15PluginRetryHaltsOnDirDriftAndPreservesRefreshedSession(t *testing.T) {
 	for _, kind := range []string{"pass", "retry", "swap-pass", "swap-text", "swap-budget-zero", "external", "refresh", "refresh-policy", "refresh-force", "refresh-receipt"} {
 		t.Run(kind, func(t *testing.T) {
+			if strings.HasPrefix(kind, "swap") {
+				skipIfRunningTestLocksDir(t)
+			}
 			p := t.TempDir()
 			origDir, peerDir := filepath.Join(p, "original"), filepath.Join(p, "other")
 			r15TestInitRepo(t, origDir)
@@ -11664,7 +11668,7 @@ func TestR16PluginWorktreePhysicalDirEnforcement(t *testing.T) {
 				proceed <- struct{}{}
 				t.Fatalf("%s: worktree checkout for task16 not found", variant)
 			}
-			origInfo, _ := os.Stat(wt)
+			origInfo, _ := fsident.Stat(wt)
 			saved := wt + ".orig"
 			exchange := func() {
 				mustRunGitInDir(t, root, "worktree", "move", wt, saved)
@@ -11986,6 +11990,16 @@ func TestSignal(t *testing.T) {
 	mustRunGitInDir(t, root, "commit", "-qm", "signal fixture")
 }
 
+// skipIfRunningTestLocksDir skips cases that swap the project directory while
+// `go test` runs in it. Windows refuses to rename a directory that is some
+// process's working directory, so the swap under test cannot happen there.
+func skipIfRunningTestLocksDir(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot rename a directory while a test process runs in it")
+	}
+}
+
 func r17FindWorktreeForBranch(t *testing.T, root, branch string) string {
 	t.Helper()
 	for _, part := range strings.Split(mustRunGitInDir(t, root, "worktree", "list", "--porcelain"), "\n\n") {
@@ -12011,6 +12025,9 @@ func TestR17PluginOrphanBranchPinAndTrailingSpace(t *testing.T) {
 	// Part 1: P0-4 PluginOrphan
 	for _, kind := range []string{"orphan-stable", "orphan-swap", "orphan-retarget", "orphan-cancel"} {
 		t.Run(kind, func(t *testing.T) {
+			if kind == "orphan-swap" {
+				skipIfRunningTestLocksDir(t)
+			}
 			base := t.TempDir()
 			x, y := filepath.Join(base, "root"), filepath.Join(base, "peer")
 			r15TestInitRepo(t, x)
@@ -12370,6 +12387,9 @@ func TestR18PublishedTestReportPinAndCanceledVetBanner(t *testing.T) {
 	})
 
 	t.Run("cancel-vet-shows-canceled-banner-without-jira-button", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the vet gate is a shell script, which Windows cannot run as -toolexec")
+		}
 		base := t.TempDir()
 		root := filepath.Join(base, "repo")
 		r15TestInitRepo(t, root)
