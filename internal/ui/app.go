@@ -3439,6 +3439,7 @@ func (a *App) cleanupPerAppCaches() {
 func (a *App) stopAllTimers() {
 	a.cancelAllAgentOps()
 	a.cancelAllDelegations()
+	a.cancelDocCommentReplies()
 	a.flushDocComments(a.docComments.shown)
 	a.cancelAttachmentPick()
 	a.cancelVoice()

@@ -516,6 +516,7 @@ func (a *App) initAI() {
 				a.notifyScheduleApproval()
 				a.notifyCommandApproval()
 				a.publishWindowAttentionToHub()
+				a.syncDocCommentReplies()
 			})
 		})
 	})
@@ -691,6 +692,7 @@ func (a *App) syncAIBackends() {
 
 func (a *App) resetAIForWorkspaceSwitch() {
 	a.resetAIMCPStateForWorkspaceSwitch()
+	a.cancelDocCommentReplies()
 	a.cancelAttachmentPick()
 	a.cancelVoice()
 	a.ai.images.thumbs = nil

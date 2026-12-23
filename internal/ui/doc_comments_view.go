@@ -2,8 +2,10 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -278,13 +280,14 @@ func (a *App) docCommentDraft(c *ui.Context, p theme.Palette, dc *docComments) {
 				return
 			}
 			post := wincPillBtn(c, p, "post", a.tr("发表", "Post"), true)
-			if !post && !box.take(&box.submit) || strings.TrimSpace(box.text) == "" {
+			if !post && !box.take(&box.submit) || !box.unsent() {
 				return
 			}
 			id, err := a.addDocComment(dc.path, draft.at, draft.display, box.text)
 			if !a.docCommentFailed(err) {
 				dc.draft, dc.stale = nil, true
 				dc.show(id)
+				dc.box(id).focus = true
 			}
 		})
 	})
@@ -305,6 +308,22 @@ func (a *App) commentInput(c *ui.Context, p theme.Palette, box *commentBox, labe
 	ta := ui.TextArea(c.Key("input"), &box.text).Bind(&box.handle).FillWidth().Lines(1, 8).
 		FontSize(a.aiChatFontSize()).Label(label).Placeholder(placeholder).
 		OnTextKey(func(k ui.TextKey) bool {
+			if n := len(box.offered); n > 0 && k.Mods == 0 {
+				switch k.Key {
+				case ui.KeyDown:
+					box.choice = (box.choice + 1) % n
+					return true
+				case ui.KeyUp:
+					box.choice = (box.choice + n - 1) % n
+					return true
+				case ui.KeyEnter, ui.KeyTab:
+					box.chosen = box.offered[min(box.choice, n-1)]
+					return true
+				case ui.KeyEscape:
+					box.refused = k.Text()
+					return true
+				}
+			}
 			switch {
 			case k.Key == ui.KeyEnter && k.Mods == ui.Cmd:
 				box.text, box.submit = k.Text(), true
@@ -322,6 +341,68 @@ func (a *App) commentInput(c *ui.Context, p theme.Palette, box *commentBox, labe
 		box.focus = false
 		box.handle.Focus(c)
 	}
+	if box.toEnd {
+		box.toEnd = false
+		n := utf8.RuneCountInString(box.text)
+		ta.SetTextSelection(n, n)
+	}
+	a.commentAgents(c, p, box, ta)
+}
+
+// commentAgents lists the agents for the @ before the caret.
+func (a *App) commentAgents(c *ui.Context, p theme.Palette, box *commentBox, ta ui.Element) {
+	from, caret := ta.TextSelection()
+	start, query, ok := mentionQuery(box.text, caret)
+	if name := box.chosen; name != "" {
+		box.chosen, box.offered, box.choice = "", nil, 0
+		if ok {
+			ta.ReplaceText(start, caret, "@"+name+" ")
+		}
+		return
+	}
+	box.offered = box.offered[:0]
+	if !ok || from != caret || !ta.Focused() || ta.Composing() || box.text == box.refused || a.ai.mgr == nil {
+		return
+	}
+	for _, b := range a.ai.mgr.Backends() {
+		if strings.Contains(strings.ToLower(b.Name()), strings.ToLower(query)) && !slices.Contains(box.offered, b.Name()) {
+			box.offered = append(box.offered, b.Name())
+		}
+	}
+	if len(box.offered) == 0 {
+		return
+	}
+	box.choice = min(box.choice, len(box.offered)-1)
+	ui.Column(c.Key("agents")).FillWidth().Padding(3).Radius(theme.RadiusRow).Background(p.PopupBg).BorderWidth(1).BorderColor(p.PopupBorder).Children(func() {
+		for i, name := range box.offered {
+			row := ui.ButtonBase(c.Key("agent:"+name)).FillWidth().Justify(ui.Start).Height(24).Padding(0, 7).Gap(6).AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer)
+			if i == box.choice {
+				row.Background(p.Selected)
+			} else if row.Hovered() {
+				row.Background(p.Hover)
+			}
+			row.Children(func() {
+				theme.DrawIcon(c, theme.IconAI, 11, p.AIViolet)
+				ui.Text(c, name).FontSize(11.5).TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
+			})
+			if row.Clicked() {
+				box.chosen, box.focus = name, true
+			}
+		}
+	})
+}
+
+// address fills an empty reply with the agent the thread talks to.
+func (b *commentBox) address(entries []doccomment.Entry) {
+	if len(entries) == 0 {
+		return
+	}
+	last := entries[len(entries)-1]
+	if last.Backend == "" || last.BackendName == "" || b.since == last.ID || strings.TrimSpace(b.text) != "" {
+		return
+	}
+	b.since, b.mention = last.ID, "@"+last.BackendName+" "
+	b.text, b.refused, b.toEnd = b.mention, b.mention, true
 }
 
 func (a *App) docCommentCard(c *ui.Context, p theme.Palette, dc *docComments, th locatedThread, opts *markdown.Options) {
@@ -355,9 +436,12 @@ func (a *App) docCommentCard(c *ui.Context, p theme.Palette, dc *docComments, th
 			}
 			ui.Text(c, a.tr("原文已改动", "Text changed")).FontSize(10.5).TextColor(p.Warning).SingleLine().Tooltip(tip)
 		}
+		replying := false
 		for _, e := range th.Entries {
 			a.docCommentEntry(c, p, dc, th, e)
+			replying = replying || awaited(e)
 		}
+		a.docCommentReviews(c, p, th)
 		if th.Resolved {
 			return
 		}
@@ -372,19 +456,20 @@ func (a *App) docCommentCard(c *ui.Context, p theme.Palette, dc *docComments, th
 			return
 		}
 		box := dc.box(th.ID)
+		box.address(th.Entries)
 		a.commentInput(c, p, box, a.tr("回复评论", "Reply to comment"), a.tr("回复…", "Reply…"))
 		if box.take(&box.cancel) {
 			dc.active = ""
 			return
 		}
 		submit := box.take(&box.submit)
-		if strings.TrimSpace(box.text) == "" {
+		if replying || !box.unsent() {
 			return
 		}
 		ui.Row(c.Key("reply-row")).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, keymap.DisplayStroke("⌘↵")).FontSize(10.5).TextColor(p.TextDim).Grow(1).SingleLine()
 			if (wincPillBtn(c, p, "reply", a.tr("回复", "Reply"), true) || submit) && !a.docCommentFailed(a.replyDocComment(dc.path, th.ID, box.text)) {
-				box.text, box.focus = "", true
+				box.text, box.mention, box.focus = "", "", true
 			}
 		})
 	})
@@ -408,7 +493,7 @@ func (a *App) docCommentActions(c *ui.Context, p theme.Palette, dc *docComments,
 	if wincIconBtn(c, p, "resolve", icon, 20, false, false, label) {
 		a.docCommentFailed(a.setDocCommentResolved(dc.path, th.ID, !th.Resolved))
 	}
-	if wincIconBtn(c, p, "delete", theme.IconClose, 20, false, false, a.tr("删除评论", "Delete comment")) {
+	if wincIconBtn(c, p, "delete", theme.IconClear, 20, false, false, a.tr("删除评论", "Delete comment")) {
 		dc.deleting = th.ID
 	}
 }
@@ -424,6 +509,13 @@ func (a *App) docCommentEntry(c *ui.Context, p theme.Palette, dc *docComments, t
 			ui.Text(c, name).FontSize(11).Bold().TextColor(color).SingleLine()
 			ui.Text(c, formatRelativeTime(e.CreatedAt)).FontSize(10.5).TextColor(p.TextDim).SingleLine()
 		})
-		messageMarkdown(c, "text", e.Text, a.commentMarkdownOptions(c, p)).FillWidth()
+		text := e.Text
+		if e.Backend != "" {
+			text = a.docCommentReply(e)
+		}
+		if text != "" {
+			messageMarkdown(c, "text", text, a.commentMarkdownOptions(c, p)).FillWidth()
+		}
+		a.docCommentReplyStatus(c, p, dc, th, e)
 	})
 }

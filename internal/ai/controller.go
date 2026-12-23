@@ -9083,7 +9083,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 				m.isolateQueuedForReconfirmLocked(mySessID, rt)
 			}
 			if stillAttached && !batchRolledBack && finished == nil && ctx.Err() == nil && turnErr == nil &&
-				m.lastCfg.GenerateFollowUps && finalAsstIdx >= 0 && finalAsstIdx == len(session.Messages)-1 && session.Messages[finalAsstIdx].Error == "" {
+				session.Origin != OriginDocComment && m.lastCfg.GenerateFollowUps && finalAsstIdx >= 0 && finalAsstIdx == len(session.Messages)-1 && session.Messages[finalAsstIdx].Error == "" {
 				m.startFollowUpsLocked(rt, backend, curReq.Model, curPrompt, session.Messages[finalAsstIdx].PlainText())
 			}
 			needFinalSave := !completedTurnPersisted && stillAttached && store != nil && (!batchRolledBack || !batchRollbackPersisted)
@@ -11273,6 +11273,7 @@ func sessionsOnlyDifferInMetadata(before, after *Session) bool {
 		(before.CLISessionID != after.CLISessionID && strings.TrimSpace(after.CLISessionID) != "") ||
 		before.ImportedFrom != after.ImportedFrom ||
 		before.ExternalID != after.ExternalID ||
+		before.Origin != after.Origin ||
 		before.PlanIntro != after.PlanIntro ||
 		!slices.Equal(before.PlanSteps, after.PlanSteps) {
 		return false
@@ -11509,6 +11510,9 @@ func applySessionFieldChangesLocked(before, after, dst *Session, applyMessages b
 	if after.ExternalID != before.ExternalID {
 		dst.ExternalID = after.ExternalID
 	}
+	if after.Origin != before.Origin {
+		dst.Origin = after.Origin
+	}
 	if after.InputTokens != before.InputTokens {
 		dst.InputTokens = after.InputTokens
 	}
@@ -11606,6 +11610,7 @@ func syncSessionFieldsExceptIDLocked(dst, src *Session) {
 	dst.copyContinuationFromAuthoritative(src)
 	dst.ImportedFrom = src.ImportedFrom
 	dst.ExternalID = src.ExternalID
+	dst.Origin = src.Origin
 	dst.InputTokens = src.InputTokens
 	dst.OutputTokens = src.OutputTokens
 	dst.ContextUsed = src.ContextUsed

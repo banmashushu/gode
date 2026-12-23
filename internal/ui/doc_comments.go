@@ -92,6 +92,19 @@ type commentBox struct {
 	handle         ui.Handle
 	focus          bool
 	submit, cancel bool
+
+	offered []string // agents to pick for the @ being typed
+	choice  int
+	chosen  string
+	refused string // the text when Escape closed the list
+	mention string // what the box was filled with, for the agent in the thread
+	since   string // the entry it was filled after
+	toEnd   bool
+}
+
+// unsent reports text the user would miss.
+func (b *commentBox) unsent() bool {
+	return strings.TrimSpace(b.text) != "" && b.text != b.mention
 }
 
 var errNoComment = errors.New("the comment no longer exists")
@@ -144,6 +157,8 @@ func (a *App) previewComments(path, text string, ext parser.Extensions, prose *m
 		}
 		st.shown = path
 	}
+	a.syncDocCommentReplies()
+	a.settleDocComments(dc)
 	dc.sync(text, ext, prose)
 	return dc
 }
@@ -362,11 +377,11 @@ func (a *App) flushDocComments(path string) {
 func (a *App) releaseDocComments(path string) {
 	a.flushDocComments(path)
 	dc := a.docComments.docs[path]
-	if dc == nil || dc.draft != nil && dc.draft.box.text != "" {
+	if dc == nil || dc.draft != nil && dc.draft.box.unsent() {
 		return
 	}
 	for _, b := range dc.replies {
-		if b.text != "" {
+		if b.unsent() {
 			return
 		}
 	}
@@ -387,10 +402,14 @@ func (a *App) addDocComment(path string, at commentRange, display, text string) 
 		ID: newCommentID(), Anchor: doccomment.NewAnchor(src, at.start, at.end, display, at.block), CreatedAt: now,
 		Entries: []doccomment.Entry{{ID: newCommentID(), Text: strings.TrimSpace(text), CreatedAt: now}},
 	}
-	return th.ID, a.updateDocComments(path, func(f *doccomment.File) error {
+	err := a.updateDocComments(path, func(f *doccomment.File) error {
 		f.Threads = append(f.Threads, th)
 		return nil
 	})
+	if err == nil {
+		a.askDocCommentAgents(path, th.ID, th.Entries[0].Text)
+	}
+	return th.ID, err
 }
 
 // changeDocComment applies fn to one thread.
@@ -406,9 +425,14 @@ func (a *App) changeDocComment(path, thread string, fn func(*doccomment.Thread))
 }
 
 func (a *App) replyDocComment(path, thread, text string) error {
-	return a.changeDocComment(path, thread, func(th *doccomment.Thread) {
-		th.Entries = append(th.Entries, doccomment.Entry{ID: newCommentID(), Text: strings.TrimSpace(text), CreatedAt: time.Now()})
+	text = strings.TrimSpace(text)
+	err := a.changeDocComment(path, thread, func(th *doccomment.Thread) {
+		th.Entries = append(th.Entries, doccomment.Entry{ID: newCommentID(), Text: text, CreatedAt: time.Now()})
 	})
+	if err == nil {
+		a.askDocCommentAgents(path, thread, text)
+	}
+	return err
 }
 
 func (a *App) setDocCommentResolved(path, thread string, on bool) error {
@@ -416,12 +440,17 @@ func (a *App) setDocCommentResolved(path, thread string, on bool) error {
 }
 
 func (a *App) deleteDocComment(path, thread string) error {
+	var deleted doccomment.Thread
 	err := a.updateDocComments(path, func(f *doccomment.File) error {
+		if th := f.Thread(thread); th != nil {
+			deleted = *th
+		}
 		f.Threads = slices.DeleteFunc(f.Threads, func(th doccomment.Thread) bool { return th.ID == thread })
 		return nil
 	})
 	if err == nil {
 		delete(a.docCommentsAt(path).replies, thread)
+		a.dropDocCommentAgents(deleted)
 	}
 	return err
 }

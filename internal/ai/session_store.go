@@ -22,6 +22,10 @@ import (
 	"gode/internal/fsident"
 )
 
+// OriginDocComment marks a conversation that answers a comment on a document.
+// It shows there rather than in the conversation list.
+const OriginDocComment = "doc_comment"
+
 // Session represents one persisted AI conversation scoped to a workspace root
 // (stored under ~/.config/gode/ai_sessions/<wsHash>/<id>.json).
 type Session struct {
@@ -54,6 +58,7 @@ type Session struct {
 	ContextEpoch            uint64         `json:"context_epoch,omitempty"`
 	ImportedFrom            string         `json:"imported_from,omitempty"` // "claude", "codex", etc. when imported from local CLI history
 	ExternalID              string         `json:"external_id,omitempty"`   // original external session UUID for idempotent re-import
+	Origin                  string         `json:"origin,omitempty"`        // where it was started, "" for the chat sidebar
 	InputTokens             int            `json:"input_tokens,omitempty"`
 	OutputTokens            int            `json:"output_tokens,omitempty"`
 	ContextUsed             int            `json:"context_used,omitempty"`
@@ -2159,7 +2164,7 @@ func (st *SessionStore) List(workspaceRoot, query string) []SessionSummary {
 				continue
 			}
 			var s Session
-			if json.Unmarshal(data, &s) != nil || s.IsDraft() {
+			if json.Unmarshal(data, &s) != nil || s.IsDraft() || s.Origin == OriginDocComment {
 				continue
 			}
 			sum := s.Summary()
