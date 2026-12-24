@@ -160,7 +160,13 @@ func (a *App) reviewRow(c *ui.Context, p theme.Palette, f engine.AgentFileReview
 }
 
 func (a *App) resolveChatReviews(session string, files []engine.AgentFileReview, revert bool) {
-	if session == "" || a.ai.activeID != session {
+	if a.ai.activeID == session {
+		a.resolveSessionReviews(session, files, revert)
+	}
+}
+
+func (a *App) resolveSessionReviews(session string, files []engine.AgentFileReview, revert bool) {
+	if session == "" {
 		return
 	}
 	count := 0

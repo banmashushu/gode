@@ -721,6 +721,7 @@ type App struct {
 
 	// Inline AI Edit (⌥⌘K) & Opt-in FIM Ghost Completion
 	inlineAI              inlineAIState
+	docComments           docCommentState
 	fim                   fimGhostState
 	gitWorktreesExpanded  bool
 	gitStashesExpanded    bool
@@ -1189,7 +1190,7 @@ func (a *App) saveSession() {
 		BottomTab:             a.bottomTab,
 		ShowAI:                &showAI,
 		AIWidth:               a.ai.width,
-		ActiveAISessionID:     a.ai.activeID,
+		ActiveAISessionID:     a.savedChatID(),
 		DebugWatches:          dbgWatches,
 		DebugBreakpoints:      a.eng.ExportSavedBreakpoints(),
 		DebugBreakpointsMuted: a.eng.BreakpointsMuted(),
@@ -3438,6 +3439,8 @@ func (a *App) cleanupPerAppCaches() {
 func (a *App) stopAllTimers() {
 	a.cancelAllAgentOps()
 	a.cancelAllDelegations()
+	a.cancelDocCommentReplies()
+	a.flushDocComments(a.docComments.shown)
 	a.cancelAttachmentPick()
 	a.cancelVoice()
 	a.cancelPendingNav()

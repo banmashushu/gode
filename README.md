@@ -15,7 +15,9 @@ Pure-Go AI-Native Go IDE built on [MyGo](https://github.com/egoist/mygo), unitin
 
 ## AI chat
 
-Use the pencil on the conversation header or **Rename** in history to edit the title. The paperclip opens a multi-file picker. You can also paste a screenshot and click its thumbnail to preview it. Files marked **Path only** require a backend that can access that local path.
+Use the pencil on the conversation header or **Rename** in history to edit the title. The **+** button of the composer adds images, files, a workspace folder or IDE context, and lists slash commands, plugins and the permission mode; `/` and `@` open their lists as you type, and **⌘U** picks files. You can also paste a screenshot and click its thumbnail to preview it. Files marked **Path only** require a backend that can access that local path.
+
+The composer styles Markdown as you type: headings, bold text, code, links and list markers. **Shift+Enter** continues a list or a quote, and an empty item ends it. The agent receives the text exactly as typed, and sent messages show it rendered.
 
 After an answer, click a suggested question to edit it in the composer or press **Tab** to insert the first suggestion. Existing action shortcuts such as running tests can still run immediately. **Settings → AI & MCP → Generate follow-up suggestions** optionally sends excerpts of the latest question and answer to the same model for up to three suggestions. This is off by default and may incur additional usage. Local suggestions work without an extra request.
 
@@ -60,6 +62,20 @@ In Agent mode, if a subagent is interrupted or the final report never arrives, G
 In the packaged app, click the microphone, then **Stop & transcribe** or **Cancel**. Recording stops automatically after 60 seconds. The transcript is editable and sending is manual. Gode removes the temporary recording after transcription or cancellation.
 
 Gode requests on-device Apple speech recognition. If it is unavailable, Gode can use [whisper.cpp](https://github.com/ggml-org/whisper.cpp) locally. To enable the optional fallback, install `whisper-cpp` with Homebrew and place the multilingual [ggml-small.bin](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-small.bin) or [ggml-base.bin](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.bin) in `~/.config/gode/voice/`. Gode looks for `whisper-cli` in `/opt/homebrew/bin` and `/usr/local/bin`. It does not download a model or change system dictation settings.
+
+## Comments in Markdown previews
+
+Open a `.md` file in **Preview** or **Split**, select some text and choose **Comment**. The box opens right at the text. Press **Enter** to send and **Shift+Enter** for a new line, attach files with **+**, or dictate with the microphone. Diagrams have a comment button beside them.
+
+A new comment is addressed to your agent, such as `@Claude`. Type `@` to choose another. **Queue for Claude** decides whether the comment goes to the agent. Unchecked, it stays a note. Requests on one document are answered in turn, so you can keep commenting while an agent works, or take a request out of the line.
+
+Commented text is highlighted and pinned. The pin turns while an agent works and shows its sign when there is a new answer. Click a pin or a highlight to read the discussion, reply, resolve or delete it. The comment button in the toolbar lists all comments, including resolved ones and those whose text is gone.
+
+Each comment has a conversation of its own, apart from the chat sidebar. The agent sees the document with unsaved changes, the commented text, attachments and the discussion in the comment.
+
+If you ask for a change, the agent can edit the document. Comments always use review mode, whatever new chats default to, so accept or revert each edit in the comment. In files outside the workspace, which are read-only, agents only answer.
+
+Comments follow their text as the document is edited, and are marked **Text changed** once it is rewritten or removed. They follow files renamed in Gode. They are stored on this computer in `~/.config/gode/doc_comments/`. They are not written to the document, so teammates don't see them.
 
 ## Mermaid previews
 

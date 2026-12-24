@@ -298,6 +298,7 @@ type aiUIState struct {
 	forkNext         bool
 	input            string
 	composer         ui.Handle
+	composerStyle    markdownInput
 	attachments      []ai.ContextAttachment
 	composerDoc      *ComposerDocument
 	filePick         *attachmentPick
@@ -309,6 +310,7 @@ type aiUIState struct {
 	voice            *chatVoice
 	voiceRunner      voice.Runner
 	focusComposerEnd bool
+	addMenuOpen      bool
 	aiStreamScroll
 
 	// Interactive UI toggles
@@ -515,6 +517,7 @@ func (a *App) initAI() {
 				a.notifyScheduleApproval()
 				a.notifyCommandApproval()
 				a.publishWindowAttentionToHub()
+				a.syncDocCommentReplies()
 			})
 		})
 	})
@@ -690,6 +693,7 @@ func (a *App) syncAIBackends() {
 
 func (a *App) resetAIForWorkspaceSwitch() {
 	a.resetAIMCPStateForWorkspaceSwitch()
+	a.cancelDocCommentReplies()
 	a.cancelAttachmentPick()
 	a.cancelVoice()
 	a.ai.images.thumbs = nil
@@ -894,7 +898,7 @@ func (a *App) refreshAIImportHistoryAsync() {
 			roots = []string{a.eng.RootDir()}
 		}
 	}
-	existing := a.ai.mgr.Store().List("", "")
+	existing := a.ai.mgr.Store().ListAll("")
 
 	var opts ai.ScanHistoryOptions
 	if a.ai.importScanOpts != nil {
@@ -6163,7 +6167,7 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			a.chatGrantBar(c, p, sess.ID)
 			// Separate pendingDeliveries manual-confirm bar (strictly isolated from queuedPrompts)
 			a.aiPendingDeliveriesBar(c, p, sess.ID)
-			// 10. Composer Card (Chips + TextArea + / @ 🖼 Settings ⚡ Scope · MCP · Context% · Send/Stop)
+			// 10. Composer Card (Chips + TextArea + ➕ menu · Settings ⚡ Scope · MCP · Context% · Send/Stop)
 			a.aiComposerView(c, p, sess, running, pending != nil || pendingQ != nil, sendGuard, caps, suggestions)
 		})
 
@@ -6465,7 +6469,7 @@ func (a *App) aiConversationStreamOpts(c *ui.Context, p theme.Palette, sess ai.S
 				}
 				for i, msg := range sess.Messages {
 					if msg.Role == "user" {
-						a.aiUserMessageCard(c, p, msg, i)
+						a.aiUserMessageCard(c, p, msg, i, mdOpts)
 					} else {
 						if i == len(sess.Messages)-1 && len(msg.PlanSteps) == 0 {
 							msg.PlanSteps = sess.PlanSteps
@@ -6591,8 +6595,7 @@ func (a *App) aiEmptyLaunchpad(c *ui.Context, p theme.Palette, sess ai.Session) 
 	})
 }
 
-func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, idx int) {
-	chatFS := a.aiChatFontSize()
+func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, idx int, mdOpts *markdown.Options) {
 	ui.Column(c.Key(fmt.Sprintf("ai-user-%s-%d", msg.ID, idx))).FillWidth().AlignItems(ui.End).Gap(2).Children(func() {
 		ui.Column(c.Key("bubble")).MaxWidthPercent(88).MinWidth(0).Padding(10, 14).Gap(6).
 			Radius(13).Background(p.GroupBg.Mix(p.Text, .035)).Children(func() {
@@ -6615,7 +6618,7 @@ func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 				})
 			}
 			if msg.Text != "" {
-				ui.Text(c, msg.Text).FontSize(chatFS).LineHeight(1.5).TextColor(p.Text).Wrap()
+				messageMarkdown(c, "text", msg.Text, mdOpts)
 			}
 		})
 
@@ -11445,7 +11448,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						}
 						// Shift+Enter inserts a newline inside the multi-line composer.
 						if k.Mods == ui.Shift && k.Key == ui.KeyEnter {
-							return false
+							return a.ai.composerStyle.lineBreak(k)
 						}
 						cur := k.Text()
 						// Up arrow in an empty composer recalls the latest pending follow-up
@@ -11508,10 +11511,14 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 								return true
 							}
 						}
+						if k.Mods == ui.Cmd && k.Key == ui.KeyU {
+							a.pickAIAttachments()
+							return true
+						}
 						// Slash command palette navigation & execution.
 						if a.ai.popover == "slash" && (k.Mods == 0 || (k.Mods == ui.Cmd && k.Key == ui.KeyEnter)) {
 							allCmds := a.refreshAISlashCommands(a.aiEffectiveScope(sess))
-							q := strings.TrimPrefix(strings.TrimSpace(cur), "/")
+							q, draft := slashQuery(cur)
 							filtered := ai.FilterSlashCommands(allCmds, q)
 							if len(filtered) > 0 {
 								if a.ai.slashIdx >= len(filtered) || a.ai.slashIdx < 0 {
@@ -11526,7 +11533,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 									return true
 								case ui.KeyTab:
 									chosen := filtered[a.ai.slashIdx]
-									next := "/" + chosen.Name + " "
+									next := "/" + chosen.Name + " " + draft
 									a.setComposerTextProgrammatic(next, ComposerEditProgram)
 									a.ai.popover = ""
 									k.SetText(next)
@@ -11574,6 +11581,9 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						return false
 					})
 
+				// Before the document below reads the text: a line break may change it.
+				a.ai.composerStyle.style(ta, &a.ai.input, p)
+
 				// Synchronize ComposerDocument with TextArea's observed text and selection
 				// (skipping intermediate IME preedit frames).
 				if !ta.Composing() {
@@ -11609,11 +11619,11 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 			})
 
 			if a.ai.voice != nil {
-				a.voiceControls(c, p, a.ai.voice)
+				a.voiceControls(c, p, a.ai.voice, a.ai.width >= 360, a.cancelVoice)
 				return
 			}
 			// Bottom toolbar inside composer card (agent-desk / Codex / Cursor style):
-			// [/] [@] [Model · Effort · Perm ▾] [⚡] [Scope ▾] .... [tok] [Send/Stop]
+			// [+] [Model · Effort · Perm ▾] [⚡] [Scope ▾] .... [tok] [Send/Stop]
 			preset := a.activeAIPresetFor(sess.BackendID)
 			var activeBackend ai.Backend
 			if a.ai.mgr != nil {
@@ -11737,50 +11747,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 			}
 
 			ui.Row(c).FillWidth().Height(30).Gap(3).AlignItems(ui.Center).Children(func() {
-				// / Slash Commands trigger
-				slashBtn := ui.Row(c.Key("ai-slash-trigger")).Height(22).Shrink(0).Padding(0, 5).Center().
-					Radius(5).Cursor(ui.CursorPointer).Tooltip(a.tr("斜杠命令 (输入 / 唤起)", "Slash Commands (type /)"))
-				if a.ai.popover == "slash" {
-					slashBtn.Background(p.Selected)
-				} else if slashBtn.Hovered() {
-					slashBtn.Background(p.Hover)
-				}
-				slashBtn.Children(func() {
-					ui.Text(c, "/").FontSize(11.5).Bold().TextColor(p.TextMuted).SingleLine()
-				})
-				if slashBtn.Clicked() {
-					if a.ai.popover == "slash" {
-						a.ai.popover = ""
-					} else {
-						a.ai.popover = "slash"
-						a.ai.slashIdx = 0
-						a.ai.slashDirty = true
-					}
-				}
-
-				// @ Context Picker trigger
-				atBtn := ui.Row(c.Key("ai-at-trigger")).Height(22).Shrink(0).Padding(0, 5).Center().
-					Radius(5).Cursor(ui.CursorPointer).Tooltip(a.tr("附加上下文 (输入 @ 唤起)", "Attach Context (type @)"))
-				if a.ai.popover == "at" {
-					atBtn.Background(p.Selected)
-				} else if atBtn.Hovered() {
-					atBtn.Background(p.Hover)
-				}
-				atBtn.Children(func() {
-					ui.Text(c, "@").FontSize(11.5).Bold().TextColor(p.TextMuted).SingleLine()
-				})
-				if atBtn.Clicked() {
-					if a.ai.popover == "at" {
-						a.ai.popover = ""
-						a.ai.atFromTyping = false
-					} else {
-						a.ai.popover = "at"
-						a.ai.atQuery = ""
-						a.ai.atFromTyping = false
-					}
-				}
-
-				a.attachmentPickerButton(c, p)
+				a.aiAddMenuButton(c, p, sess)
 
 				// Quiet parallel agent delegation trigger (Plan A calm entry point)
 				delBtn := ui.Row(c.Key("ai-delegate-trigger")).Height(22).Shrink(0).Padding(0, 6).Gap(3).
@@ -13017,10 +12984,10 @@ func (a *App) aiSessionSettingsPopover(c *ui.Context, p theme.Palette, sess ai.S
 							}
 						}
 
-						permRow(ai.ApprovalReview, p.AIViolet, a.tr("缓冲审阅（推荐）", "Buffer Review"), "acceptEdits")
-						permRow(ai.ApprovalAuto, p.Accent, a.tr("自动放行", "Auto-Approve"), "auto")
-						permRow(ai.ApprovalBypass, p.Warning, a.tr("跳过确认 (YOLO)", "Bypass"), "bypassPermissions")
-						permRow(ai.ApprovalReadOnly, p.TextMuted, a.tr("不询问（仅安全）", "Don't Ask"), "dontAsk")
+						colors := map[ai.ApprovalPolicy]ui.Color{ai.ApprovalReview: p.AIViolet, ai.ApprovalAuto: p.Accent, ai.ApprovalBypass: p.Warning, ai.ApprovalReadOnly: p.TextMuted}
+						for _, pol := range a.permissionPolicies() {
+							permRow(pol.policy, colors[pol.policy], pol.label, pol.flag)
+						}
 					})
 
 					// 6. Chat Font Size (accessible at all sidebar widths including narrow 300px)
@@ -13049,10 +13016,7 @@ func (a *App) aiSessionSettingsPopover(c *ui.Context, p theme.Palette, sess ai.S
 
 func (a *App) aiSlashPopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 	allCmds := a.refreshAISlashCommands(a.aiEffectiveScope(sess))
-	q := ""
-	if strings.HasPrefix(a.ai.input, "/") {
-		q = strings.TrimPrefix(strings.TrimSpace(a.ai.input), "/")
-	}
+	q, _ := slashQuery(a.ai.input)
 	filtered := ai.FilterSlashCommands(allCmds, q)
 	if a.ai.slashIdx >= len(filtered) || a.ai.slashIdx < 0 {
 		a.ai.slashIdx = 0
@@ -13132,12 +13096,27 @@ func (a *App) aiSlashPopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 	})
 }
 
+// slashQuery is what text looks for among the commands, or the draft it is
+// when it is no command, as with the commands opened from the + menu.
+func slashQuery(text string) (query, draft string) {
+	if q, ok := strings.CutPrefix(strings.TrimSpace(text), "/"); ok {
+		return q, ""
+	}
+	return "", text
+}
+
 func (a *App) activateSlashCommandItem(sess ai.Session, item ai.SlashCommand) {
 	hasPending := a.ai.mgr != nil && (a.ai.mgr.PendingApproval(sess.ID) != nil || a.ai.mgr.PendingQuestion(sess.ID) != nil)
 	if hasPending && item.Name != "mcp" {
 		a.ai.popover = ""
 		a.statusMsg = a.tr("请先处理 AI 面板中待确认的操作或问题", "Resolve pending AI approval or question first")
 		return
+	}
+	_, draft := slashQuery(a.ai.input)
+	if draft != "" && (item.Name == "mcp" || item.Source == "builtin") {
+		// Commands take the text of the composer for theirs.
+		a.clearComposerTextProgrammatic(ComposerEditProgram)
+		defer func() { a.appendComposerTextProgrammatic(draft, "", ComposerEditProgram) }()
 	}
 	if item.Name == "mcp" {
 		a.clearComposerTextProgrammatic(ComposerEditProgram)
@@ -13159,7 +13138,7 @@ func (a *App) activateSlashCommandItem(sess ai.Session, item ai.SlashCommand) {
 		}
 	}
 	// Custom .claude/commands, skills, or CLI commands populate `/name ` cleanly so user can add args or press ⌘↵!
-	a.setComposerTextProgrammatic("/"+item.Name+" ", ComposerEditProgram)
+	a.setComposerTextProgrammatic("/"+item.Name+" "+draft, ComposerEditProgram)
 	a.ai.popover = ""
 }
 

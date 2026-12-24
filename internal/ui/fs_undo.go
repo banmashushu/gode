@@ -118,6 +118,7 @@ func (a *App) renameTreeEntry(oldRel, newRel string, isDir bool) (string, error)
 		return "", err
 	}
 	newAbs = filepath.Clean(newAbs)
+	a.renameDocComments(oldAbs, newAbs, isDir)
 
 	// Remap all open tabs (including nested files inside a moved/renamed folder).
 	type movedTab struct {

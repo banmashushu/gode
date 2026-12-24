@@ -1008,14 +1008,17 @@ func (a *App) markdownPreviewScroll(c *ui.Context, p theme.Palette, text string)
 	a.markdownPreviewView(c, p, text, absPath)
 }
 
-func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath string) {
-	baseDir := ""
+func (a *App) previewBaseDir(absPath string) string {
 	if absPath != "" {
-		baseDir = filepath.Dir(absPath)
+		return filepath.Dir(absPath)
 	} else if a.eng != nil {
-		baseDir = a.eng.RootDir()
+		return a.eng.RootDir()
 	}
+	return ""
+}
 
+func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath string) {
+	baseDir := a.previewBaseDir(absPath)
 	ms := a.mediaState()
 	opts := a.ensureMarkdownOptions(c.Services(), p, baseDir, absPath)
 	if ms.mdDoc.source != text {
@@ -1032,6 +1035,12 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 		})
 		return
 	}
+	ms.mdDoc.index(opts.Extensions)
+	comments := a.previewComments(absPath, text, opts.Extensions, ms.mdDoc.prose)
+	opts.Block, opts.AnchorBlock, opts.InlineMath = a.docCommentBlock(p, comments), comments.anchorBlock, nil
+	if comments != nil && len(comments.ranges) > 0 {
+		opts.InlineMath = comments.spotObject(func() { a.postUI(func() {}) })
+	}
 	scrollKey := "md-preview-scroll"
 	viewKey := "md-view"
 	if absPath != "" {
@@ -1039,15 +1048,16 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 		viewKey += ":" + absPath
 	}
 
-	renderDoc := func(inRow bool) {
-		sc := ui.Scroll(c.Key(scrollKey)).Grow(1).MinWidth(0).MinHeight(0).Clip()
-		if inRow {
-			sc.FillHeight()
-		} else {
-			sc.FillWidth()
-		}
+	renderDoc := func() {
+		sc := ui.Scroll(c.Key(scrollKey)).Grow(1).MinWidth(0).MinHeight(0).Clip().FillHeight()
 		body := func() {
-			ms.mdDoc.view(c, viewKey, opts, sc.Bounds())
+			over := ui.Column(c).FillWidth() // the origin of what floats over the document
+			over.Children(func() {
+				root := ms.mdDoc.view(c, viewKey, opts, sc.Bounds(), comments)
+				if comments != nil {
+					a.docCommentOverlay(c, p, comments, root, over, sc.Bounds(), opts)
+				}
+			})
 		}
 		sc.Children(func() {
 			if a.cfg.MarkdownMaxWidth {
@@ -1060,59 +1070,76 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 		})
 	}
 
-	if ms.mdTOCOpen && isMarkdownFile(absPath) {
-		headings := ms.mdDoc.outline()
-		ui.Row(c).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Clip().Children(func() {
-			renderDoc(true)
-			if len(headings) > 0 {
-				ui.Column(c.Key("md-toc:"+absPath)).Width(216).Shrink(0).FillHeight().MinHeight(0).Clip().
-					Background(p.GroupBg).BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
-					ui.Row(c).Height(30).Shrink(0).Padding(0, 12).AlignItems(ui.Center).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-						ui.Text(c, a.tr("目录大纲", "Outline")).FontSize(11).Bold().TextColor(p.TextMuted)
-					})
-					ui.Scroll(c.Key("md-toc-scroll:" + absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
-						ui.Column(c).Padding(6, 6).Gap(2).FillWidth().Children(func() {
-							for hi, hd := range headings {
-								hItem := hd
-								padL := float32(8 + (hItem.Level-1)*10)
-								row := ui.Row(c.Key(fmt.Sprintf("md-toc-item:%d:%s", hi, hItem.Slug))).
-									Height(24).Padding(0, 8, 0, padL).AlignItems(ui.Center).Radius(theme.RadiusRow).
-									Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
-								if row.Hovered() {
-									row.Background(p.Hover)
-								}
-								row.Children(func() {
-									col := p.TextMuted
-									fs := float32(11.5)
-									if hItem.Level == 1 {
-										col = p.Text
-										fs = 12
-									}
-									txt := ui.Text(c, hItem.Title).FontSize(fs).TextColor(col).SingleLine().Ellipsis("…")
-									if hItem.Level == 1 {
-										txt.Bold()
-									}
-								})
-								if row.Clicked() {
-									opts.Anchor = "#" + hItem.Slug
-									opts.AnchorVersion++
-									if tab, ok := a.tabs[absPath]; ok && tab != nil && tab.editor != nil {
-										tab.editor.GoTo(editor.Pos{Line: max(0, hItem.Line-1), Col: 0})
-									}
-								}
-							}
-						})
-					})
-				})
+	// The document keeps its place in one row, so that opening a panel beside
+	// it keeps it scrolled where it is.
+	row := ui.Row(c.Key("md-preview:" + absPath)).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Clip()
+	width := row.LayoutBounds().W
+	row.Children(func() {
+		renderDoc()
+		if comments != nil && comments.open {
+			panel := ui.Column(c.Key("comment-list")).Width(commentListW).Shrink(0).FillHeight().MinHeight(0).Clip().
+				Background(p.GroupBg).BorderWidth(0, 0, 0, 1).BorderColor(p.Border)
+			if width > 0 && width < commentBesideW {
+				panel.Absolute().Top(0).Bottom(0).Right(0).ZIndex(8).Width(min(commentListW, width-24)).Shadow(-6, 0, 18, 0, ui.RGBA(0, 0, 0, .28))
 			}
-		})
+			panel.Children(func() { a.docCommentList(c, p, comments, opts) })
+			return
+		}
+		if ms.mdTOCOpen && isMarkdownFile(absPath) {
+			a.markdownOutline(c, p, absPath, opts)
+		}
+	})
+}
+
+func (a *App) markdownOutline(c *ui.Context, p theme.Palette, absPath string, opts *markdown.Options) {
+	headings := a.mediaState().mdDoc.outline()
+	if len(headings) == 0 {
 		return
 	}
-	renderDoc(false)
+	ui.Column(c.Key("md-toc:"+absPath)).Width(216).Shrink(0).FillHeight().MinHeight(0).Clip().
+		Background(p.GroupBg).BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
+		ui.Row(c).Height(30).Shrink(0).Padding(0, 12).AlignItems(ui.Center).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Text(c, a.tr("目录大纲", "Outline")).FontSize(11).Bold().TextColor(p.TextMuted)
+		})
+		ui.Scroll(c.Key("md-toc-scroll:" + absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+			ui.Column(c).Padding(6, 6).Gap(2).FillWidth().Children(func() {
+				for hi, hd := range headings {
+					hItem := hd
+					padL := float32(8 + (hItem.Level-1)*10)
+					row := ui.Row(c.Key(fmt.Sprintf("md-toc-item:%d:%s", hi, hItem.Slug))).
+						Height(24).Padding(0, 8, 0, padL).AlignItems(ui.Center).Radius(theme.RadiusRow).
+						Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+					if row.Hovered() {
+						row.Background(p.Hover)
+					}
+					row.Children(func() {
+						col := p.TextMuted
+						fs := float32(11.5)
+						if hItem.Level == 1 {
+							col = p.Text
+							fs = 12
+						}
+						txt := ui.Text(c, hItem.Title).FontSize(fs).TextColor(col).SingleLine().Ellipsis("…")
+						if hItem.Level == 1 {
+							txt.Bold()
+						}
+					})
+					if row.Clicked() {
+						opts.Anchor = "#" + hItem.Slug
+						opts.AnchorVersion++
+						if tab, ok := a.tabs[absPath]; ok && tab != nil && tab.editor != nil {
+							tab.editor.GoTo(editor.Pos{Line: max(0, hItem.Line-1), Col: 0})
+						}
+					}
+				}
+			})
+		})
+	})
 }
 
 func (a *App) releaseMarkdownPreview(absPath string) {
+	a.releaseDocComments(absPath)
 	if asset := a.mediaCache[mediaUIStateKey]; asset != nil && asset.uiState != nil && asset.uiState.mdPath == absPath {
 		asset.uiState.mdLinks = markdownLinkCache{}
 		asset.uiState.mdDoc = markdownDocument{}
