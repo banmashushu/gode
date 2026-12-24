@@ -559,7 +559,7 @@ func TestDocCommentQueueForAgent(t *testing.T) {
 	tt := commentTester(app, 1100, 700)
 	open := func() *commentBox {
 		t.Helper()
-		dragText(t, app, tt, findText(t, tt, retryPara), 5, 9)
+		dragText(t, app, tt, findText(t, tt, retryPara), retryPara, 5, 9)
 		chatClick(t, tt, "评论")
 		tt.Frame()
 		return &app.docCommentsAt(path).draft.box

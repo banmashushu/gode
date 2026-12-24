@@ -52,16 +52,28 @@ func commentTester(app *App, w, h int) *ui.Tester {
 	return tt
 }
 
-// dragText selects runes from up to to of a paragraph of full-width letters.
-func dragText(t *testing.T, app *App, tt *ui.Tester, r ui.Rect, from, to int) {
+// textWidth returns the width of the first n runes of a paragraph. Full-width
+// letters are one em wide only if the system has a font for them, as the Linux
+// runners of CI don't.
+func textWidth(app *App, paragraph string, n int) (w float32) {
+	p := theme.Resolve(theme.Dark, true)
+	ui.NewTester(func(c *ui.Context) {
+		c.SetTheme(p.BuildUITheme())
+		w, _ = c.MeasureText(0, ui.Span{Text: string([]rune(paragraph)[:n]), Size: float32(app.cfg.FontSize)})
+	}, 100, 100).Frame()
+	return w
+}
+
+// dragText selects runes from up to to of paragraph, shown at r.
+func dragText(t *testing.T, app *App, tt *ui.Tester, r ui.Rect, paragraph string, from, to int) {
 	t.Helper()
-	em := float32(app.cfg.FontSize)
+	start, end := r.X+textWidth(app, paragraph, from), r.X+textWidth(app, paragraph, to)
 	y := r.Y + r.H/2
 	tt.Advance(time.Second) // not a double click
-	tt.Press(r.X+float32(from)*em+1, y)
-	tt.Move(r.X+float32(to)*em-2, y)
-	tt.Move(r.X+float32(to)*em+1, y)
-	tt.Release(r.X+float32(to)*em+1, y)
+	tt.Press(start+1, y)
+	tt.Move(end-2, y)
+	tt.Move(end+1, y)
+	tt.Release(end+1, y)
 	tt.Frame()
 	tt.Frame()
 }
@@ -82,7 +94,7 @@ func findText(t *testing.T, tt *ui.Tester, text string) ui.Rect {
 // openDraft selects the runes of paragraph and opens a comment on them, empty.
 func openDraft(t *testing.T, app *App, tt *ui.Tester, paragraph string, from, to int) *commentBox {
 	t.Helper()
-	dragText(t, app, tt, findText(t, tt, paragraph), from, to)
+	dragText(t, app, tt, findText(t, tt, paragraph), paragraph, from, to)
 	chatClick(t, tt, "评论")
 	draft := app.docCommentsAt(app.activeAbs).draft
 	if draft == nil {
@@ -216,7 +228,7 @@ func TestDocCommentOpensAtItsText(t *testing.T) {
 		t.Fatal("Escape left the comment open")
 	}
 	pin := findText(t, tt, "查看评论")
-	if want := r.X + 5*float32(app.cfg.FontSize); pin.X < want-12 || pin.X > want+12 || pin.Y+pin.H > r.Y+8 || pin.Y+pin.H < r.Y-8 {
+	if want := r.X + textWidth(app, retryPara, 5); pin.X < want-12 || pin.X > want+12 || pin.Y+pin.H > r.Y+8 || pin.Y+pin.H < r.Y-8 {
 		t.Fatalf("pin at %v, text at %v", pin, r)
 	}
 }
@@ -290,7 +302,7 @@ func TestDocCommentDuplicateText(t *testing.T) {
 	first, second := findText(t, tt, "无"), findText(t, tt, "有")
 	third := first
 	third.Y += 2 * (second.Y - first.Y)
-	dragText(t, app, tt, third, 0, 1)
+	dragText(t, app, tt, third, "无", 0, 1)
 	chatClick(t, tt, "评论")
 	app.docCommentsAt(path).draft.box.text = "哪一个？"
 	tt.Frame()
@@ -323,7 +335,7 @@ func TestDocCommentOpenFromHighlight(t *testing.T) {
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 	r := findText(t, tt, retryPara)
-	dragText(t, app, tt, r, 0, 2)
+	dragText(t, app, tt, r, retryPara, 0, 2)
 	if tt.HasText("为什么？") {
 		t.Fatal("selecting text opened the comment")
 	}
@@ -335,7 +347,7 @@ func TestDocCommentOpenFromHighlight(t *testing.T) {
 		t.Fatal("a paragraph without comments opened one")
 	}
 	tt.Advance(time.Second)
-	tt.ClickAt(r.X+7*float32(app.cfg.FontSize), r.Y+r.H/2)
+	tt.ClickAt(r.X+textWidth(app, retryPara, 7), r.Y+r.H/2)
 	tt.Frame()
 	tt.Frame()
 	if !tt.HasText("为什么？") {
@@ -379,7 +391,7 @@ func TestDocCommentCopyIsClean(t *testing.T) {
 	comment(t, app, tt, retryPara, 5, 9, "为什么？")
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	dragText(t, app, tt, findText(t, tt, retryPara), 3, 11)
+	dragText(t, app, tt, findText(t, tt, retryPara), retryPara, 3, 11)
 	tt.Command("copy")
 	if got := tt.Clipboard(); got != "失败时重试三次后" && got != "败时重试三次后放" {
 		t.Fatalf("copied %q", got)
@@ -523,7 +535,7 @@ func TestDocCommentCorruptStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt := commentTester(app, 1100, 700)
-	dragText(t, app, tt, findText(t, tt, retryPara), 5, 9)
+	dragText(t, app, tt, findText(t, tt, retryPara), retryPara, 5, 9)
 	if _, ok := tt.Find("评论"); ok {
 		t.Fatal("offered to comment over a damaged file")
 	}
