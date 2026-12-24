@@ -40,39 +40,23 @@ jobs:
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
           set -euo pipefail
+          # Responses are filtered by gh or kept in a file, never passed on in
+          # the environment: Linux starts no program with a variable over
+          # 128 KiB, which a list of a few pull requests already exceeds.
+
           # 1) Primary lookup: recently updated closed PRs targeting main.
           #    Unlike /commits/{sha}/pulls (which is eventually consistent and can
           #    return [] for several seconds right after a PR merge), the pulls list
           #    immediately carries the merged PR's exact merge_commit_sha.
-          CLOSED_PULLS_JSON="$(gh api "repos/${GH_REPO}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=20")"
-          PR_NUM="$(CLOSED_PULLS_JSON="$CLOSED_PULLS_JSON" PUSH_SHA="$PUSH_SHA" python3 - <<'PY'
-          import json, os
-          pulls = json.loads(os.environ["CLOSED_PULLS_JSON"])
-          push_sha = os.environ["PUSH_SHA"]
-          for p in pulls:
-              if p.get("merged_at") and p.get("merge_commit_sha") == push_sha:
-                  print(p["number"])
-                  break
-          PY
-          )"
+          PR_NUM="$(gh api "repos/${GH_REPO}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=20" \
+            --jq 'map(select(.merged_at and .merge_commit_sha == env.PUSH_SHA))[0].number // empty')"
 
           # 2) Fallback: reverse lookup by commit SHA (handles older/reran pushes).
+          LOOKUP_FAILED=""
           if [[ -z "$PR_NUM" ]]; then
-            COMMIT_PULLS_JSON="$(gh api "repos/${GH_REPO}/commits/${PUSH_SHA}/pulls" || echo '[]')"
-            PR_NUM="$(COMMIT_PULLS_JSON="$COMMIT_PULLS_JSON" PUSH_SHA="$PUSH_SHA" python3 - <<'PY'
-          import json, os
-          pulls = json.loads(os.environ["COMMIT_PULLS_JSON"])
-          push_sha = os.environ["PUSH_SHA"]
-          merged = [
-              p for p in pulls
-              if p.get("merged_at")
-              and (p.get("base") or {}).get("ref") == "main"
-              and p.get("merge_commit_sha") == push_sha
-          ]
-          merged.sort(key=lambda p: p["merged_at"], reverse=True)
-          print(merged[0]["number"] if merged else "")
-          PY
-          )"
+            PR_NUM="$(gh api "repos/${GH_REPO}/commits/${PUSH_SHA}/pulls" \
+              --jq 'map(select(.merged_at and .base.ref == "main" and .merge_commit_sha == env.PUSH_SHA)) | max_by(.merged_at).number // empty')" \
+              || { PR_NUM=""; LOOKUP_FAILED=1; }
           fi
 
           # 3) Second fallback: parse PR number hint from GitHub merge/squash commit
@@ -91,15 +75,21 @@ jobs:
             fi
           fi
 
+          if [[ -z "$PR_NUM" && -n "$LOOKUP_FAILED" ]]; then
+            echo "::error::auto-release: cannot tell whether ${PUSH_SHA} is a merged PR; rerun this job" >&2
+            exit 1
+          fi
           if [[ -z "$PR_NUM" ]]; then
             echo "Commit ${PUSH_SHA} is not a merged PR into main; skipping auto-release."
             echo "should_release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          PR_DETAIL="$(gh api "repos/${GH_REPO}/pulls/${PR_NUM}")"
-          PR_DETAIL="$PR_DETAIL" PUSH_SHA="$PUSH_SHA" REPO_OWNER="$REPO_OWNER" GITHUB_OUTPUT="$GITHUB_OUTPUT" python3 - <<'PY'
-          import json, os
-          pr = json.loads(os.environ["PR_DETAIL"])
+          PR_DETAIL="$(mktemp)"
+          gh api "repos/${GH_REPO}/pulls/${PR_NUM}" > "$PR_DETAIL"
+          python3 - "$PR_DETAIL" <<'PY'
+          import json, os, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              pr = json.load(f)
           push_sha = os.environ["PUSH_SHA"]
           owner = os.environ["REPO_OWNER"]
           out_path = os.environ["GITHUB_OUTPUT"]
