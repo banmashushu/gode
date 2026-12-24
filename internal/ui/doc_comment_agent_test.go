@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -424,6 +425,7 @@ type gate struct {
 	*commentBackend
 	active, most atomic.Int32
 	release      chan string
+	ending       chan struct{} // if set, holds up a cancelled request until closed
 }
 
 func gatedBackend(app *App, id, name string) *gate {
@@ -439,6 +441,9 @@ func gatedBackend(app *App, id, name string) *gate {
 			emit(ai.Event{Kind: ai.EventTextDelta, Text: answer})
 			return nil
 		case <-ctx.Done():
+			if g.ending != nil {
+				<-g.ending
+			}
 			return ctx.Err()
 		}
 	}
@@ -548,6 +553,40 @@ func TestDocCommentDeleteAdvancesQueue(t *testing.T) {
 	waitFrame(t, tt, "the next request", func() bool { return len(g.requests) == 1 })
 	g.release <- "好"
 	waitFrame(t, tt, "its answer", func() bool { return !tt.HasText("正在回复") })
+}
+
+// An agent takes a while to stop. The next comment waits for it, as two agents
+// can't write to a project at once.
+func TestDocCommentWaitsForDeletedReplyToEnd(t *testing.T) {
+	app := chatTestApp(t)
+	g := gatedBackend(app, "fake", "Fake")
+	g.ending = make(chan struct{})
+	end := sync.OnceFunc(func() { close(g.ending) })
+	t.Cleanup(end)
+	path := openComments(t, app, "retry.md", retryDoc)
+	tt := commentTester(app, 1100, 700)
+	comment(t, app, tt, "写入本地文件", 0, 4, "@Fake 第一问")
+	nextRequest(t, g.commentBackend)
+	comment(t, app, tt, retryPara, 5, 9, "@Fake 第二问")
+	if err := app.deleteDocComment(path, app.docCommentsAt(path).file.Threads[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		tt.Frame()
+	}
+	if got := answers(t, app, path); got != "" || !tt.HasText("排队中") || len(g.requests) != 0 {
+		t.Fatalf("answered %q with %d requests: %q", got, len(g.requests), tt.Texts())
+	}
+	end()
+	waitFrame(t, tt, "the next request", func() bool { return len(g.requests) == 1 })
+	if req := nextRequest(t, g.commentBackend); !strings.Contains(req.Prompt, "第二问") {
+		t.Fatalf("asked %q", req.Prompt)
+	}
+	g.release <- "好"
+	waitFrame(t, tt, "its answer", func() bool { return tt.HasText("好") && !tt.HasText("正在回复") })
+	if g.most.Load() != 1 {
+		t.Fatal("two agents ran at once")
+	}
 }
 
 func TestDocCommentQueueForAgent(t *testing.T) {

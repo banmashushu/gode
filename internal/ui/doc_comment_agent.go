@@ -305,6 +305,9 @@ func (a *App) startDocCommentRun(id string, run *commentRun) bool {
 	}
 
 	root := a.eng.RootDir()
+	if !readOnly && run.mgr.DetachedWriterIn(root) {
+		return true // the agent of a deleted comment has yet to stop
+	}
 	var sess *ai.Session
 	if rt := run.mgr.GetRuntime(root, th.Sessions[b.ID()]); rt != nil {
 		sess = rt.Session

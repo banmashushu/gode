@@ -4355,6 +4355,34 @@ func (m *Manager) hasActiveTurnForSessionLocked(sessionID string) bool {
 	return false
 }
 
+// detachedWriterLocked reports whether exec may still write files though its
+// conversation was deleted or replaced.
+func (m *Manager) detachedWriterLocked(exec *activeTurnExecution) bool {
+	if exec == nil || exec.scheduled || !exec.writable {
+		return false
+	}
+	rt := m.sessions[exec.sessionID]
+	return rt == nil || !rt.Running || rt.turnEpoch != exec.turnEpoch
+}
+
+// DetachedWriterIn reports whether an agent whose conversation was deleted or
+// replaced hasn't ended yet in dir. Until it has, which is notified, SendPrompt
+// refuses new writable turns there with ErrSessionBusy.
+func (m *Manager) DetachedWriterIn(dir string) bool {
+	if m == nil {
+		return false
+	}
+	var dirs []string
+	m.mu.RLock()
+	for _, exec := range m.activeTurns {
+		if m.detachedWriterLocked(exec) {
+			dirs = append(dirs, exec.workdir)
+		}
+	}
+	m.mu.RUnlock()
+	return slices.ContainsFunc(dirs, func(d string) bool { return d == "" || sameCanonicalWorkspaceDir(d, dir) })
+}
+
 // IsRunning reports whether sessionID currently has an active or draining turn running.
 func (m *Manager) IsRunning(sessionID string) bool {
 	m.mu.RLock()
@@ -8071,11 +8099,7 @@ func (m *Manager) sendPromptInternal(opts sendPromptOptions) (retErr error) {
 		// Even for non-blocking, untargeted writable turns, do not overlap with
 		// a detached draining writable turn on the same canonical workdir.
 		for _, exec := range m.activeTurns {
-			if exec == nil || exec.scheduled || !exec.writable {
-				continue
-			}
-			liveRT := m.sessions[exec.sessionID]
-			if liveRT != nil && liveRT.Running && liveRT.turnEpoch == exec.turnEpoch {
+			if !m.detachedWriterLocked(exec) {
 				continue
 			}
 			sameDir := incomingCanonDir == "" || exec.workdir == "" ||
