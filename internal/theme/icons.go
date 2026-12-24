@@ -302,6 +302,22 @@ var (
 		Weight:   sfsymbols.Regular,
 		Fallback: svg24(`<path d="m20 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8L13 2.5a3.7 3.7 0 0 1 5.2 5.2l-9.4 9.4a1.8 1.8 0 0 1-2.6-2.6L15 5.8"/>`),
 	}
+	IconMention = IconSpec{
+		SFName: "at", Weight: sfsymbols.Regular,
+		Fallback: svg24(`<circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/>`),
+	}
+	IconSlash = IconSpec{
+		SFName: "square.slash", Weight: sfsymbols.Regular,
+		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="m9.5 16.5 5-9"/>`),
+	}
+	IconPlug = IconSpec{
+		SFName: "powerplug", Weight: sfsymbols.Regular,
+		Fallback: svg24(`<path d="M12 22v-5M9 8V2m6 6V2M6 8h12v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4z"/>`),
+	}
+	IconPermission = IconSpec{
+		SFName: "lock.shield", Weight: sfsymbols.Regular,
+		Fallback: svg24(`<path d="M12 2.5 4 5.5v7c0 4.5 3.4 7.6 8 9 4.6-1.4 8-4.5 8-9v-7z"/><rect x="9" y="11" width="6" height="5" rx="1"/><path d="M10 11V9.5a2 2 0 0 1 4 0V11"/>`),
+	}
 	IconNewWindow = IconSpec{
 		SFName:   "macwindow.badge.plus",
 		Weight:   sfsymbols.Regular,

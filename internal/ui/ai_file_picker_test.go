@@ -31,7 +31,7 @@ func TestChatAttachmentButton(t *testing.T) {
 	tt := ui.NewTester(app.view, 1280, 820)
 	tt.Frame()
 	tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, chatTestPNG(t)))))
-	chatClick(t, tt, "选择图片或文件")
+	chooseAdd(t, tt, "添加图片或文件")
 	select {
 	case opts := <-dialog:
 		if !opts.Multiple || opts.Directory || len(opts.Filters) != 0 {
@@ -85,7 +85,7 @@ func TestChatFilePickerCancelAndLateResult(t *testing.T) {
 		}
 		tt := ui.NewTester(app.view, 1440, 900)
 		tt.Frame()
-		chatClick(t, tt, "选择图片或文件")
+		chooseAdd(t, tt, "添加图片或文件")
 		select {
 		case apply := <-ready:
 			if switchChat {

@@ -15,7 +15,7 @@ Pure-Go AI-Native Go IDE built on [MyGo](https://github.com/egoist/mygo), unitin
 
 ## AI chat
 
-Use the pencil on the conversation header or **Rename** in history to edit the title. The paperclip opens a multi-file picker. You can also paste a screenshot and click its thumbnail to preview it. Files marked **Path only** require a backend that can access that local path.
+Use the pencil on the conversation header or **Rename** in history to edit the title. The **+** button of the composer adds images, files, a workspace folder or IDE context, and lists slash commands, plugins and the permission mode; `/` and `@` open their lists as you type, and **⌘U** picks files. You can also paste a screenshot and click its thumbnail to preview it. Files marked **Path only** require a backend that can access that local path.
 
 The composer styles Markdown as you type: headings, bold text, code, links and list markers. **Shift+Enter** continues a list or a quote, and an empty item ends it. The agent receives the text exactly as typed, and sent messages show it rendered.
 

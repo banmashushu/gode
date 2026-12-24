@@ -307,7 +307,7 @@ func TestChatNarrowSidebar(t *testing.T) {
 		app.ai.width = w
 		tt.Frame()
 		tt.Advance(300 * time.Millisecond)
-		for _, label := range []string{"/", "@", "重命名对话", "发送消息", s.Title} {
+		for _, label := range []string{addMenuLabel, "重命名对话", "发送消息", s.Title} {
 			r, ok := tt.Find(label)
 			minWidth := float32(3.6)
 			if label == s.Title {

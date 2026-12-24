@@ -831,12 +831,12 @@ func (a *App) pickFolderAndSwitch() {
 
 func (a *App) pickFolderAndAddToWorkspace() {
 	a.projectPickerOpen = false
-	win := a.windowSnapshot()
-	if win == nil {
+	open, win := a.openDialog()
+	if open == nil {
 		return
 	}
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		paths, err := open(mygo.OpenDialogOptions{
 			Parent:      win,
 			Title:       a.tr("添加文件夹到当前工作区", "Add Folder to Workspace"),
 			ButtonLabel: a.tr("添加", "Add"),

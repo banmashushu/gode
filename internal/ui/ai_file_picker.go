@@ -6,11 +6,8 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/loading"
-	"github.com/egoist/mygo/ui"
 
 	"gode/internal/ai"
-	"gode/internal/theme"
 )
 
 type attachmentDialog func(mygo.OpenDialogOptions) ([]string, error)
@@ -24,24 +21,6 @@ func (a *App) cancelAttachmentPick() {
 	if pick := a.ai.filePick; pick != nil {
 		pick.cancel()
 		a.ai.filePick = nil
-	}
-}
-
-func (a *App) attachmentPickerButton(c *ui.Context, p theme.Palette) {
-	label := a.tr("选择图片或文件", "Attach images or files")
-	btn := ui.Row(c.Key("ai-img-attach")).Width(23).Height(22).Shrink(0).Center().Radius(5).
-		Role(ui.RoleButton).Label(label).Tooltip(a.tr("选择图片或文件（可多选）", "Attach images or files (multiple selection)"))
-	if a.ai.filePick != nil {
-		btn.Disabled(true).Children(func() { loading.Arc(c, loading.Options{Size: 13, Color: p.Accent}) })
-		return
-	}
-	btn.Cursor(ui.CursorPointer)
-	if btn.Hovered() {
-		btn.Background(p.Hover)
-	}
-	btn.Children(func() { theme.DrawIcon(c, theme.IconAttachment, 14, p.TextMuted) })
-	if btn.Clicked() {
-		a.pickAIAttachments()
 	}
 }
 
@@ -67,17 +46,26 @@ func (a *App) pickAIAttachments() {
 	a.ai.popover = ""
 }
 
+// openDialog is the system's dialog for choosing files and the window it
+// belongs to, or nil without a window to show it in.
+func (a *App) openDialog() (attachmentDialog, *mygo.Window) {
+	win := a.windowSnapshot()
+	if a.ai.fileDialog != nil {
+		return a.ai.fileDialog, win
+	}
+	if win == nil {
+		return nil, nil
+	}
+	return mygo.Dialog.Open, win
+}
+
 // pickAttachments asks for files and reads them, and calls done with them
 // while pick is wanted. Both the native sheet and document extraction stay
 // off the render path.
 func (a *App) pickAttachments(pick *attachmentPick, wanted func() bool, done func([]ai.ContextAttachment)) bool {
-	open := a.ai.fileDialog
-	win := a.windowSnapshot()
+	open, win := a.openDialog()
 	if open == nil {
-		if win == nil {
-			return false
-		}
-		open = mygo.Dialog.Open
+		return false
 	}
 	opts := mygo.OpenDialogOptions{
 		Parent: win, Multiple: true,
