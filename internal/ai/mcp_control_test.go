@@ -3414,13 +3414,13 @@ func TestR5CompleteMCPAuthErrorNotifyNoDataRaceAndConsistentMessage(t *testing.T
 				if !watchVerify.Load() {
 					return
 				}
-				if !verifyingSeen.Load() {
-					if dev, ok := findMCPServer(mgr.MCPSnapshot("s-r5").Servers, "devops", false); ok && dev.AuthOp != nil && dev.AuthOp.Stage == "verifying" {
-						verifyingSeen.Store(true)
-					}
+				// The init turn's last notify may arrive during the verification,
+				// so wait for its end rather than for the next notify.
+				if dev, ok := findMCPServer(mgr.MCPSnapshot("s-r5").Servers, "devops", false); ok && dev.AuthOp != nil && dev.AuthOp.Stage == "verifying" {
+					verifyingSeen.Store(true)
 					return
 				}
-				if !triggered.CompareAndSwap(false, true) {
+				if !verifyingSeen.Load() || !triggered.CompareAndSwap(false, true) {
 					return
 				}
 				// Synchronously overwrite ErrorDetail/Status via NotifyMCPConfigNodesChanged
