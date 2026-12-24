@@ -1,5 +1,45 @@
 # Changelog
 
+## v0.9.5 (2026-12-24)
+
+### 中文
+
+- **设置不再丢失**：
+  - 修复同时打开多个窗口时，较早打开的窗口保存设置会覆盖其他窗口的改动，导致主题恢复默认、插件（如 Atlassian）登录掉线的问题。现在每个窗口只保存自己改过的内容。
+  - 两个窗口分别增删或修改 AI 预设、语言服务器、Git 主机等条目时，改动会合并，不再互相覆盖。
+  - 设置文件暂时读不出来时，不再用默认设置覆盖它。
+- **AI 预设的 API Key（建议检查）**：
+  - 修复没有填写 Key 的 AI 预设，重新打开 Gode 后可能沿用默认预设的 `$OPENAI_API_KEY`，把 OpenAI Key 发到该预设地址的问题。
+  - 旧版本可能已经把它写进设置。请在「设置 → AI 与 MCP」中检查：如果某个预设显示 `ENV $OPENAI_API_KEY` 而你并没有这样设置，请编辑它，清空 Key 后保存，然后重启 Gode。
+  - 编辑预设时清空 `$ENV_VAR`，现在会真正移除 Key；以前仍会保留原来的值。
+  - 新增的 AI 预设使用不重复的标识，避免两个窗口各加一个预设时混用 Key。
+  - 修复编辑一个预设时删除另一个预设，保存后可能覆盖错误预设的问题。
+- **编辑器**：
+  - 修复文件被保存或替换的瞬间，恰好有 AI 或 MCP 工具读取它时，已打开的文档可能被误判为失效的问题。插件编辑器遇到这种情况后会无法保存。
+- **AI 对话**：
+  - 点击代码块的复制按钮后，按钮上会显示「已复制」。
+- **开发与测试**：
+  - 运行界面测试不再改动开发者自己的 Gode 设置。
+
+### English
+
+- **Settings no longer get lost**:
+  - With several windows open, a window opened earlier could overwrite what the others had saved, which reset the theme and signed plugins such as Atlassian out. Each window now saves only what it changed.
+  - When two windows add, remove or edit AI presets, language servers, Git hosts and similar entries, the changes are merged instead of overwriting each other.
+  - A settings file that cannot be read for a moment is no longer overwritten with the defaults.
+- **API keys of AI presets (please check yours)**:
+  - Fix an AI preset saved without a key taking over `$OPENAI_API_KEY` from the default preset after Gode was reopened, which sent the OpenAI key to that preset's address.
+  - Earlier versions may already have written it to your settings. Check Settings → AI & MCP: if a preset shows `ENV $OPENAI_API_KEY` and you did not set that, edit it, empty the key field, save, and restart Gode.
+  - Emptying a `$ENV_VAR` in the preset editor now removes the key. Before, the old value was kept.
+  - New AI presets get an identifier that is never reused, so presets added in two windows cannot mix up their keys.
+  - Fix saving a preset overwriting the wrong one if another preset was deleted while it was being edited.
+- **Editor**:
+  - Fix an open document being dropped by mistake when an AI or MCP tool read its file at the very moment it was saved or replaced. A plugin editor could then no longer save the file.
+- **AI chat**:
+  - The copy button on code blocks now shows "Copied" after a click.
+- **Development & tests**:
+  - Running the UI tests no longer changes the developer's own Gode settings.
+
 ## v0.9.4 (2026-12-23)
 
 ### 中文
