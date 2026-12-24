@@ -1,7 +1,7 @@
 {
   "name": "gode",
   "identifier": "dev.gode.ide",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "out": "build",
   "copyright": "Copyright (c) 2026 banmashushu (MIT License)",
   "urlSchemes": [

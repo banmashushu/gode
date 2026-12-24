@@ -1,5 +1,71 @@
 # Changelog
 
+## v0.9.6 (2026-12-24)
+
+### 中文
+
+> v0.9.5 因自动构建未完成，没有发布安装包。本版本包含 v0.9.5 的全部内容，见下方「设置不再丢失」「AI 预设的 API Key」等条目。
+
+- **Markdown 文档评论**（PR #8 by @MingLiu0923）：
+  - 在 `.md` 预览里选中文字即可评论，评论框在原文旁弹出。`@Claude` 等 agent 会在评论里回复，也可以修改文档，改动需要你审阅后接受或撤销。
+  - 同一份文档的请求按顺序处理，agent 回复时可以继续提问，也能取消排队中的请求。不交给 agent 时，评论就是一条批注。
+  - 表格、代码块和图表也能评论。评论会跟随原文移动，工具栏可以查看全部评论。评论只保存在本机，不会写进文档。
+- **AI 输入框**（PR #8 by @MingLiu0923）：
+  - 输入时直接显示 Markdown 样式，⇧↵ 自动续写列表和引用。发出的消息按 Markdown 显示。
+  - `/`、`@` 和附件图标合并为一个 `+` 菜单，可添加文件（⌘U）、文件夹和上下文，或使用斜杠命令、插件和权限模式。直接输入 `/` 和 `@` 仍然有效。
+  - 修复输入框有草稿时从列表选择斜杠命令，草稿被发送或清空的问题。
+- **降低内存占用**：
+  - 以前每个 AI 对话都会一直保留自己的 agent 进程和它启动的 MCP 服务，直到退出 Gode；实测每个 Claude 对话约占 200 MB。现在空闲 10 分钟的进程会自动关闭；同一种 agent 的空闲进程超过 3 个时，最久没用的会提前关闭。
+  - 正在回复、等待你确认或仍有后台任务的 Claude 对话不受影响。给进程已关闭的对话再发消息时，会重新启动进程并接着原来的对话继续，所以第一条回复会稍慢一些。
+- **设置不再丢失**：
+  - 修复同时打开多个窗口时，较早打开的窗口保存设置会覆盖其他窗口的改动，导致主题恢复默认、插件（如 Atlassian）登录掉线的问题。现在每个窗口只保存自己改过的内容。
+  - 两个窗口分别增删或修改 AI 预设、语言服务器、Git 主机等条目时，改动会合并，不再互相覆盖。
+  - 设置文件暂时读不出来时，不再用默认设置覆盖它。
+- **AI 预设的 API Key（建议检查）**：
+  - 修复没有填写 Key 的 AI 预设，重新打开 Gode 后可能沿用默认预设的 `$OPENAI_API_KEY`，把 OpenAI Key 发到该预设地址的问题。
+  - 旧版本可能已经把它写进设置。请在「设置 → AI 与 MCP」中检查：如果某个预设显示 `ENV $OPENAI_API_KEY` 而你并没有这样设置，请编辑它，清空 Key 后保存，然后重启 Gode。
+  - 编辑预设时清空 `$ENV_VAR`，现在会真正移除 Key；以前仍会保留原来的值。
+  - 新增的 AI 预设使用不重复的标识，避免两个窗口各加一个预设时混用 Key。
+  - 修复编辑一个预设时删除另一个预设，保存后可能覆盖错误预设的问题。
+- **编辑器与 AI 对话**：
+  - 修复文件被保存或替换的瞬间，恰好有 AI 或 MCP 工具读取它时，已打开的文档可能被误判为失效的问题。插件编辑器遇到这种情况后会无法保存。
+  - 点击代码块的复制按钮后，按钮上会显示「已复制」。
+- **开发与测试**：
+  - 运行界面测试不再改动开发者自己的 Gode 设置。
+  - 修复 PR 列表较长时，合并 PR 后的自动发版脚本报错「Argument list too long」的问题。
+
+### English
+
+> v0.9.5 was tagged but never published because its automated build did not complete. This release includes everything in v0.9.5: see "Settings no longer get lost", "API keys of AI presets" and the entries after them.
+
+- **Comments in Markdown documents** (PR #8 by @MingLiu0923):
+  - Select text in a `.md` preview to comment on it, in a box that opens at the text. Agents such as `@Claude` answer in the comment and can edit the document. You review each edit before it is kept.
+  - Requests on one document are handled in order. Keep asking while an agent works, or cancel a request that is waiting. Without an agent, a comment is simply a note.
+  - Tables, code blocks and diagrams can be commented too. Comments follow their text, and the toolbar lists them all. They stay on this computer and are never written into the document.
+- **AI composer** (PR #8 by @MingLiu0923):
+  - Markdown is styled as you type, and Shift+Enter continues lists and quotes. Sent messages are shown as Markdown.
+  - The `/`, `@` and attachment icons are now one `+` menu for files (⌘U), folders, context, slash commands, plugins and the permission mode. Typing `/` and `@` still works.
+  - Fix choosing a slash command from the list sending or clearing a draft in the composer.
+- **Lower memory use**:
+  - Every AI conversation used to keep its own agent process, and the MCP servers it starts, until Gode quit. We measured about 200 MB per Claude conversation. A process is now closed after 10 idle minutes, and when more than 3 processes of one kind of agent are idle, the least recently used are closed sooner.
+  - Claude conversations that are replying, waiting for your approval or running background tasks are not affected. A message to a conversation whose process was closed starts a new one and picks up where it left off, so that first reply takes a little longer.
+- **Settings no longer get lost**:
+  - With several windows open, a window opened earlier could overwrite what the others had saved, which reset the theme and signed plugins such as Atlassian out. Each window now saves only what it changed.
+  - When two windows add, remove or edit AI presets, language servers, Git hosts and similar entries, the changes are merged instead of overwriting each other.
+  - A settings file that cannot be read for a moment is no longer overwritten with the defaults.
+- **API keys of AI presets (please check yours)**:
+  - Fix an AI preset saved without a key taking over `$OPENAI_API_KEY` from the default preset after Gode was reopened, which sent the OpenAI key to that preset's address.
+  - Earlier versions may already have written it to your settings. Check Settings → AI & MCP: if a preset shows `ENV $OPENAI_API_KEY` and you did not set that, edit it, empty the key field, save, and restart Gode.
+  - Emptying a `$ENV_VAR` in the preset editor now removes the key. Before, the old value was kept.
+  - New AI presets get an identifier that is never reused, so presets added in two windows cannot mix up their keys.
+  - Fix saving a preset overwriting the wrong one if another preset was deleted while it was being edited.
+- **Editor & AI chat**:
+  - Fix an open document being dropped by mistake when an AI or MCP tool read its file at the very moment it was saved or replaced. A plugin editor could then no longer save the file.
+  - The copy button on code blocks now shows "Copied" after a click.
+- **Development & tests**:
+  - Running the UI tests no longer changes the developer's own Gode settings.
+  - Fix the automatic release after merging a PR failing with "Argument list too long" when the list of PRs was long.
+
 ## v0.9.5 (2026-12-24)
 
 ### 中文
