@@ -274,6 +274,7 @@ type ACPBackend struct {
 	procs               map[string]*acpSessionProc // keyed by Gode sessionID
 	warmProc            *acpSessionProc            // pre-warmed session from ProbeCapabilities
 	warmGen             uint64                     // monotonic generation incremented on DropWarmProc/Close
+	idleTimer           *time.Timer                // pending closeIdleProcs
 	cachedModels        []ModelOption
 	cachedEfforts       []string
 	cachedSlashCommands []string
@@ -596,6 +597,8 @@ func (b *ACPBackend) ProbeCapabilities(ctx context.Context, primaryRoot string) 
 			toClose = b.warmProc
 		}
 		b.warmProc = proc
+		proc.touch()
+		b.scheduleIdleCheckLocked()
 		b.probeStatus = ACPProbeStatus{
 			Probed:       true,
 			Connected:    true,
@@ -1194,6 +1197,10 @@ func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*a
 		b.warmProc = nil
 		warm.setContextEpoch(req.ContextEpoch)
 		b.procs[req.SessionID] = warm
+		warm.touch()
+	}
+	if existing != nil {
+		existing.touch() // not idle: closeIdleProcs must leave it to this turn
 	}
 	b.mu.Unlock()
 
@@ -1242,6 +1249,8 @@ func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*a
 		b.procs = make(map[string]*acpSessionProc)
 	}
 	b.procs[req.SessionID] = proc
+	proc.touch()
+	b.scheduleIdleCheckLocked()
 	b.probeStatus = ACPProbeStatus{
 		Probed:       true,
 		Connected:    true,
@@ -1976,6 +1985,7 @@ type acpSessionProc struct {
 	opBusy          bool
 	opDone          chan struct{}
 	activeTurn      *acpTurnState
+	lastUsed        time.Time
 	pendingCommands []string
 }
 
@@ -2067,6 +2077,7 @@ func (p *acpSessionProc) releaseTurnOp(done chan struct{}, t *acpTurnState) {
 	}
 	if p.opDone == done {
 		p.opBusy = false
+		p.lastUsed = time.Now()
 		p.opDone = nil
 		close(done)
 	}
@@ -2093,6 +2104,7 @@ func (p *acpSessionProc) endMCPReload(t *acpTurnState, done chan struct{}) {
 	}
 	if p.opDone == done {
 		p.opBusy = false
+		p.lastUsed = time.Now()
 		p.opDone = nil
 		close(done)
 	}

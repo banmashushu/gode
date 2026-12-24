@@ -109,6 +109,7 @@ type ClaudeCLIBackend struct {
 	probed              bool
 	probeErr            string
 	procs               map[string]*claudeSessionProc
+	idleTimer           *time.Timer // pending closeIdleProcs
 }
 
 type syncBytesBuffer struct {
@@ -159,6 +160,7 @@ type claudeSessionProc struct {
 	turnMu     sync.Mutex
 	turnActive bool
 	turnEndCh  chan struct{}
+	lastUsed   time.Time
 
 	writeGate   chan struct{} // cap-1 cancellable writer serialization gate
 	writeMu     sync.Mutex
@@ -192,6 +194,7 @@ func (p *claudeSessionProc) setTurnActive(active bool) {
 	}
 	if p.turnActive {
 		p.turnActive = false
+		p.lastUsed = time.Now()
 		if p.turnEndCh != nil {
 			close(p.turnEndCh)
 			p.turnEndCh = nil
@@ -1562,6 +1565,9 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 
 	b.mu.Lock()
 	existing := b.procs[req.SessionID]
+	if existing != nil {
+		existing.touch() // not idle: closeIdleProcs must leave it to this turn
+	}
 	b.mu.Unlock()
 
 	if existing != nil && !existing.isDone() && !existing.isStopped() &&
@@ -1735,6 +1741,8 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 	}
 	prev := b.procs[req.SessionID]
 	b.procs[req.SessionID] = proc
+	proc.touch()
+	b.scheduleIdleCheckLocked()
 	b.mu.Unlock()
 	if prev != nil && prev != proc {
 		prev.close()
