@@ -555,10 +555,8 @@ func (e *Engine) matchWorkspaceRootByAbsPath(roots []WorkspaceRoot, rawAbs strin
 	if !okCanon || isEmptyEnginePath(canonAbs) {
 		return WorkspaceRoot{}, "", false
 	}
-	if rawInfo, rawErr := os.Stat(rawAbs); rawErr == nil {
-		if canonInfo, canonErr := os.Stat(canonAbs); canonErr != nil || !os.SameFile(rawInfo, canonInfo) {
-			return WorkspaceRoot{}, "", false
-		}
+	if !leadsToSameFile(rawAbs, canonAbs) {
+		return WorkspaceRoot{}, "", false
 	}
 	var best WorkspaceRoot
 	var bestRel string
@@ -588,10 +586,8 @@ func pathWithinRootOrCanonical(rootDir, absPath string) (string, bool) {
 	if !okRoot || !okAbs || isEmptyEnginePath(canonRoot) || isEmptyEnginePath(canonAbs) {
 		return "", false
 	}
-	if rawInfo, rawErr := os.Stat(absPath); rawErr == nil {
-		if canonInfo, canonErr := os.Stat(canonAbs); canonErr != nil || !os.SameFile(rawInfo, canonInfo) {
-			return "", false
-		}
+	if !leadsToSameFile(absPath, canonAbs) {
+		return "", false
 	}
 	return pathWithinDir(canonRoot, canonAbs)
 }
@@ -1681,6 +1677,23 @@ func (e *Engine) VerifyRootIdentity(id RootIdentity) error {
 	return nil
 }
 
+// leadsToSameFile reports whether raw, if it exists, is the same file as its
+// resolved path. Saving usually replaces a file by renaming a new one over it.
+// When that happens between the two lookups they see different files, so look
+// again before reporting a mismatch.
+func leadsToSameFile(raw, resolved string) bool {
+	for range 5 {
+		rawInfo, err := os.Stat(raw)
+		if err != nil {
+			return true
+		}
+		if info, err := os.Stat(resolved); err == nil && os.SameFile(rawInfo, info) {
+			return true
+		}
+	}
+	return false
+}
+
 // VerifyPathInRootIdentity verifies id AND proves that targetPath physically
 // resolves inside id.CanonDir without escaping through symlinks or parent
 // directory traversal.
@@ -1740,11 +1753,8 @@ func (e *Engine) verifyPathInRootIdentity(targetPath string, id RootIdentity, pr
 	if _, within := pathWithinDir(id.CanonDir, canonTarget); !within {
 		return fmt.Errorf("target path %q resolves outside root %q", targetPath, id.RootID)
 	}
-	if rawInfo, rawErr := os.Stat(absTarget); rawErr == nil {
-		canonInfo, canonErr := os.Stat(canonTarget)
-		if canonErr != nil || !os.SameFile(rawInfo, canonInfo) {
-			return fmt.Errorf("target path %q physical identity mismatch", targetPath)
-		}
+	if !leadsToSameFile(absTarget, canonTarget) {
+		return fmt.Errorf("target path %q physical identity mismatch", targetPath)
 	}
 	// When targetPath resolves to the root directory itself (e.g. "." or
 	// "<root>/."), its parent directory is outside id.CanonDir by definition.
